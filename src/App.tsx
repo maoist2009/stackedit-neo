@@ -8,6 +8,7 @@ import {
   GitHubUser,
   GitProviderType,
   GitSyncPreferences,
+  GitHubSyncMeta,
   SyncConflictInfo,
 } from './types';
 import { StorageService } from './services/storage';
@@ -23,14 +24,17 @@ import {
 } from './services/backupImportUtils';
 import {
   clearGitHubToken,
+  collectScopeDocIds,
   commitWorkspaceTreeChanges,
   copyGitHubFileAtomic,
+  deleteGitHubFileSafe,
   deriveDocTreePath,
   fetchGitHubUser,
   fetchOAuthConfiguredStatus,
   getPendingCommitDocs,
   getSavedGitHubToken,
   getSavedGitSyncPrefs,
+  GitAuthError,
   moveOrRenameGitHubFileAtomic,
   pullWorkspaceTreeFromGitHub,
   pushGitHubFile,
@@ -49,7 +53,7 @@ import { GitHubSyncModal } from './components/GitHubSyncModal';
 import { GitHubConflictModal } from './components/GitHubConflictModal';
 import { MasterTocModal } from './components/MasterTocModal';
 import { MoveCopyDocModal, MoveCopyMode } from './components/MoveCopyDocModal';
-import { AgentReplaceModal } from './components/AgentReplaceModal';
+import { AgentPeekTarget, AgentReplaceModal } from './components/AgentReplaceModal';
 
 export default function App() {
   // Persistence state
@@ -73,6 +77,10 @@ export default function App() {
   const [isResetModalOpen, setIsResetModalOpen] = useState(false);
   const [isGitHubModalOpen, setIsGitHubModalOpen] = useState(false);
   const [isAgentModalOpen, setIsAgentModalOpen] = useState(false);
+  const [agentPeekState, setAgentPeekState] = useState<{
+    label: string;
+    errorCount: number;
+  } | null>(null);
   const [masterTocScopeId, setMasterTocScopeId] = useState<string | null>(null);
   const [moveCopyModalState, setMoveCopyModalState] = useState<{
     mode: MoveCopyMode;
@@ -85,7 +93,8 @@ export default function App() {
   const [githubUser, setGithubUser] = useState<GitHubUser | null>(null);
   const [githubSyncing, setGithubSyncing] = useState(false);
   const [syncPrefs, setSyncPrefs] = useState<GitSyncPreferences>(() => getSavedGitSyncPrefs());
-  const [activeConflict, setActiveConflict] = useState<SyncConflictInfo | null>(null);
+  const [conflictQueue, setConflictQueue] = useState<SyncConflictInfo[]>([]);
+  const activeConflict = conflictQueue[0] || null;
   const [importToast, setImportToast] = useState<{
     type: 'success' | 'error';
     message: string;
@@ -111,6 +120,8 @@ export default function App() {
   githubTokenRef.current = githubToken;
   const githubSyncingRef = useRef<boolean>(githubSyncing);
   githubSyncingRef.current = githubSyncing;
+  const activeDocIdRef = useRef<string>(activeDocId);
+  activeDocIdRef.current = activeDocId;
 
   const handleUpdateSyncPrefs = useCallback((partial: Partial<GitSyncPreferences>) => {
     const next = saveGitSyncPrefs(partial);
@@ -156,10 +167,15 @@ export default function App() {
     try {
       const user = await fetchGitHubUser(activeToken);
       setGithubUser(user);
-    } catch {
-      clearGitHubToken();
-      setGithubToken(null);
-      setGithubUser(null);
+    } catch (err) {
+      // Only wipe saved token on explicit auth rejection (401/403), never on transient network errors
+      if (err instanceof GitAuthError) {
+        clearGitHubToken();
+        setGithubToken(null);
+        setGithubUser(null);
+      } else {
+        setGithubUser(null);
+      }
     }
   }, []);
 
@@ -167,11 +183,12 @@ export default function App() {
     void refreshGitHubAuth();
   }, [refreshGitHubAuth]);
 
-  // Sync activeDocId to storage
+  // Sync activeDocId to storage & clear stale Agent peek banner when switching docs
   useEffect(() => {
     if (activeDocId) {
       StorageService.saveActiveDocId(activeDocId);
     }
+    setAgentPeekState(null);
   }, [activeDocId]);
 
   // Execute queued cross-doc heading scroll after Vditor mounts the new doc
@@ -404,7 +421,8 @@ export default function App() {
     syncGitHubMove: boolean;
     newGitHubPath?: string;
   }) => {
-    const targetDoc = docs.find((d) => d.id === params.docId);
+    const flushed = flushActiveEditorContent();
+    const targetDoc = flushed.find((d) => d.id === params.docId);
     if (!targetDoc) return;
 
     let updatedGitHubSync = targetDoc.githubSync;
@@ -462,7 +480,8 @@ export default function App() {
     syncGitHubCopy: boolean;
     newGitHubPath?: string;
   }) => {
-    const targetDoc = docs.find((d) => d.id === params.docId);
+    const flushed = flushActiveEditorContent();
+    const targetDoc = flushed.find((d) => d.id === params.docId);
     if (!targetDoc) return;
 
     let copiedGitHubSync = undefined;
@@ -592,6 +611,72 @@ export default function App() {
     });
   };
 
+  const enqueueConflicts = useCallback((items: SyncConflictInfo[]) => {
+    if (items.length === 0) return;
+    setConflictQueue((prev) => {
+      const next = [...prev];
+      for (const item of items) {
+        const idx = next.findIndex((c) => c.docId === item.docId);
+        if (idx >= 0) {
+          next[idx] = item;
+        } else {
+          next.push(item);
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const shiftConflict = useCallback(() => {
+    setConflictQueue((prev) => prev.slice(1));
+  }, []);
+
+  const flushActiveEditorContent = useCallback((): DocItem[] => {
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+    setIsSaving(false);
+    const activeId = activeDocId;
+    const editorVal = editorRef.current?.getValue();
+    if (typeof editorVal === 'string' && activeId) {
+      const currentTarget = latestDocsRef.current.find((d) => d.id === activeId);
+      if (currentTarget && currentTarget.content !== editorVal) {
+        const nextDocs = latestDocsRef.current.map((d) =>
+          d.id === activeId ? { ...d, content: editorVal, updatedAt: Date.now() } : d
+        );
+        latestDocsRef.current = nextDocs;
+        StorageService.saveDocs(nextDocs);
+        setDocs(nextDocs);
+        return nextDocs;
+      }
+    }
+    return latestDocsRef.current;
+  }, [activeDocId]);
+
+  const applyCommittedDocsToState = useCallback(
+    (committed: Array<{ docId: string; githubSync: GitHubSyncMeta }>) => {
+      if (committed.length === 0) return;
+      const committedMap = new Map(committed.map((c) => [c.docId, c.githubSync]));
+      const syncUpdated = latestDocsRef.current.map((d) => {
+        const syncMeta = committedMap.get(d.id);
+        return syncMeta ? { ...d, githubSync: syncMeta } : d;
+      });
+      latestDocsRef.current = syncUpdated;
+      StorageService.saveDocs(syncUpdated);
+      setDocs((prev) => {
+        const updated = prev.map((d) => {
+          const syncMeta = committedMap.get(d.id);
+          return syncMeta ? { ...d, githubSync: syncMeta } : d;
+        });
+        latestDocsRef.current = updated;
+        StorageService.saveDocs(updated);
+        return updated;
+      });
+    },
+    []
+  );
+
   // Import remote GitHub/Git file as linked doc
   const handleImportRemoteGitHubDoc = (params: {
     title: string;
@@ -616,19 +701,22 @@ export default function App() {
 
     if (existing) {
       if (existing.content !== existing.githubSync!.lastSyncedContent && existing.content !== params.content) {
-        setActiveConflict({
-          docId: existing.id,
-          docTitle: existing.title,
-          owner: params.owner,
-          repo: params.repo,
-          branch: params.branch,
-          path: params.path,
-          baseContent: existing.githubSync!.lastSyncedContent,
-          localContent: existing.content,
-          remoteContent: params.content,
-          remoteSha: params.sha,
-          htmlUrl: params.htmlUrl,
-        });
+        enqueueConflicts([
+          {
+            docId: existing.id,
+            docTitle: existing.title,
+            owner: params.owner,
+            repo: params.repo,
+            branch: params.branch,
+            path: params.path,
+            baseContent: existing.githubSync!.lastSyncedContent,
+            localContent: existing.content,
+            remoteContent: params.content,
+            remoteSha: params.sha,
+            htmlUrl: params.htmlUrl,
+            reason: 'diverged',
+          },
+        ]);
         setActiveDocId(existing.id);
         return;
       }
@@ -739,55 +827,65 @@ export default function App() {
 
   // Sync a single linked doc deterministically directly against api.github.com
   const handleSyncDocNow = async (doc: DocItem): Promise<'synced' | 'conflict'> => {
-    if (!doc.githubSync || !githubToken) return 'synced';
+    flushActiveEditorContent();
+    const freshDoc = latestDocsRef.current.find((d) => d.id === doc.id) || doc;
+    if (!freshDoc.githubSync || !githubToken) return 'synced';
     setGithubSyncing(true);
     try {
-      const result = await syncLinkedDocWithGitHub(githubToken, doc);
+      const result = await syncLinkedDocWithGitHub(githubToken, freshDoc);
       if (result.status === 'up-to-date') {
         return 'synced';
       }
       if (result.status === 'pulled') {
-        handleUpdateDocFields(doc.id, {
+        if (saveTimeoutRef.current) {
+          clearTimeout(saveTimeoutRef.current);
+          saveTimeoutRef.current = null;
+        }
+        setIsSaving(false);
+        handleUpdateDocFields(freshDoc.id, {
           content: result.content,
           githubSync: {
-            ...doc.githubSync,
+            ...freshDoc.githubSync,
             lastSyncedSha: result.sha,
             lastSyncedContent: result.content,
             lastSyncedAt: Date.now(),
-            htmlUrl: result.htmlUrl ?? doc.githubSync.htmlUrl,
+            htmlUrl: result.htmlUrl ?? freshDoc.githubSync.htmlUrl,
           },
         });
-        if (currentDoc?.id === doc.id && editorRef.current) {
+        if (activeDocIdRef.current === freshDoc.id && editorRef.current) {
           editorRef.current.setValue(result.content);
         }
         return 'synced';
       }
       if (result.status === 'pushed') {
-        handleUpdateDocFields(doc.id, {
+        handleUpdateDocFields(freshDoc.id, {
           githubSync: {
-            ...doc.githubSync,
+            ...freshDoc.githubSync,
             lastSyncedSha: result.sha,
-            lastSyncedContent: doc.content,
+            lastSyncedContent: freshDoc.content,
             lastSyncedAt: Date.now(),
-            htmlUrl: result.htmlUrl ?? doc.githubSync.htmlUrl,
+            htmlUrl: result.htmlUrl ?? freshDoc.githubSync.htmlUrl,
           },
         });
         return 'synced';
       }
-      // Conflict detected -> NEVER auto-mangle; open interactive Diff & Resolution modal
-      setActiveConflict({
-        docId: doc.id,
-        docTitle: doc.title,
-        owner: doc.githubSync.owner,
-        repo: doc.githubSync.repo,
-        branch: doc.githubSync.branch,
-        path: doc.githubSync.path,
-        baseContent: doc.githubSync.lastSyncedContent,
-        localContent: doc.content,
-        remoteContent: result.remoteContent,
-        remoteSha: result.remoteSha,
-        htmlUrl: result.htmlUrl,
-      });
+      // Conflict detected -> queue interactive 3-way conflict modal
+      enqueueConflicts([
+        {
+          docId: freshDoc.id,
+          docTitle: freshDoc.title,
+          owner: freshDoc.githubSync.owner,
+          repo: freshDoc.githubSync.repo,
+          branch: freshDoc.githubSync.branch,
+          path: freshDoc.githubSync.path,
+          baseContent: freshDoc.githubSync.lastSyncedContent,
+          localContent: freshDoc.content,
+          remoteContent: result.remoteContent,
+          remoteSha: result.remoteSha,
+          htmlUrl: result.htmlUrl,
+          reason: 'diverged',
+        },
+      ]);
       return 'conflict';
     } finally {
       setGithubSyncing(false);
@@ -795,7 +893,8 @@ export default function App() {
   };
 
   const handleSyncAllLinked = async () => {
-    const linked = docs.filter((d) => !d.trashed && d.githubSync);
+    const flushed = flushActiveEditorContent();
+    const linked = flushed.filter((d) => !d.trashed && d.githubSync);
     let synced = 0;
     let conflicts = 0;
     const errors: string[] = [];
@@ -812,6 +911,63 @@ export default function App() {
     return { synced, conflicts, errors };
   };
 
+  const processCommitResult = useCallback(
+    (label: string, res: WorkspaceTreeCommitResult, isAuto?: boolean) => {
+      applyCommittedDocsToState(res.committed);
+
+      if (isAuto) {
+        const nextPrefs = saveGitSyncPrefs({ lastAutoCommitAt: Date.now() });
+        latestSyncPrefsRef.current = nextPrefs;
+        setSyncPrefs(nextPrefs);
+      }
+
+      if (res.conflicts.length > 0) {
+        enqueueConflicts(
+          res.conflicts.map((c) => ({
+            docId: c.doc.id,
+            docTitle: c.doc.title,
+            owner: c.owner,
+            repo: c.repo,
+            branch: c.branch,
+            path: c.path,
+            baseContent: c.doc.githubSync?.lastSyncedContent || '',
+            localContent: c.doc.content,
+            remoteContent: c.remoteContent,
+            remoteSha: c.remoteSha,
+            htmlUrl: c.htmlUrl,
+            reason: c.reason || 'diverged',
+            oldPath: c.oldPath,
+            oldSha: c.oldSha,
+          }))
+        );
+      }
+
+      if (res.errors.length > 0) {
+        showImportToast(
+          'error',
+          res.committed.length > 0
+            ? `${label}：已提交 ${res.committed.length} 篇，${res.errors.length} 篇出错 (${res.errors[0].message})`
+            : `${label}失败：${res.errors[0].message}`
+        );
+      } else if (res.conflicts.length > 0) {
+        showImportToast(
+          'error',
+          res.committed.length > 0
+            ? `${label}：已提交 ${res.committed.length} 篇，另有 ${res.conflicts.length} 篇存在冲突待裁决`
+            : `${label}检测到 ${res.conflicts.length} 篇远程冲突，请逐块解决`
+        );
+      } else if (res.committed.length > 0) {
+        showImportToast(
+          'success',
+          `${isAuto ? '定时自动 ' : ''}${label}成功：已推送 ${res.committed.length} 篇文档`
+        );
+      } else {
+        showImportToast('success', `${label}：内容均已与远程一致，无需重复 Commit`);
+      }
+    },
+    [applyCommittedDocsToState, enqueueConflicts, showImportToast]
+  );
+
   // Manual or Timed Whole-Tree Commit & Push
   const handleCommitWorkspaceTree = useCallback(
     async (message?: string, isAuto?: boolean): Promise<WorkspaceTreeCommitResult> => {
@@ -819,67 +975,98 @@ export default function App() {
       if (!activeToken) {
         throw new Error('请先连接 Git 仓库后再执行 Commit');
       }
+      const docsSnapshot = flushActiveEditorContent();
       setGithubSyncing(true);
       try {
         const res = await commitWorkspaceTreeChanges({
           token: activeToken,
-          docs: latestDocsRef.current,
+          docs: docsSnapshot,
           folders: latestFoldersRef.current,
           prefs: latestSyncPrefsRef.current,
           message,
         });
-
-        if (res.committed.length > 0) {
-          const committedMap = new Map(res.committed.map((c) => [c.docId, c.githubSync]));
-          setDocs((prev) => {
-            const updated = prev.map((d) => {
-              const syncMeta = committedMap.get(d.id);
-              return syncMeta ? { ...d, githubSync: syncMeta } : d;
-            });
-            latestDocsRef.current = updated;
-            StorageService.saveDocs(updated);
-            return updated;
-          });
-        }
-
-        if (isAuto) {
-          const nextPrefs = saveGitSyncPrefs({ lastAutoCommitAt: Date.now() });
-          latestSyncPrefsRef.current = nextPrefs;
-          setSyncPrefs(nextPrefs);
-        }
-
-        if (res.conflicts.length > 0) {
-          const firstConflict = res.conflicts[0];
-          setActiveConflict({
-            docId: firstConflict.doc.id,
-            docTitle: firstConflict.doc.title,
-            owner: firstConflict.owner,
-            repo: firstConflict.repo,
-            branch: firstConflict.branch,
-            path: firstConflict.path,
-            baseContent: firstConflict.doc.githubSync?.lastSyncedContent || '',
-            localContent: firstConflict.doc.content,
-            remoteContent: firstConflict.remoteContent,
-            remoteSha: firstConflict.remoteSha,
-            htmlUrl: firstConflict.htmlUrl,
-          });
-          showImportToast(
-            'error',
-            `已提交 ${res.committed.length} 篇，但有 ${res.conflicts.length} 篇文档存在远程冲突需要手动确认`
-          );
-        } else if (res.committed.length > 0) {
-          showImportToast(
-            'success',
-            `${isAuto ? '定时自动 ' : ''}Commit 成功：已推送 ${res.committed.length} 篇文档`
-          );
-        }
-
+        processCommitResult('整棵树 Commit ', res, isAuto);
         return res;
       } finally {
         setGithubSyncing(false);
       }
     },
-    [showImportToast]
+    [flushActiveEditorContent, processCommitResult]
+  );
+
+  // Single-Doc Commit & Push (commits only the selected/active doc via the unified state machine)
+  const handleCommitSingleDoc = useCallback(
+    async (
+      docId: string,
+      options?: { message?: string; repoFull?: string; branch?: string; customPath?: string }
+    ): Promise<WorkspaceTreeCommitResult> => {
+      const activeToken = githubTokenRef.current;
+      if (!activeToken) {
+        throw new Error('请先连接 Git 仓库后再执行单篇 Commit');
+      }
+      const docsSnapshot = flushActiveEditorContent();
+      setGithubSyncing(true);
+      try {
+        const res = await commitWorkspaceTreeChanges({
+          token: activeToken,
+          docs: docsSnapshot,
+          folders: latestFoldersRef.current,
+          prefs: latestSyncPrefsRef.current,
+          message: options?.message,
+          onlyDocIds: [docId],
+          includeUnboundEvenIfDisabled: true,
+          targetRepoFull: options?.repoFull,
+          targetBranch: options?.branch,
+          customPathByDocId: options?.customPath ? { [docId]: options.customPath } : undefined,
+        });
+        processCommitResult('单篇 Commit ', res, false);
+        return res;
+      } finally {
+        setGithubSyncing(false);
+      }
+    },
+    [flushActiveEditorContent, processCommitResult]
+  );
+
+  // Scoped Folder Add & Commit (from folder long-press menu or MasterTocModal)
+  const handleCommitFolderScope = useCallback(
+    async (scopeId: string, message?: string): Promise<WorkspaceTreeCommitResult> => {
+      const activeToken = githubTokenRef.current;
+      if (!activeToken || !latestSyncPrefsRef.current.defaultRepoFull) {
+        setIsGitHubModalOpen(true);
+        throw new Error('请先连接 Git 仓库并选择默认仓库后再执行目录 Commit');
+      }
+      const docsSnapshot = flushActiveEditorContent();
+      const scopeDocIds = collectScopeDocIds(scopeId, docsSnapshot, latestFoldersRef.current);
+      if (scopeDocIds.length === 0) {
+        showImportToast('error', '该目录下暂无可提交的 Markdown 文档');
+        return { committed: [], conflicts: [], errors: [], upToDateCount: 0 };
+      }
+
+      setGithubSyncing(true);
+      try {
+        const folderName =
+          scopeId === 'all'
+            ? '全工作区'
+            : scopeId === 'unfiled'
+              ? '根目录'
+              : latestFoldersRef.current.find((f) => f.id === scopeId)?.name || '选定目录';
+        const res = await commitWorkspaceTreeChanges({
+          token: activeToken,
+          docs: docsSnapshot,
+          folders: latestFoldersRef.current,
+          prefs: latestSyncPrefsRef.current,
+          message: message || `Add & commit folder: ${folderName}`,
+          onlyDocIds: scopeDocIds,
+          includeUnboundEvenIfDisabled: true,
+        });
+        processCommitResult(`目录「${folderName}」Add & Commit `, res, false);
+        return res;
+      } finally {
+        setGithubSyncing(false);
+      }
+    },
+    [flushActiveEditorContent, processCommitResult, showImportToast]
   );
 
   // Pull full remote Markdown tree into matching local workspace folder tree
@@ -893,6 +1080,7 @@ export default function App() {
       if (!activeToken) {
         throw new Error('请先连接 Git 仓库后再拉取目录树');
       }
+      const docsSnapshot = flushActiveEditorContent();
       setGithubSyncing(true);
       try {
         const res = await pullWorkspaceTreeFromGitHub({
@@ -900,7 +1088,7 @@ export default function App() {
           owner,
           repo,
           branch,
-          docs: latestDocsRef.current,
+          docs: docsSnapshot,
         });
 
         const nextFolders = [...latestFoldersRef.current];
@@ -985,29 +1173,36 @@ export default function App() {
             StorageService.saveDocs(nextDocs);
             return nextDocs;
           });
-          if (currentDoc?.id && updatedById.has(currentDoc.id) && editorRef.current) {
-            editorRef.current.setValue(updatedById.get(currentDoc.id)!.content);
+          if (activeDocIdRef.current && updatedById.has(activeDocIdRef.current) && editorRef.current) {
+            if (saveTimeoutRef.current) {
+              clearTimeout(saveTimeoutRef.current);
+              saveTimeoutRef.current = null;
+            }
+            setIsSaving(false);
+            editorRef.current.setValue(updatedById.get(activeDocIdRef.current)!.content);
           }
         }
 
         if (res.conflicts.length > 0) {
-          const first = res.conflicts[0];
-          setActiveConflict({
-            docId: first.doc.id,
-            docTitle: first.doc.title,
-            owner: first.owner,
-            repo: first.repo,
-            branch: first.branch,
-            path: first.path,
-            baseContent: first.doc.githubSync?.lastSyncedContent || '',
-            localContent: first.doc.content,
-            remoteContent: first.remoteContent,
-            remoteSha: first.remoteSha,
-            htmlUrl: first.htmlUrl,
-          });
+          enqueueConflicts(
+            res.conflicts.map((first) => ({
+              docId: first.doc.id,
+              docTitle: first.doc.title,
+              owner: first.owner,
+              repo: first.repo,
+              branch: first.branch,
+              path: first.path,
+              baseContent: first.doc.githubSync?.lastSyncedContent || '',
+              localContent: first.doc.content,
+              remoteContent: first.remoteContent,
+              remoteSha: first.remoteSha,
+              htmlUrl: first.htmlUrl,
+              reason: 'diverged',
+            }))
+          );
           showImportToast(
             'error',
-            `拉取目录树完成（导入 ${newDocsToAdd.length}，更新 ${updatedById.size}），发现 ${res.conflicts.length} 个冲突待处理`
+            `拉取目录树完成（导入 ${newDocsToAdd.length}，更新 ${updatedById.size}），发现 ${res.conflicts.length} 个冲突待裁决`
           );
         } else {
           showImportToast(
@@ -1026,7 +1221,7 @@ export default function App() {
         setGithubSyncing(false);
       }
     },
-    [currentDoc?.id, showImportToast]
+    [currentDoc?.id, enqueueConflicts, flushActiveEditorContent, showImportToast]
   );
 
   // Optional timed interval auto-commit worker (manual Commit remains default)
@@ -1037,8 +1232,9 @@ export default function App() {
     const intervalMs = Math.max(1, syncPrefs.autoCommitMinutes || 5) * 60 * 1000;
     const timer = window.setInterval(() => {
       if (githubSyncingRef.current) return;
+      const docsSnapshot = flushActiveEditorContent();
       const pending = getPendingCommitDocs(
-        latestDocsRef.current,
+        docsSnapshot,
         latestFoldersRef.current,
         latestSyncPrefsRef.current
       );
@@ -1057,14 +1253,14 @@ export default function App() {
     syncPrefs.commitMode,
     syncPrefs.autoCommitMinutes,
     syncPrefs.defaultRepoFull,
+    flushActiveEditorContent,
     handleCommitWorkspaceTree,
     showImportToast,
   ]);
 
-  // Conflict resolution handlers (all auto-snapshot before overwriting!)
+  // Conflict resolution handlers (all auto-snapshot before overwriting & advance conflictQueue!)
   const handleKeepLocalOverwriteRemote = async () => {
     if (!activeConflict) return;
-    // Save remote version as safety snapshot first
     StorageService.addSnapshot({
       docId: activeConflict.docId,
       title: activeConflict.docTitle,
@@ -1084,8 +1280,35 @@ export default function App() {
       message: `Resolve conflict (keep local) for ${activeConflict.path}`,
     });
     if (res.status === 'conflict') {
-      throw new Error('远程仓库在刚才又被更新，请重新拉取后再试');
+      setConflictQueue((prev) =>
+        prev.map((c, idx) =>
+          idx === 0
+            ? {
+                ...c,
+                remoteSha: res.remoteSha,
+                remoteContent: res.remoteContent,
+                htmlUrl: res.html_url ?? c.htmlUrl,
+              }
+            : c
+        )
+      );
+      throw new Error('远程仓库在刚才又被更新，已为您刷新最新远程版本与差异对比');
     }
+
+    let oldCleanupFailed = false;
+    if (activeConflict.oldPath && githubToken) {
+      const deleted = await deleteGitHubFileSafe({
+        token: githubToken,
+        owner: activeConflict.owner,
+        repo: activeConflict.repo,
+        branch: activeConflict.branch,
+        path: activeConflict.oldPath,
+        sha: activeConflict.oldSha,
+        message: `Remove moved source ${activeConflict.oldPath} after resolving collision`,
+      });
+      oldCleanupFailed = !deleted;
+    }
+
     const existingMeta = latestDocsRef.current.find((d) => d.id === activeConflict.docId)?.githubSync;
     handleUpdateDocFields(activeConflict.docId, {
       githubSync: {
@@ -1099,13 +1322,22 @@ export default function App() {
         htmlUrl: res.html_url ?? activeConflict.htmlUrl,
         provider: existingMeta?.provider,
         apiBase: existingMeta?.apiBase,
+        customPath: existingMeta?.customPath,
       },
     });
+    if (oldCleanupFailed) {
+      showImportToast(
+        'error',
+        `已写入 ${activeConflict.path}，但旧路径 ${activeConflict.oldPath} 未能自动删除，请手动清理`
+      );
+    } else {
+      showImportToast('success', `已保留本地版本并 Commit：${activeConflict.path}`);
+    }
+    shiftConflict();
   };
 
   const handleAcceptRemoteKeepLocalSnapshot = async () => {
     if (!activeConflict) return;
-    // Save local unsynced changes as safety snapshot first
     StorageService.addSnapshot({
       docId: activeConflict.docId,
       title: activeConflict.docTitle,
@@ -1128,19 +1360,29 @@ export default function App() {
         htmlUrl: activeConflict.htmlUrl,
         provider: existingMeta?.provider,
         apiBase: existingMeta?.apiBase,
+        customPath: existingMeta?.customPath,
       },
     });
-    if (currentDoc?.id === activeConflict.docId && editorRef.current) {
+    if (activeDocIdRef.current === activeConflict.docId && editorRef.current) {
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+      }
+      setIsSaving(false);
       editorRef.current.setValue(activeConflict.remoteContent);
     }
+    showImportToast('success', `已采用远程版本并备份本地快照：${activeConflict.path}`);
+    shiftConflict();
   };
 
   const handleKeepBothAsCopy = async () => {
     if (!activeConflict) return;
+    const origDoc = latestDocsRef.current.find((d) => d.id === activeConflict.docId);
     const copyDoc: DocItem = {
       id: 'doc-conflict-' + Date.now(),
       title: `${activeConflict.docTitle} (本地冲突副本)`,
       content: activeConflict.localContent,
+      folderId: origDoc?.folderId,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
@@ -1164,17 +1406,26 @@ export default function App() {
                   htmlUrl: activeConflict.htmlUrl,
                   provider: d.githubSync?.provider,
                   apiBase: d.githubSync?.apiBase,
+                  customPath: d.githubSync?.customPath,
                 },
               }
             : d
         ),
       ];
+      latestDocsRef.current = updated;
       StorageService.saveDocs(updated);
       return updated;
     });
-    if (currentDoc?.id === activeConflict.docId && editorRef.current) {
+    if (activeDocIdRef.current === activeConflict.docId && editorRef.current) {
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+      }
+      setIsSaving(false);
       editorRef.current.setValue(activeConflict.remoteContent);
     }
+    showImportToast('success', `已保留双端内容，本地副本已另存至原目录`);
+    shiftConflict();
   };
 
   const handleApplyManualMerge = async (mergedContent: string) => {
@@ -1198,8 +1449,36 @@ export default function App() {
       message: `Manual merge for ${activeConflict.path} via StackEdit MD Editor`,
     });
     if (res.status === 'conflict') {
-      throw new Error('远程仓库在合并期间发生变化，请刷新冲突对比');
+      setConflictQueue((prev) =>
+        prev.map((c, idx) =>
+          idx === 0
+            ? {
+                ...c,
+                localContent: mergedContent,
+                remoteSha: res.remoteSha,
+                remoteContent: res.remoteContent,
+                htmlUrl: res.html_url ?? c.htmlUrl,
+              }
+            : c
+        )
+      );
+      throw new Error('远程仓库在合并期间又发生变化，已为您更新最新远程差异');
     }
+
+    let oldCleanupFailed = false;
+    if (activeConflict.oldPath && githubToken) {
+      const deleted = await deleteGitHubFileSafe({
+        token: githubToken,
+        owner: activeConflict.owner,
+        repo: activeConflict.repo,
+        branch: activeConflict.branch,
+        path: activeConflict.oldPath,
+        sha: activeConflict.oldSha,
+        message: `Remove moved source ${activeConflict.oldPath} after manual merge`,
+      });
+      oldCleanupFailed = !deleted;
+    }
+
     const existingMeta = latestDocsRef.current.find((d) => d.id === activeConflict.docId)?.githubSync;
     handleUpdateDocFields(activeConflict.docId, {
       content: mergedContent,
@@ -1214,11 +1493,26 @@ export default function App() {
         htmlUrl: res.html_url ?? activeConflict.htmlUrl,
         provider: existingMeta?.provider,
         apiBase: existingMeta?.apiBase,
+        customPath: existingMeta?.customPath,
       },
     });
-    if (currentDoc?.id === activeConflict.docId && editorRef.current) {
+    if (activeDocIdRef.current === activeConflict.docId && editorRef.current) {
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+      }
+      setIsSaving(false);
       editorRef.current.setValue(mergedContent);
     }
+    if (oldCleanupFailed) {
+      showImportToast(
+        'error',
+        `手动合并已提交至 ${activeConflict.path}，但旧路径 ${activeConflict.oldPath} 未能自动删除，请手动清理`
+      );
+    } else {
+      showImportToast('success', `手动合并已完成并 Commit：${activeConflict.path}`);
+    }
+    shiftConflict();
   };
 
   // Import workspace or StackEdit (v5/v4) JSON backup
@@ -1426,6 +1720,12 @@ export default function App() {
   const handleApplyAgentContent = useCallback(
     (newContent: string, summaryNote: string) => {
       if (!currentDoc) return;
+      if (saveTimeoutRef.current) {
+        clearTimeout(saveTimeoutRef.current);
+        saveTimeoutRef.current = null;
+      }
+      setIsSaving(false);
+
       StorageService.addSnapshot({
         docId: currentDoc.id,
         title: currentDoc.title,
@@ -1453,6 +1753,22 @@ export default function App() {
     [currentDoc, showImportToast]
   );
 
+  const handlePeekEditorFromAgent = useCallback((target: AgentPeekTarget) => {
+    setAgentPeekState({
+      label: target.label,
+      errorCount: target.errorCount ?? 0,
+    });
+    setIsAgentModalOpen(false);
+    if (target.line || target.snippet) {
+      window.setTimeout(() => {
+        editorRef.current?.scrollToLineOrSnippet({
+          line: target.line,
+          snippet: target.snippet,
+        });
+      }, 60);
+    }
+  }, []);
+
   return (
     <div
       id="stackedit-app"
@@ -1475,7 +1791,10 @@ export default function App() {
         isSaving={isSaving}
         onQuickSaveSnapshot={handleQuickSaveSnapshot}
         onOpenSearch={() => setIsSearchModalOpen(true)}
-        onOpenAgentReplace={() => setIsAgentModalOpen(true)}
+        onOpenAgentReplace={() => {
+          setAgentPeekState(null);
+          setIsAgentModalOpen(true);
+        }}
         onQuickExport={() => currentDoc && exportAsMarkdown(currentDoc)}
         isPwaInstallable={!isPwaInstalled && isPwaInstallable}
         onInstallPwa={() => void installPwa()}
@@ -1515,6 +1834,11 @@ export default function App() {
           onImportFiles={handleImportFiles}
           onOpenMasterToc={(scopeId) => setMasterTocScopeId(scopeId)}
           onDownloadFolderZip={(scopeId) => void handleDownloadFolderZip(scopeId)}
+          onCommitFolderScope={(scopeId) => {
+            void handleCommitFolderScope(scopeId).catch((err) => {
+              showImportToast('error', err instanceof Error ? err.message : '目录 Add & Commit 失败');
+            });
+          }}
           snapshots={snapshots.filter((s) => s.docId === currentDoc?.id)}
           onRestoreSnapshot={handleRestoreSnapshot}
           onDeleteSnapshot={handleDeleteSnapshot}
@@ -1616,19 +1940,20 @@ export default function App() {
         syncPrefs={syncPrefs}
         onUpdateSyncPrefs={handleUpdateSyncPrefs}
         onCommitWorkspaceTree={(message) => handleCommitWorkspaceTree(message, false)}
+        onCommitSingleDoc={handleCommitSingleDoc}
         onPullWorkspaceTree={handlePullWorkspaceTree}
         onTokenChanged={refreshGitHubAuth}
         onLinkAndUpdateDoc={handleUpdateDocFields}
         onImportRemoteDoc={handleImportRemoteGitHubDoc}
-        onSyncDocNow={async (d) => {
-          await handleSyncDocNow(d);
-        }}
+        onSyncDocNow={handleSyncDocNow}
         onSyncAllLinked={handleSyncAllLinked}
       />
 
       <GitHubConflictModal
         conflict={activeConflict}
-        onClose={() => setActiveConflict(null)}
+        queueTotal={conflictQueue.length}
+        onClose={() => setConflictQueue([])}
+        onSkip={conflictQueue.length > 1 ? shiftConflict : undefined}
         onKeepLocalOverwriteRemote={handleKeepLocalOverwriteRemote}
         onAcceptRemoteKeepLocalSnapshot={handleAcceptRemoteKeepLocalSnapshot}
         onKeepBothAsCopy={handleKeepBothAsCopy}
@@ -1642,6 +1967,10 @@ export default function App() {
         docs={docs}
         folders={folders}
         activeDocId={currentDoc?.id || ''}
+        githubConnected={githubConnected}
+        syncPrefs={syncPrefs}
+        onOpenGitHubSync={() => setIsGitHubModalOpen(true)}
+        onCommitFolderScope={handleCommitFolderScope}
         onSelectDoc={(id) => setActiveDocId(id)}
         onJumpToDocHeading={handleJumpToDocHeading}
         onGenerateMasterTocDoc={handleGenerateMasterTocDoc}
@@ -1651,9 +1980,40 @@ export default function App() {
       <AgentReplaceModal
         isOpen={isAgentModalOpen}
         onClose={() => setIsAgentModalOpen(false)}
+        onPeekEditor={handlePeekEditorFromAgent}
         currentDoc={currentDoc}
         onApplyContent={handleApplyAgentContent}
       />
+
+      {/* Compact floating return control when Agent Workbench is temporarily hidden to inspect source */}
+      {!isAgentModalOpen && agentPeekState && (
+        <div
+          id="agent-peek-return-bar"
+          className="fixed bottom-11 right-4 z-40 flex items-center gap-2 pl-3 pr-1.5 py-1.5 rounded-xl bg-slate-900/95 theme-light:bg-white/95 border border-violet-500/45 shadow-2xl backdrop-blur-md text-xs max-w-[90vw]"
+        >
+          <span className="text-slate-300 theme-light:text-slate-700 truncate max-w-52 tabular-nums">
+            {agentPeekState.label}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setAgentPeekState(null);
+              setIsAgentModalOpen(true);
+            }}
+            className="px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-medium whitespace-nowrap shrink-0 transition-colors tabular-nums"
+          >
+            返回 Agent{agentPeekState.errorCount > 0 ? ` (${agentPeekState.errorCount})` : ''}
+          </button>
+          <button
+            type="button"
+            onClick={() => setAgentPeekState(null)}
+            aria-label="收起返回条"
+            className="p-1 rounded-lg text-slate-400 hover:text-slate-100 theme-light:hover:text-slate-900 shrink-0"
+          >
+            ×
+          </button>
+        </div>
+      )}
 
       <MoveCopyDocModal
         isOpen={moveCopyModalState !== null}

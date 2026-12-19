@@ -121,4 +121,7 @@ export interface SyncConflictInfo {
   remoteContent: string;
   remoteSha: string;
   htmlUrl?: string;
+  reason?: 'diverged' | 'new_file_collision' | 'move_source_changed' | 'move_dest_collision';
+  oldPath?: string;
+  oldSha?: string;
 }

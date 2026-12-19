@@ -246,6 +246,16 @@ function base64ToUtf8(b64: string): string {
   return new TextDecoder().decode(bytes);
 }
 
+async function parseJsonSafe<T = Record<string, unknown>>(resp: Response): Promise<T | null> {
+  try {
+    const text = await resp.text();
+    if (!text || !text.trim()) return null;
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
 async function githubApiFetch(
   token: string,
   path: string,
@@ -288,19 +298,32 @@ function mapRepoItem(r: Record<string, unknown>): GitHubRepo {
   };
 }
 
+export class GitAuthError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'GitAuthError';
+    this.status = status;
+  }
+}
+
 export async function fetchGitHubUser(token: string): Promise<GitHubUser> {
   const cfg = getSavedGitProviderConfig();
   const resp = await githubApiFetch(token, '/user');
-  const data = (await resp.json()) as Record<string, unknown>;
+  const data = await parseJsonSafe<Record<string, unknown>>(resp);
   if (!resp.ok) {
-    throw new Error(String(data['message'] || 'Token 无效、已过期或服务器地址不可达'));
+    const msg = String(data?.['message'] || 'Token 无效、已过期或服务器地址不可达');
+    if (resp.status === 401 || resp.status === 403) {
+      throw new GitAuthError(msg, resp.status);
+    }
+    throw new Error(msg);
   }
-  const login = String(data['login'] || data['username'] || '');
+  const login = String(data?.['login'] || data?.['username'] || '');
   return {
     login,
-    name: (data['name'] || data['full_name'] || null) as string | null,
-    avatar_url: String(data['avatar_url'] || ''),
-    html_url: String(data['html_url'] || `${cfg.webBase}/${login}`),
+    name: (data?.['name'] || data?.['full_name'] || null) as string | null,
+    avatar_url: String(data?.['avatar_url'] || ''),
+    html_url: String(data?.['html_url'] || `${cfg.webBase}/${login}`),
   };
 }
 
@@ -388,12 +411,16 @@ export async function fetchGitHubTree(
     token,
     `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeGitHubPath(branch)}?recursive=1`
   );
-  const data = (await resp.json()) as {
+  const data = await parseJsonSafe<{
     tree?: Array<{ path: string; type: string; sha: string; size?: number }>;
+    truncated?: boolean;
     message?: string;
-  };
-  if (!resp.ok) {
-    throw new Error(data.message || '获取仓库目录树失败');
+  }>(resp);
+  if (!resp.ok || !data) {
+    throw new Error(data?.message || '获取仓库目录树失败');
+  }
+  if (data.truncated) {
+    throw new Error('仓库文件树过大且已被 API 截断，为防止同步遗漏或误判，已中止目录树拉取');
   }
   return (data.tree || [])
     .filter((item) => item.type === 'blob' && /\.(md|markdown|txt)$/i.test(item.path))
@@ -418,21 +445,42 @@ export async function fetchGitHubFile(
     `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encoded}${query}`
   );
   if (resp.status === 404) return null;
-  const data = (await resp.json()) as {
+  const data = await parseJsonSafe<{
     sha?: string;
+    size?: number;
     content?: string;
     encoding?: string;
     html_url?: string;
     path?: string;
     message?: string;
-  };
-  if (!resp.ok || !data.sha) {
-    throw new Error(data.message || '读取 GitHub 文件失败');
+  }>(resp);
+  if (!resp.ok || !data?.sha) {
+    throw new Error(data?.message || '读取远程仓库文件失败');
   }
-  const decoded =
-    data.encoding === 'base64' && data.content
-      ? base64ToUtf8(data.content)
-      : data.content || '';
+  let decoded = '';
+  if (data.encoding === 'base64' && data.content) {
+    decoded = base64ToUtf8(data.content);
+  } else if (!data.content && (data.size ?? 0) > 0 && data.sha) {
+    // GitHub Contents API omits content for files > 1MB (encoding: "none")
+    const blobResp = await githubApiFetch(
+      token,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs/${data.sha}`
+    );
+    const blobData = await parseJsonSafe<{
+      content?: string;
+      encoding?: string;
+      message?: string;
+    }>(blobResp);
+    if (!blobResp.ok || !blobData) {
+      throw new Error(blobData?.message || '远程文件较大，读取 Git Blob 内容失败');
+    }
+    decoded =
+      blobData.encoding === 'base64' && blobData.content
+        ? base64ToUtf8(blobData.content)
+        : blobData.content || '';
+  } else {
+    decoded = data.content || '';
+  }
   return {
     path: data.path || filePath,
     sha: data.sha,
@@ -489,10 +537,10 @@ export async function pushGitHubFile(params: {
     }
   );
 
-  const data = (await resp.json()) as {
+  const data = await parseJsonSafe<{
     content?: { sha?: string; path?: string; html_url?: string };
     message?: string;
-  };
+  }>(resp);
 
   if (resp.status === 409 || resp.status === 422 || (cfg.provider === 'gitea' && resp.status === 400)) {
     const latest = await fetchGitHubFile(
@@ -501,8 +549,16 @@ export async function pushGitHubFile(params: {
       params.repo,
       params.path,
       params.branch
-    );
+    ).catch(() => null);
     if (latest) {
+      if (latest.content === params.content) {
+        return {
+          status: 'pushed',
+          sha: latest.sha,
+          path: latest.path || params.path,
+          html_url: latest.html_url,
+        };
+      }
       return {
         status: 'conflict',
         remoteSha: latest.sha,
@@ -512,16 +568,79 @@ export async function pushGitHubFile(params: {
     }
   }
 
-  if (!resp.ok || !data.content?.sha) {
-    throw new Error(data.message || '推送到远程仓库失败');
+  if (!resp.ok) {
+    throw new Error(data?.message || `推送到远程仓库失败 (HTTP ${resp.status})`);
+  }
+
+  // Some Gitea/proxy setups return 200/201 with an omitted content.sha even though the commit succeeded.
+  // Always verify BOTH that remote SHA exists AND that remote content actually equals what we pushed,
+  // so a cached/proxy 200 response can never be mistaken for a successful remote write.
+  let resolvedSha = data?.content?.sha;
+  let resolvedPath = data?.content?.path || params.path;
+  let resolvedUrl = data?.content?.html_url;
+  if (!resolvedSha) {
+    const verified = await fetchGitHubFile(
+      params.token,
+      params.owner,
+      params.repo,
+      params.path,
+      params.branch
+    ).catch(() => null);
+    if (verified?.sha && verified.content === params.content) {
+      resolvedSha = verified.sha;
+      resolvedPath = verified.path || resolvedPath;
+      resolvedUrl = resolvedUrl || verified.html_url;
+    } else if (verified) {
+      throw new Error('远程文件校验未通过：推送后远程内容与提交内容不一致，请重新同步确认');
+    } else {
+      throw new Error(data?.message || '推送完成但未能确认远程文件 SHA');
+    }
   }
 
   return {
     status: 'pushed',
-    sha: data.content.sha,
-    path: data.content.path || params.path,
-    html_url: data.content.html_url,
+    sha: resolvedSha,
+    path: resolvedPath,
+    html_url: resolvedUrl,
   };
+}
+
+export async function deleteGitHubFileSafe(params: {
+  token: string;
+  owner: string;
+  repo: string;
+  branch: string;
+  path: string;
+  sha?: string;
+  message?: string;
+}): Promise<boolean> {
+  try {
+    const remote = await fetchGitHubFile(
+      params.token,
+      params.owner,
+      params.repo,
+      params.path,
+      params.branch
+    );
+    if (!remote) return false;
+    if (params.sha && remote.sha !== params.sha) return false;
+    const resp = await githubApiFetch(
+      params.token,
+      `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/contents/${encodeGitHubPath(params.path)}`,
+      {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: params.message || `Remove superseded path ${params.path}`,
+          sha: remote.sha,
+          branch: params.branch,
+        }),
+      }
+    );
+    return resp.ok;
+  } catch {
+    return false;
+  }
 }
 
 export type SyncActionResult =
@@ -764,8 +883,12 @@ async function commitTreeAndFastForward(params: {
     }
   );
   if (!patchRefResp.ok) {
-    const errData = (await patchRefResp.json()) as { message?: string };
-    throw new Error(errData.message || '分支已发生并发更新，已安全中止操作以避免覆盖');
+    const errData = await parseJsonSafe<{ message?: string }>(patchRefResp);
+    throw new Error(errData?.message || '分支已发生并发更新，已安全中止操作以避免覆盖');
+  }
+  const patchData = await parseJsonSafe<{ object?: { sha?: string } }>(patchRefResp);
+  if (patchData?.object?.sha && patchData.object.sha !== newCommitData.sha) {
+    throw new Error('远程分支 HEAD 未指向本次 Commit，已判定提交未生效');
   }
 }
 
@@ -1039,6 +1162,46 @@ function deduplicateTreePath(candidate: string, usedLower: Set<string>): string 
   return unique;
 }
 
+export function collectScopeDocIds(
+  scopeId: string,
+  docs: DocItem[],
+  folders: FolderItem[]
+): string[] {
+  const activeDocs = docs.filter((d) => !d.trashed);
+  if (scopeId === 'all') {
+    return activeDocs.map((d) => d.id);
+  }
+  const folderIds = new Set(folders.map((f) => f.id));
+  if (scopeId === 'unfiled') {
+    return activeDocs
+      .filter((d) => !d.folderId || !folderIds.has(d.folderId))
+      .map((d) => d.id);
+  }
+
+  const childrenMap = new Map<string, FolderItem[]>();
+  for (const f of folders) {
+    if (f.parentId && f.parentId !== f.id && folderIds.has(f.parentId)) {
+      const list = childrenMap.get(f.parentId) || [];
+      list.push(f);
+      childrenMap.set(f.parentId, list);
+    }
+  }
+
+  const targetFolderIds = new Set<string>();
+  const walk = (id: string) => {
+    if (targetFolderIds.has(id)) return;
+    targetFolderIds.add(id);
+    for (const child of childrenMap.get(id) || []) {
+      walk(child.id);
+    }
+  };
+  if (folderIds.has(scopeId)) {
+    walk(scopeId);
+  }
+
+  return activeDocs.filter((d) => d.folderId && targetFolderIds.has(d.folderId)).map((d) => d.id);
+}
+
 /**
  * Computes all active documents that have uncommitted local changes,
  * moved/renamed tree paths (when autoBindTree is enabled & not customPath),
@@ -1048,14 +1211,22 @@ export function getPendingCommitDocs(
   docs: DocItem[],
   folders: FolderItem[],
   prefs: GitSyncPreferences,
-  currentApiBase?: string
+  currentApiBase?: string,
+  options?: {
+    includeUnboundEvenIfDisabled?: boolean;
+    targetRepoFull?: string;
+    targetBranch?: string;
+    customPathByDocId?: Record<string, string>;
+  }
 ): PendingCommitDocItem[] {
   const cfg = getSavedGitProviderConfig();
   const activeApiBase = currentApiBase || cfg.apiBase;
   const activeDocs = docs.filter((d) => !d.trashed);
 
-  const [defOwner, defRepo] = prefs.defaultRepoFull ? prefs.defaultRepoFull.split('/') : ['', ''];
-  const hasDefaultRepo = Boolean(defOwner && defRepo && prefs.defaultBranch);
+  const effectiveRepoFull = options?.targetRepoFull || prefs.defaultRepoFull;
+  const effectiveBranch = options?.targetBranch || prefs.defaultBranch || 'main';
+  const [defOwner, defRepo] = effectiveRepoFull ? effectiveRepoFull.split('/') : ['', ''];
+  const hasDefaultRepo = Boolean(defOwner && defRepo && effectiveBranch);
 
   const boundActive = activeDocs.filter(
     (d) => d.githubSync && (!d.githubSync.apiBase || d.githubSync.apiBase === activeApiBase)
@@ -1069,15 +1240,21 @@ export function getPendingCommitDocs(
   for (const doc of boundActive) {
     const sync = doc.githubSync!;
     const currentPath = normalizeRepoFilePath(sync.path);
+    const explicitOverride = options?.customPathByDocId?.[doc.id]
+      ? normalizeRepoFilePath(options.customPathByDocId[doc.id])
+      : '';
     const matchesDefaultRepo =
       !hasDefaultRepo ||
-      `${sync.owner}/${sync.repo}`.toLowerCase() === prefs.defaultRepoFull.toLowerCase();
-    const shouldFollowTree = prefs.autoBindTree && !sync.customPath && matchesDefaultRepo;
-    const canonicalTreePath = shouldFollowTree
-      ? normalizeRepoFilePath(deriveDocTreePath(doc, folders))
-      : currentPath;
+      `${sync.owner}/${sync.repo}`.toLowerCase() === effectiveRepoFull.toLowerCase();
+    const shouldFollowTree =
+      !explicitOverride && prefs.autoBindTree && !sync.customPath && matchesDefaultRepo;
+    const canonicalTreePath = explicitOverride
+      ? explicitOverride
+      : shouldFollowTree
+        ? normalizeRepoFilePath(deriveDocTreePath(doc, folders))
+        : currentPath;
 
-    if (shouldFollowTree && canonicalTreePath && canonicalTreePath !== currentPath) {
+    if ((explicitOverride || shouldFollowTree) && canonicalTreePath && canonicalTreePath !== currentPath) {
       movingBoundDocs.push({ doc, desiredPath: canonicalTreePath });
     } else {
       usedPaths.add(currentPath.toLowerCase());
@@ -1116,15 +1293,22 @@ export function getPendingCommitDocs(
   }
 
   const unboundPending: PendingCommitDocItem[] = [];
-  if (prefs.autoBindTree && hasDefaultRepo) {
+  if ((prefs.autoBindTree || options?.includeUnboundEvenIfDisabled) && hasDefaultRepo) {
     for (const doc of activeDocs) {
       if (doc.githubSync) continue;
-      const finalPath = deduplicateTreePath(deriveDocTreePath(doc, folders), usedPaths);
+      const explicitOverride = options?.customPathByDocId?.[doc.id]
+        ? normalizeRepoFilePath(options.customPathByDocId[doc.id])
+        : '';
+      const rawCandidate = explicitOverride || deriveDocTreePath(doc, folders);
+      const finalPath = explicitOverride
+        ? rawCandidate
+        : deduplicateTreePath(rawCandidate, usedPaths);
+      if (explicitOverride) usedPaths.add(finalPath.toLowerCase());
       unboundPending.push({
         doc,
         owner: defOwner,
         repo: defRepo,
-        branch: prefs.defaultBranch,
+        branch: effectiveBranch,
         path: finalPath,
         isUnbound: true,
         isPathMoved: false,
@@ -1135,27 +1319,33 @@ export function getPendingCommitDocs(
   return [...fixedPending, ...movedPending, ...unboundPending];
 }
 
+export interface WorkspaceTreeCommitConflict {
+  doc: DocItem;
+  owner: string;
+  repo: string;
+  branch: string;
+  path: string;
+  remoteSha: string;
+  remoteContent: string;
+  htmlUrl?: string;
+  reason?: 'diverged' | 'new_file_collision' | 'move_source_changed' | 'move_dest_collision';
+  oldPath?: string;
+  oldSha?: string;
+}
+
 export interface WorkspaceTreeCommitResult {
   committed: Array<{ docId: string; githubSync: GitHubSyncMeta }>;
-  conflicts: Array<{
-    doc: DocItem;
-    owner: string;
-    repo: string;
-    branch: string;
-    path: string;
-    remoteSha: string;
-    remoteContent: string;
-    htmlUrl?: string;
-  }>;
+  conflicts: WorkspaceTreeCommitConflict[];
+  errors: Array<{ docId?: string; docTitle?: string; path?: string; message: string }>;
   upToDateCount: number;
 }
 
 /**
- * Commits & pushes all pending workspace tree changes.
- * - Handles new files, modified files, AND atomic path moves/renames across folders.
+ * Commits & pushes pending workspace tree changes (full tree, scoped folder, or single doc).
+ * - Handles new files (Add), modified files, AND atomic path moves/renames across folders.
  * - On GitHub / GHE: groups changes per (owner/repo/branch) into a single atomic Git Commit.
  * - On Gitea / Forgejo: pushes safely per file via Contents API with SHA checks.
- * - Never overwrites diverged remote files silently; returns conflicts for explicit resolution.
+ * - Always records partial successes cleanly and never silently overwrites diverged remote files.
  */
 export async function commitWorkspaceTreeChanges(params: {
   token: string;
@@ -1164,9 +1354,18 @@ export async function commitWorkspaceTreeChanges(params: {
   prefs: GitSyncPreferences;
   message?: string;
   onlyDocIds?: string[];
+  includeUnboundEvenIfDisabled?: boolean;
+  targetRepoFull?: string;
+  targetBranch?: string;
+  customPathByDocId?: Record<string, string>;
 }): Promise<WorkspaceTreeCommitResult> {
   const cfg = getSavedGitProviderConfig();
-  let pending = getPendingCommitDocs(params.docs, params.folders, params.prefs, cfg.apiBase);
+  let pending = getPendingCommitDocs(params.docs, params.folders, params.prefs, cfg.apiBase, {
+    includeUnboundEvenIfDisabled: params.includeUnboundEvenIfDisabled,
+    targetRepoFull: params.targetRepoFull,
+    targetBranch: params.targetBranch,
+    customPathByDocId: params.customPathByDocId,
+  });
   if (params.onlyDocIds) {
     const idSet = new Set(params.onlyDocIds);
     pending = pending.filter((p) => idSet.has(p.doc.id));
@@ -1175,6 +1374,7 @@ export async function commitWorkspaceTreeChanges(params: {
   const result: WorkspaceTreeCommitResult = {
     committed: [],
     conflicts: [],
+    errors: [],
     upToDateCount: 0,
   };
 
@@ -1196,195 +1396,238 @@ export async function commitWorkspaceTreeChanges(params: {
       (items.length === 1
         ? items[0].isPathMoved && items[0].oldPath
           ? `Move ${items[0].oldPath} -> ${items[0].path}`
-          : `Commit ${items[0].path}`
+          : `${items[0].isUnbound ? 'Add' : 'Commit'} ${items[0].path}`
         : `Commit ${items.length} changes from workspace tree`);
 
     if (cfg.provider === 'gitea') {
       for (const item of items) {
-        if (item.isPathMoved && item.oldPath) {
-          const oldRemote = await fetchGitHubFile(
-            params.token,
-            owner,
-            repo,
-            item.oldPath,
-            branch
-          );
-          if (
-            oldRemote &&
-            item.doc.githubSync &&
-            oldRemote.sha !== item.doc.githubSync.lastSyncedSha
-          ) {
-            result.conflicts.push({
-              doc: item.doc,
+        try {
+          if (item.isPathMoved && item.oldPath) {
+            const oldRemote = await fetchGitHubFile(
+              params.token,
               owner,
               repo,
-              branch,
-              path: item.oldPath,
-              remoteSha: oldRemote.sha,
-              remoteContent: oldRemote.content,
-              htmlUrl: oldRemote.html_url,
-            });
-            continue;
-          }
-          const destRemote = await fetchGitHubFile(params.token, owner, repo, item.path, branch);
-          if (destRemote) {
-            result.conflicts.push({
-              doc: item.doc,
-              owner,
-              repo,
-              branch,
-              path: item.path,
-              remoteSha: destRemote.sha,
-              remoteContent: destRemote.content,
-              htmlUrl: destRemote.html_url,
+              item.oldPath,
+              branch
+            );
+            if (
+              oldRemote &&
+              item.doc.githubSync &&
+              oldRemote.sha !== item.doc.githubSync.lastSyncedSha &&
+              oldRemote.content !== item.doc.content &&
+              oldRemote.content !== item.doc.githubSync.lastSyncedContent
+            ) {
+              result.conflicts.push({
+                doc: item.doc,
+                owner,
+                repo,
+                branch,
+                path: item.oldPath,
+                remoteSha: oldRemote.sha,
+                remoteContent: oldRemote.content,
+                htmlUrl: oldRemote.html_url,
+                reason: 'move_source_changed',
+              });
+              continue;
+            }
+            const destRemote = await fetchGitHubFile(params.token, owner, repo, item.path, branch);
+            if (destRemote && destRemote.content !== item.doc.content) {
+              result.conflicts.push({
+                doc: item.doc,
+                owner,
+                repo,
+                branch,
+                path: item.path,
+                remoteSha: destRemote.sha,
+                remoteContent: destRemote.content,
+                htmlUrl: destRemote.html_url,
+                reason: 'move_dest_collision',
+                oldPath: item.oldPath,
+                oldSha: oldRemote?.sha,
+              });
+              continue;
+            }
+
+            let pushedPath = destRemote?.path || item.path;
+            let pushedSha = destRemote?.sha || '';
+            let pushedUrl = destRemote?.html_url;
+            if (!destRemote) {
+              const pushedNew = await pushGitHubFile({
+                token: params.token,
+                owner,
+                repo,
+                branch,
+                path: item.path,
+                content: item.doc.content,
+                message: commitMsg,
+              });
+              if (pushedNew.status === 'conflict') {
+                result.conflicts.push({
+                  doc: item.doc,
+                  owner,
+                  repo,
+                  branch,
+                  path: item.path,
+                  remoteSha: pushedNew.remoteSha,
+                  remoteContent: pushedNew.remoteContent,
+                  htmlUrl: pushedNew.html_url,
+                  reason: 'move_dest_collision',
+                  oldPath: item.oldPath,
+                  oldSha: oldRemote?.sha,
+                });
+                continue;
+              }
+              pushedPath = pushedNew.path;
+              pushedSha = pushedNew.sha;
+              pushedUrl = pushedNew.html_url;
+            }
+
+            if (oldRemote) {
+              const delResp = await githubApiFetch(
+                params.token,
+                `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodeGitHubPath(item.oldPath)}`,
+                {
+                  method: 'DELETE',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    message: `Remove moved source ${item.oldPath}`,
+                    sha: oldRemote.sha,
+                    branch,
+                  }),
+                }
+              ).catch(() => null);
+              if (!delResp || !delResp.ok) {
+                result.errors.push({
+                  docId: item.doc.id,
+                  docTitle: item.doc.title,
+                  path: item.oldPath,
+                  message: `新路径 ${pushedPath} 已写入，但删除旧路径 ${item.oldPath} 失败，请检查仓库权限后手动清理`,
+                });
+              }
+            }
+
+            result.committed.push({
+              docId: item.doc.id,
+              githubSync: {
+                owner,
+                repo,
+                branch,
+                path: pushedPath,
+                lastSyncedSha: pushedSha,
+                lastSyncedContent: item.doc.content,
+                lastSyncedAt: Date.now(),
+                htmlUrl: pushedUrl,
+                provider: cfg.provider,
+                apiBase: cfg.apiBase,
+                customPath:
+                  Boolean(params.customPathByDocId?.[item.doc.id]) || item.doc.githubSync?.customPath,
+              },
             });
             continue;
           }
 
-          const pushedNew = await pushGitHubFile({
+          const remote = await fetchGitHubFile(params.token, owner, repo, item.path, branch);
+          if (remote) {
+            if (item.isUnbound) {
+              if (remote.content === item.doc.content) {
+                result.committed.push({
+                  docId: item.doc.id,
+                  githubSync: {
+                    owner,
+                    repo,
+                    branch,
+                    path: item.path,
+                    lastSyncedSha: remote.sha,
+                    lastSyncedContent: item.doc.content,
+                    lastSyncedAt: Date.now(),
+                    htmlUrl: remote.html_url,
+                    provider: cfg.provider,
+                    apiBase: cfg.apiBase,
+                  },
+                });
+                result.upToDateCount++;
+                continue;
+              }
+              result.conflicts.push({
+                doc: item.doc,
+                owner,
+                repo,
+                branch,
+                path: item.path,
+                remoteSha: remote.sha,
+                remoteContent: remote.content,
+                htmlUrl: remote.html_url,
+                reason: 'new_file_collision',
+              });
+              continue;
+            }
+            if (
+              item.doc.githubSync &&
+              remote.sha !== item.doc.githubSync.lastSyncedSha &&
+              remote.content !== item.doc.content &&
+              remote.content !== item.doc.githubSync.lastSyncedContent
+            ) {
+              result.conflicts.push({
+                doc: item.doc,
+                owner,
+                repo,
+                branch,
+                path: item.path,
+                remoteSha: remote.sha,
+                remoteContent: remote.content,
+                htmlUrl: remote.html_url,
+                reason: 'diverged',
+              });
+              continue;
+            }
+          }
+
+          const pushed = await pushGitHubFile({
             token: params.token,
             owner,
             repo,
             branch,
             path: item.path,
             content: item.doc.content,
+            sha: remote?.sha,
             message: commitMsg,
           });
-          if (pushedNew.status === 'conflict') {
+          if (pushed.status === 'conflict') {
             result.conflicts.push({
               doc: item.doc,
               owner,
               repo,
               branch,
               path: item.path,
-              remoteSha: pushedNew.remoteSha,
-              remoteContent: pushedNew.remoteContent,
-              htmlUrl: pushedNew.html_url,
-            });
-            continue;
-          }
-
-          if (oldRemote) {
-            await githubApiFetch(
-              params.token,
-              `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodeGitHubPath(item.oldPath)}`,
-              {
-                method: 'DELETE',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  message: `Remove moved source ${item.oldPath}`,
-                  sha: oldRemote.sha,
-                  branch,
-                }),
-              }
-            );
-          }
-
-          result.committed.push({
-            docId: item.doc.id,
-            githubSync: {
-              owner,
-              repo,
-              branch,
-              path: pushedNew.path,
-              lastSyncedSha: pushedNew.sha,
-              lastSyncedContent: item.doc.content,
-              lastSyncedAt: Date.now(),
-              htmlUrl: pushedNew.html_url,
-              provider: cfg.provider,
-              apiBase: cfg.apiBase,
-              customPath: item.doc.githubSync?.customPath,
-            },
-          });
-          continue;
-        }
-
-        const remote = await fetchGitHubFile(params.token, owner, repo, item.path, branch);
-        if (remote) {
-          if (item.isUnbound) {
-            if (remote.content === item.doc.content) {
-              result.committed.push({
-                docId: item.doc.id,
-                githubSync: {
-                  owner,
-                  repo,
-                  branch,
-                  path: item.path,
-                  lastSyncedSha: remote.sha,
-                  lastSyncedContent: item.doc.content,
-                  lastSyncedAt: Date.now(),
-                  htmlUrl: remote.html_url,
-                  provider: cfg.provider,
-                  apiBase: cfg.apiBase,
-                },
-              });
-              result.upToDateCount++;
-              continue;
-            }
-            result.conflicts.push({
-              doc: item.doc,
-              owner,
-              repo,
-              branch,
-              path: item.path,
-              remoteSha: remote.sha,
-              remoteContent: remote.content,
-              htmlUrl: remote.html_url,
-            });
-            continue;
-          }
-          if (item.doc.githubSync && remote.sha !== item.doc.githubSync.lastSyncedSha) {
-            result.conflicts.push({
-              doc: item.doc,
-              owner,
-              repo,
-              branch,
-              path: item.path,
-              remoteSha: remote.sha,
-              remoteContent: remote.content,
-              htmlUrl: remote.html_url,
-            });
-            continue;
-          }
-        }
-
-        const pushed = await pushGitHubFile({
-          token: params.token,
-          owner,
-          repo,
-          branch,
-          path: item.path,
-          content: item.doc.content,
-          sha: remote?.sha,
-          message: commitMsg,
-        });
-        if (pushed.status === 'conflict') {
-          result.conflicts.push({
-            doc: item.doc,
-            owner,
-            repo,
-            branch,
-            path: item.path,
-            remoteSha: pushed.remoteSha,
-            remoteContent: pushed.remoteContent,
-            htmlUrl: pushed.html_url,
-          });
-        } else {
-          result.committed.push({
-            docId: item.doc.id,
-            githubSync: {
-              owner,
-              repo,
-              branch,
-              path: pushed.path,
-              lastSyncedSha: pushed.sha,
-              lastSyncedContent: item.doc.content,
-              lastSyncedAt: Date.now(),
+              remoteSha: pushed.remoteSha,
+              remoteContent: pushed.remoteContent,
               htmlUrl: pushed.html_url,
-              provider: cfg.provider,
-              apiBase: cfg.apiBase,
-              customPath: item.doc.githubSync?.customPath,
-            },
+              reason: item.isUnbound ? 'new_file_collision' : 'diverged',
+            });
+          } else {
+            result.committed.push({
+              docId: item.doc.id,
+              githubSync: {
+                owner,
+                repo,
+                branch,
+                path: pushed.path,
+                lastSyncedSha: pushed.sha,
+                lastSyncedContent: item.doc.content,
+                lastSyncedAt: Date.now(),
+                htmlUrl: pushed.html_url,
+                provider: cfg.provider,
+                apiBase: cfg.apiBase,
+                customPath: item.doc.githubSync?.customPath,
+              },
+            });
+          }
+        } catch (err) {
+          result.errors.push({
+            docId: item.doc.id,
+            docTitle: item.doc.title,
+            path: item.path,
+            message: err instanceof Error ? err.message : '推送失败',
           });
         }
       }
@@ -1396,54 +1639,153 @@ export async function commitWorkspaceTreeChanges(params: {
     let headCommitSha = '';
     let baseTreeSha = '';
     let treeEntries: GitTreeEntry[] = [];
+    let branchInitError: string | null = null;
     try {
       const branchState = await getBranchHeadAndTree(params.token, owner, repo, branch);
       headCommitSha = branchState.headCommitSha;
       baseTreeSha = branchState.baseTreeSha;
       treeEntries = branchState.treeEntries;
-    } catch {
+    } catch (err) {
       branchReady = false;
+      branchInitError = err instanceof Error ? err.message : '';
     }
 
     if (!branchReady) {
-      // Empty repo / uninitialized branch fallback: push sequentially via Contents API
-      for (const item of items) {
-        const pushed = await pushGitHubFile({
-          token: params.token,
-          owner,
-          repo,
-          branch,
-          path: item.path,
-          content: item.doc.content,
-          message: commitMsg,
+      const looksUninitialized =
+        /empty|not found|无法读取分支|404|409/i.test(branchInitError || '');
+      if (!looksUninitialized) {
+        result.errors.push({
+          path: `${owner}/${repo}@${branch}`,
+          message: branchInitError || '无法读取远程分支状态，已安全中止提交',
         });
-        if (pushed.status === 'conflict') {
-          result.conflicts.push({
-            doc: item.doc,
+        continue;
+      }
+
+      // Empty repo / uninitialized branch fallback: push sequentially via Contents API with full collision checks
+      for (const item of items) {
+        try {
+          if (item.isPathMoved && item.oldPath) {
+            result.errors.push({
+              docId: item.doc.id,
+              docTitle: item.doc.title,
+              path: item.path,
+              message: `远程分支 ${branch} 尚未初始化，无法移动旧路径 ${item.oldPath}`,
+            });
+            continue;
+          }
+
+          // Let real network/auth/5xx errors propagate instead of pretending the file doesn't exist
+          const existing = await fetchGitHubFile(
+            params.token,
+            owner,
+            repo,
+            item.path,
+            branch
+          );
+
+          if (existing) {
+            if (item.isUnbound) {
+              if (existing.content === item.doc.content) {
+                result.committed.push({
+                  docId: item.doc.id,
+                  githubSync: {
+                    owner,
+                    repo,
+                    branch,
+                    path: item.path,
+                    lastSyncedSha: existing.sha,
+                    lastSyncedContent: item.doc.content,
+                    lastSyncedAt: Date.now(),
+                    htmlUrl: existing.html_url,
+                    provider: cfg.provider,
+                    apiBase: cfg.apiBase,
+                    customPath: Boolean(params.customPathByDocId?.[item.doc.id]),
+                  },
+                });
+                result.upToDateCount++;
+                continue;
+              }
+              result.conflicts.push({
+                doc: item.doc,
+                owner,
+                repo,
+                branch,
+                path: item.path,
+                remoteSha: existing.sha,
+                remoteContent: existing.content,
+                htmlUrl: existing.html_url,
+                reason: 'new_file_collision',
+              });
+              continue;
+            }
+            if (
+              item.doc.githubSync &&
+              existing.sha !== item.doc.githubSync.lastSyncedSha &&
+              existing.content !== item.doc.content &&
+              existing.content !== item.doc.githubSync.lastSyncedContent
+            ) {
+              result.conflicts.push({
+                doc: item.doc,
+                owner,
+                repo,
+                branch,
+                path: item.path,
+                remoteSha: existing.sha,
+                remoteContent: existing.content,
+                htmlUrl: existing.html_url,
+                reason: 'diverged',
+              });
+              continue;
+            }
+          }
+
+          const pushed = await pushGitHubFile({
+            token: params.token,
             owner,
             repo,
             branch,
             path: item.path,
-            remoteSha: pushed.remoteSha,
-            remoteContent: pushed.remoteContent,
-            htmlUrl: pushed.html_url,
+            content: item.doc.content,
+            sha: existing?.sha,
+            message: commitMsg,
           });
-        } else {
-          result.committed.push({
-            docId: item.doc.id,
-            githubSync: {
+          if (pushed.status === 'conflict') {
+            result.conflicts.push({
+              doc: item.doc,
               owner,
               repo,
               branch,
-              path: pushed.path,
-              lastSyncedSha: pushed.sha,
-              lastSyncedContent: item.doc.content,
-              lastSyncedAt: Date.now(),
+              path: item.path,
+              remoteSha: pushed.remoteSha,
+              remoteContent: pushed.remoteContent,
               htmlUrl: pushed.html_url,
-              provider: cfg.provider,
-              apiBase: cfg.apiBase,
-              customPath: item.doc.githubSync?.customPath,
-            },
+              reason: item.isUnbound ? 'new_file_collision' : 'diverged',
+            });
+          } else {
+            result.committed.push({
+              docId: item.doc.id,
+              githubSync: {
+                owner,
+                repo,
+                branch,
+                path: pushed.path,
+                lastSyncedSha: pushed.sha,
+                lastSyncedContent: item.doc.content,
+                lastSyncedAt: Date.now(),
+                htmlUrl: pushed.html_url,
+                provider: cfg.provider,
+                apiBase: cfg.apiBase,
+                customPath:
+                  Boolean(params.customPathByDocId?.[item.doc.id]) || item.doc.githubSync?.customPath,
+              },
+            });
+          }
+        } catch (err) {
+          result.errors.push({
+            docId: item.doc.id,
+            docTitle: item.doc.title,
+            path: item.path,
+            message: err instanceof Error ? err.message : '推送失败',
           });
         }
       }
@@ -1454,12 +1796,6 @@ export async function commitWorkspaceTreeChanges(params: {
       treeEntries.filter((e) => e.type === 'blob' && e.sha).map((e) => [e.path, e])
     );
 
-    const movedOutPaths = new Set(
-      items
-        .filter((it) => it.isPathMoved && it.oldPath)
-        .map((it) => it.oldPath as string)
-    );
-
     const treeUpdates: GitTreeEntry[] = [];
     const preparedCommits: Array<{
       docId: string;
@@ -1468,69 +1804,139 @@ export async function commitWorkspaceTreeChanges(params: {
       content: string;
       customPath?: boolean;
     }> = [];
+    // Track which paths are genuinely moving out AND passed source checks so chain moves
+    // can never silently overwrite a destination whose outgoing move was blocked by a conflict.
+    const confirmedMoves: Array<{
+      item: PendingCommitDocItem;
+      oldEntry?: GitTreeEntry;
+      isCustom: boolean;
+    }> = [];
+    const actuallyVacatedOldPaths = new Set<string>();
 
     for (const item of items) {
-      if (item.isPathMoved && item.oldPath) {
-        const oldEntry = entryByPath.get(item.oldPath);
-        if (
-          oldEntry?.sha &&
-          item.doc.githubSync &&
-          oldEntry.sha !== item.doc.githubSync.lastSyncedSha
-        ) {
-          const remoteOld = await fetchGitHubFile(params.token, owner, repo, item.oldPath, branch);
-          if (remoteOld) {
-            result.conflicts.push({
-              doc: item.doc,
-              owner,
-              repo,
-              branch,
-              path: item.oldPath,
-              remoteSha: remoteOld.sha,
-              remoteContent: remoteOld.content,
-              htmlUrl: remoteOld.html_url,
-            });
-            continue;
+      try {
+        const isCustom =
+          Boolean(params.customPathByDocId?.[item.doc.id]) || Boolean(item.doc.githubSync?.customPath);
+        if (item.isPathMoved && item.oldPath) {
+          const oldEntry = entryByPath.get(item.oldPath);
+          if (
+            oldEntry?.sha &&
+            item.doc.githubSync &&
+            oldEntry.sha !== item.doc.githubSync.lastSyncedSha
+          ) {
+            const remoteOld = await fetchGitHubFile(params.token, owner, repo, item.oldPath, branch);
+            if (
+              remoteOld &&
+              remoteOld.content !== item.doc.content &&
+              remoteOld.content !== item.doc.githubSync.lastSyncedContent
+            ) {
+              result.conflicts.push({
+                doc: item.doc,
+                owner,
+                repo,
+                branch,
+                path: item.oldPath,
+                remoteSha: remoteOld.sha,
+                remoteContent: remoteOld.content,
+                htmlUrl: remoteOld.html_url,
+                reason: 'move_source_changed',
+              });
+              continue;
+            }
           }
+          confirmedMoves.push({ item, oldEntry, isCustom });
+          actuallyVacatedOldPaths.add(item.oldPath);
+          continue;
         }
 
-        const destEntry = entryByPath.get(item.path);
-        if (destEntry?.sha && !movedOutPaths.has(item.path)) {
-          const remoteDest = await fetchGitHubFile(params.token, owner, repo, item.path, branch);
-          if (remoteDest) {
+        const remoteEntry = entryByPath.get(item.path);
+        if (item.isUnbound && remoteEntry?.sha) {
+          const remoteFile = await fetchGitHubFile(params.token, owner, repo, item.path, branch);
+          if (remoteFile && remoteFile.content === item.doc.content) {
+            result.committed.push({
+              docId: item.doc.id,
+              githubSync: {
+                owner,
+                repo,
+                branch,
+                path: item.path,
+                lastSyncedSha: remoteFile.sha,
+                lastSyncedContent: item.doc.content,
+                lastSyncedAt: Date.now(),
+                htmlUrl: remoteFile.html_url,
+                provider: cfg.provider,
+                apiBase: cfg.apiBase,
+                customPath: Boolean(params.customPathByDocId?.[item.doc.id]) || undefined,
+              },
+            });
+            result.upToDateCount++;
+            continue;
+          }
+          if (remoteFile) {
             result.conflicts.push({
               doc: item.doc,
               owner,
               repo,
               branch,
               path: item.path,
-              remoteSha: remoteDest.sha,
-              remoteContent: remoteDest.content,
-              htmlUrl: remoteDest.html_url,
+              remoteSha: remoteFile.sha,
+              remoteContent: remoteFile.content,
+              htmlUrl: remoteFile.html_url,
+              reason: 'new_file_collision',
             });
             continue;
           }
         }
 
-        // Remove old path from tree only if it exists in current branch tree
-        if (oldEntry) {
-          treeUpdates.push({
-            path: item.oldPath,
-            mode: oldEntry.mode || '100644',
-            type: 'blob',
-            sha: null,
-          });
+        if (
+          !item.isUnbound &&
+          item.doc.githubSync &&
+          remoteEntry?.sha &&
+          remoteEntry.sha !== item.doc.githubSync.lastSyncedSha
+        ) {
+          const remoteFile = await fetchGitHubFile(params.token, owner, repo, item.path, branch);
+          if (remoteFile) {
+            if (remoteFile.content === item.doc.content) {
+              result.committed.push({
+                docId: item.doc.id,
+                githubSync: {
+                  owner,
+                  repo,
+                  branch,
+                  path: item.path,
+                  lastSyncedSha: remoteFile.sha,
+                  lastSyncedContent: item.doc.content,
+                  lastSyncedAt: Date.now(),
+                  htmlUrl: remoteFile.html_url,
+                  provider: cfg.provider,
+                  apiBase: cfg.apiBase,
+                  customPath: item.doc.githubSync.customPath,
+                },
+              });
+              result.upToDateCount++;
+              continue;
+            }
+            if (remoteFile.content !== item.doc.githubSync.lastSyncedContent) {
+              result.conflicts.push({
+                doc: item.doc,
+                owner,
+                repo,
+                branch,
+                path: item.path,
+                remoteSha: remoteFile.sha,
+                remoteContent: remoteFile.content,
+                htmlUrl: remoteFile.html_url,
+                reason: 'diverged',
+              });
+              continue;
+            }
+          }
         }
 
-        const contentChanged =
-          !item.doc.githubSync || item.doc.content !== item.doc.githubSync.lastSyncedContent;
-        const blobSha =
-          !contentChanged && oldEntry?.sha
-            ? oldEntry.sha
-            : await createGitBlob(params.token, owner, repo, item.doc.content);
-
+        const blobSha = await createGitBlob(params.token, owner, repo, item.doc.content);
         treeUpdates.push({
           path: item.path,
-          mode: oldEntry?.mode || '100644',
+          mode: remoteEntry?.mode || '100644',
           type: 'blob',
           sha: blobSha,
         });
@@ -1539,115 +1945,192 @@ export async function commitWorkspaceTreeChanges(params: {
           path: item.path,
           sha: blobSha,
           content: item.doc.content,
-          customPath: item.doc.githubSync?.customPath,
+          customPath: isCustom || undefined,
         });
-        continue;
+      } catch (err) {
+        result.errors.push({
+          docId: item.doc.id,
+          docTitle: item.doc.title,
+          path: item.path,
+          message: err instanceof Error ? err.message : '准备提交数据失败',
+        });
       }
+    }
 
-      const remoteEntry = entryByPath.get(item.path);
-      if (item.isUnbound && remoteEntry?.sha) {
-        const remoteFile = await fetchGitHubFile(params.token, owner, repo, item.path, branch);
-        if (remoteFile && remoteFile.content === item.doc.content) {
+    // Second pass for moves: check destination collisions with fixed-point pruning so a blocked move
+    // never frees its oldPath for another move to overwrite!
+    let activeMoves = confirmedMoves;
+    const blockedDestSet = new Set<string>();
+    for (const cm of activeMoves) {
+      try {
+        const destEntry = entryByPath.get(cm.item.path);
+        if (destEntry?.sha && !actuallyVacatedOldPaths.has(cm.item.path)) {
+          const remoteDest = await fetchGitHubFile(params.token, owner, repo, cm.item.path, branch);
+          if (remoteDest && remoteDest.content !== cm.item.doc.content) {
+            result.conflicts.push({
+              doc: cm.item.doc,
+              owner,
+              repo,
+              branch,
+              path: cm.item.path,
+              remoteSha: remoteDest.sha,
+              remoteContent: remoteDest.content,
+              htmlUrl: remoteDest.html_url,
+              reason: 'move_dest_collision',
+              oldPath: cm.item.oldPath,
+              oldSha: cm.oldEntry?.sha,
+            });
+            blockedDestSet.add(cm.item.doc.id);
+            if (cm.item.oldPath) actuallyVacatedOldPaths.delete(cm.item.oldPath);
+          }
+        }
+      } catch (err) {
+        result.errors.push({
+          docId: cm.item.doc.id,
+          docTitle: cm.item.doc.title,
+          path: cm.item.path,
+          message: err instanceof Error ? err.message : '检查移动目标路径失败',
+        });
+        blockedDestSet.add(cm.item.doc.id);
+        if (cm.item.oldPath) actuallyVacatedOldPaths.delete(cm.item.oldPath);
+      }
+    }
+
+    // Propagate blocked moves backward along any chain (A->B blocked => B staying => any C->B blocked)
+    let pruned = true;
+    while (pruned) {
+      pruned = false;
+      for (const cm of activeMoves) {
+        if (blockedDestSet.has(cm.item.doc.id)) continue;
+        const destEntry = entryByPath.get(cm.item.path);
+        if (destEntry?.sha && !actuallyVacatedOldPaths.has(cm.item.path)) {
+          try {
+            const remoteDest = await fetchGitHubFile(
+              params.token,
+              owner,
+              repo,
+              cm.item.path,
+              branch
+            );
+            result.conflicts.push({
+              doc: cm.item.doc,
+              owner,
+              repo,
+              branch,
+              path: cm.item.path,
+              remoteSha: remoteDest?.sha || destEntry.sha,
+              remoteContent: remoteDest?.content ?? '',
+              htmlUrl: remoteDest?.html_url,
+              reason: 'move_dest_collision',
+              oldPath: cm.item.oldPath,
+              oldSha: cm.oldEntry?.sha,
+            });
+          } catch (err) {
+            result.errors.push({
+              docId: cm.item.doc.id,
+              docTitle: cm.item.doc.title,
+              path: cm.item.path,
+              message: err instanceof Error ? err.message : '读取链式移动目标冲突文件失败',
+            });
+          }
+          blockedDestSet.add(cm.item.doc.id);
+          if (cm.item.oldPath) actuallyVacatedOldPaths.delete(cm.item.oldPath);
+          pruned = true;
+        }
+      }
+    }
+    activeMoves = activeMoves.filter((cm) => !blockedDestSet.has(cm.item.doc.id));
+
+    for (const cm of activeMoves) {
+      try {
+        if (cm.oldEntry && cm.item.oldPath) {
+          treeUpdates.push({
+            path: cm.item.oldPath,
+            mode: cm.oldEntry.mode || '100644',
+            type: 'blob',
+            sha: null,
+          });
+        }
+        const contentChanged =
+          !cm.item.doc.githubSync ||
+          cm.item.doc.content !== cm.item.doc.githubSync.lastSyncedContent;
+        const blobSha =
+          !contentChanged && cm.oldEntry?.sha
+            ? cm.oldEntry.sha
+            : await createGitBlob(params.token, owner, repo, cm.item.doc.content);
+
+        treeUpdates.push({
+          path: cm.item.path,
+          mode: cm.oldEntry?.mode || '100644',
+          type: 'blob',
+          sha: blobSha,
+        });
+        preparedCommits.push({
+          docId: cm.item.doc.id,
+          path: cm.item.path,
+          sha: blobSha,
+          content: cm.item.doc.content,
+          customPath: cm.isCustom || undefined,
+        });
+      } catch (err) {
+        result.errors.push({
+          docId: cm.item.doc.id,
+          docTitle: cm.item.doc.title,
+          path: cm.item.path,
+          message: err instanceof Error ? err.message : '准备移动提交数据失败',
+        });
+      }
+    }
+
+    // Deduplicate treeUpdates by path: a write (sha !== null) MUST always win over a delete (sha: null)
+    // so chain moves / swaps (a.md->b.md, b.md->c.md) can never accidentally delete a newly written path.
+    const dedupUpdatesMap = new Map<string, GitTreeEntry>();
+    for (const entry of treeUpdates) {
+      const existing = dedupUpdatesMap.get(entry.path);
+      if (!existing) {
+        dedupUpdatesMap.set(entry.path, entry);
+      } else if (entry.sha !== null) {
+        dedupUpdatesMap.set(entry.path, entry);
+      }
+    }
+    const finalTreeUpdates = Array.from(dedupUpdatesMap.values());
+
+    if (finalTreeUpdates.length > 0) {
+      try {
+        await commitTreeAndFastForward({
+          token: params.token,
+          owner,
+          repo,
+          branch,
+          headCommitSha,
+          baseTreeSha,
+          treeUpdates: finalTreeUpdates,
+          message: commitMsg,
+        });
+
+        const now = Date.now();
+        for (const pc of preparedCommits) {
           result.committed.push({
-            docId: item.doc.id,
+            docId: pc.docId,
             githubSync: {
               owner,
               repo,
               branch,
-              path: item.path,
-              lastSyncedSha: remoteFile.sha,
-              lastSyncedContent: item.doc.content,
-              lastSyncedAt: Date.now(),
-              htmlUrl: remoteFile.html_url,
+              path: pc.path,
+              lastSyncedSha: pc.sha,
+              lastSyncedContent: pc.content,
+              lastSyncedAt: now,
+              htmlUrl: `${cfg.webBase}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/blob/${encodeGitHubPath(branch)}/${encodeGitHubPath(pc.path)}`,
               provider: cfg.provider,
               apiBase: cfg.apiBase,
+              customPath: pc.customPath,
             },
           });
-          result.upToDateCount++;
-          continue;
         }
-        if (remoteFile) {
-          result.conflicts.push({
-            doc: item.doc,
-            owner,
-            repo,
-            branch,
-            path: item.path,
-            remoteSha: remoteFile.sha,
-            remoteContent: remoteFile.content,
-            htmlUrl: remoteFile.html_url,
-          });
-          continue;
-        }
-      }
-
-      if (
-        !item.isUnbound &&
-        item.doc.githubSync &&
-        remoteEntry?.sha &&
-        remoteEntry.sha !== item.doc.githubSync.lastSyncedSha
-      ) {
-        const remoteFile = await fetchGitHubFile(params.token, owner, repo, item.path, branch);
-        if (remoteFile) {
-          result.conflicts.push({
-            doc: item.doc,
-            owner,
-            repo,
-            branch,
-            path: item.path,
-            remoteSha: remoteFile.sha,
-            remoteContent: remoteFile.content,
-            htmlUrl: remoteFile.html_url,
-          });
-          continue;
-        }
-      }
-
-      const blobSha = await createGitBlob(params.token, owner, repo, item.doc.content);
-      treeUpdates.push({
-        path: item.path,
-        mode: remoteEntry?.mode || '100644',
-        type: 'blob',
-        sha: blobSha,
-      });
-      preparedCommits.push({
-        docId: item.doc.id,
-        path: item.path,
-        sha: blobSha,
-        content: item.doc.content,
-        customPath: item.doc.githubSync?.customPath,
-      });
-    }
-
-    if (treeUpdates.length > 0) {
-      await commitTreeAndFastForward({
-        token: params.token,
-        owner,
-        repo,
-        branch,
-        headCommitSha,
-        baseTreeSha,
-        treeUpdates,
-        message: commitMsg,
-      });
-
-      const now = Date.now();
-      for (const pc of preparedCommits) {
-        result.committed.push({
-          docId: pc.docId,
-          githubSync: {
-            owner,
-            repo,
-            branch,
-            path: pc.path,
-            lastSyncedSha: pc.sha,
-            lastSyncedContent: pc.content,
-            lastSyncedAt: now,
-            htmlUrl: `${cfg.webBase}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/blob/${encodeGitHubPath(branch)}/${encodeGitHubPath(pc.path)}`,
-            provider: cfg.provider,
-            apiBase: cfg.apiBase,
-            customPath: pc.customPath,
-          },
+      } catch (err) {
+        result.errors.push({
+          path: `${owner}/${repo}@${branch}`,
+          message: err instanceof Error ? err.message : 'Git Tree 提交失败',
         });
       }
     }

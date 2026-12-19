@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Github,
   X,
@@ -6,12 +6,11 @@ import {
   LogOut,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   GitBranch,
   FolderGit2,
   FileCode2,
   ArrowDownToLine,
-  ArrowUpFromLine,
-  Link2,
   Unlink,
   Copy,
   Check,
@@ -27,6 +26,8 @@ import {
   FolderTree,
   ChevronDown,
   ChevronUp,
+  FileText,
+  SlidersHorizontal,
 } from 'lucide-react';
 import {
   DocItem,
@@ -56,12 +57,19 @@ import {
   GitProviderConfig,
   isTrustedOAuthOrigin,
   moveOrRenameGitHubFileAtomic,
-  pushGitHubFile,
   resolveGitEndpoints,
   saveGitHubToken,
   saveGitProviderConfig,
   WorkspaceTreeCommitResult,
 } from '../services/githubSync';
+
+type CommitBannerState =
+  | { phase: 'idle' }
+  | { phase: 'success'; headline: string; detail?: string }
+  | { phase: 'up_to_date'; headline: string }
+  | { phase: 'partial_conflict'; headline: string; detail?: string }
+  | { phase: 'partial_error'; headline: string; detail?: string }
+  | { phase: 'error'; headline: string };
 
 interface GitHubSyncModalProps {
   isOpen: boolean;
@@ -75,6 +83,10 @@ interface GitHubSyncModalProps {
   syncPrefs: GitSyncPreferences;
   onUpdateSyncPrefs: (partial: Partial<GitSyncPreferences>) => void;
   onCommitWorkspaceTree: (message?: string) => Promise<WorkspaceTreeCommitResult>;
+  onCommitSingleDoc: (
+    docId: string,
+    options?: { message?: string; repoFull?: string; branch?: string; customPath?: string }
+  ) => Promise<WorkspaceTreeCommitResult>;
   onPullWorkspaceTree: (
     owner: string,
     repo: string,
@@ -94,7 +106,7 @@ interface GitHubSyncModalProps {
     provider?: GitProviderType;
     apiBase?: string;
   }) => void;
-  onSyncDocNow: (doc: DocItem) => Promise<void>;
+  onSyncDocNow: (doc: DocItem) => Promise<'synced' | 'conflict'>;
   onSyncAllLinked: () => Promise<{ synced: number; conflicts: number; errors: string[] }>;
 }
 
@@ -110,6 +122,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   syncPrefs,
   onUpdateSyncPrefs,
   onCommitWorkspaceTree,
+  onCommitSingleDoc,
   onPullWorkspaceTree,
   onTokenChanged,
   onLinkAndUpdateDoc,
@@ -120,8 +133,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   const [connecting, setConnecting] = useState(false);
   const [patInput, setPatInput] = useState('');
   const [verifyingPat, setVerifyingPat] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [banner, setBanner] = useState<CommitBannerState>({ phase: 'idle' });
 
   const [repos, setRepos] = useState<GitHubRepo[]>([]);
   const [selectedRepoFull, setSelectedRepoFull] = useState(() => syncPrefs.defaultRepoFull || '');
@@ -129,8 +141,12 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   const [selectedBranch, setSelectedBranch] = useState(() => syncPrefs.defaultBranch || 'main');
   const [files, setFiles] = useState<GitHubTreeFile[]>([]);
   const [fileSearch, setFileSearch] = useState('');
+  const [showRemoteBrowser, setShowRemoteBrowser] = useState(false);
+
+  const [singleDocMsg, setSingleDocMsg] = useState('');
+  const [showCustomPathBox, setShowCustomPathBox] = useState(false);
   const [targetPath, setTargetPath] = useState('');
-  const [commitMessage, setCommitMessage] = useState('');
+
   const [treeCommitMessage, setTreeCommitMessage] = useState('');
   const [showPendingList, setShowPendingList] = useState(true);
   const [loadingRepos, setLoadingRepos] = useState(false);
@@ -182,15 +198,17 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
         stopPolling();
         popupRef.current = null;
         setConnecting(false);
-        setError(null);
         saveGitHubToken(event.data.token, 'oauth');
-        setStatusMsg('GitHub OAuth 授权成功！前端将直连 api.github.com 同步。');
+        setBanner({
+          phase: 'success',
+          headline: 'GitHub OAuth 授权成功！前端将直连 api.github.com 同步。',
+        });
         void onTokenChanged(event.data.token);
       } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
         stopPolling();
         popupRef.current = null;
         setConnecting(false);
-        setError(event.data.error || 'GitHub 授权失败');
+        setBanner({ phase: 'error', headline: event.data.error || 'GitHub 授权失败' });
       }
     };
     window.addEventListener('message', handleMessage);
@@ -206,34 +224,29 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     setProviderConfig(saved);
     setProviderInput(saved.provider);
     setServerUrlInput(saved.serverUrl);
-    setError(null);
-    setStatusMsg(null);
+    setBanner({ phase: 'idle' });
     setShowCreatePrivateRepo(false);
     setShowManualRepo(false);
+    setShowCustomPathBox(false);
   }, [isOpen]);
 
-  // Load repos directly from configured Git server when connected
   useEffect(() => {
     if (!isOpen || !token) return;
     setLoadingRepos(true);
-    setError(null);
     fetchGitHubRepos(token)
       .then((list) => {
         setRepos(list);
-        if (currentDoc?.githubSync) {
+        if (syncPrefs.defaultRepoFull) {
+          setSelectedRepoFull(syncPrefs.defaultRepoFull);
+          setSelectedBranch(syncPrefs.defaultBranch || 'main');
+        } else if (currentDoc?.githubSync) {
           const linkedFull = `${currentDoc.githubSync.owner}/${currentDoc.githubSync.repo}`;
           setSelectedRepoFull(linkedFull);
           setSelectedBranch(currentDoc.githubSync.branch);
-          setTargetPath(currentDoc.githubSync.path);
-          if (!syncPrefs.defaultRepoFull) {
-            onUpdateSyncPrefs({
-              defaultRepoFull: linkedFull,
-              defaultBranch: currentDoc.githubSync.branch,
-            });
-          }
-        } else if (syncPrefs.defaultRepoFull) {
-          setSelectedRepoFull(syncPrefs.defaultRepoFull);
-          setSelectedBranch(syncPrefs.defaultBranch || 'main');
+          onUpdateSyncPrefs({
+            defaultRepoFull: linkedFull,
+            defaultBranch: currentDoc.githubSync.branch,
+          });
         } else if (list.length > 0) {
           const defaultBranch = list[0].default_branch || 'main';
           setSelectedRepoFull(list[0].full_name);
@@ -244,11 +257,12 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
           });
         }
       })
-      .catch((err) => setError(err instanceof Error ? err.message : '加载仓库失败'))
+      .catch((err) =>
+        setBanner({ phase: 'error', headline: err instanceof Error ? err.message : '加载仓库失败' })
+      )
       .finally(() => setLoadingRepos(false));
   }, [isOpen, token]);
 
-  // Load branches directly from api.github.com
   useEffect(() => {
     if (!isOpen || !token || !selectedRepoFull) return;
     const [owner, repo] = selectedRepoFull.split('/');
@@ -266,7 +280,17 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
       .catch(() => {});
   }, [isOpen, token, selectedRepoFull]);
 
-  // Load markdown tree directly from api.github.com
+  const refreshTreeBestEffort = (repoFull?: string, branchName?: string) => {
+    const rFull = repoFull || selectedRepoFull;
+    const bName = branchName || selectedBranch;
+    if (!token || !rFull || !bName) return;
+    const [owner, repo] = rFull.split('/');
+    if (!owner || !repo) return;
+    fetchGitHubTree(token, owner, repo, bName)
+      .then((list) => setFiles(list))
+      .catch(() => {});
+  };
+
   useEffect(() => {
     if (!isOpen || !token || !selectedRepoFull || !selectedBranch) return;
     const [owner, repo] = selectedRepoFull.split('/');
@@ -279,18 +303,80 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   }, [isOpen, token, selectedRepoFull, selectedBranch]);
 
   useEffect(() => {
-    if (currentDoc?.githubSync) {
+    if (!currentDoc) return;
+    if (currentDoc.githubSync) {
       setTargetPath(currentDoc.githubSync.path);
-    } else if (currentDoc) {
+    } else {
       setTargetPath(deriveDocTreePath(currentDoc, folders));
     }
-  }, [currentDoc?.id, currentDoc?.folderId, currentDoc?.title, folders]);
+  }, [currentDoc?.id, currentDoc?.folderId, currentDoc?.title, currentDoc?.githubSync?.path, folders]);
+
+  const applyCommitSummaryToBanner = (
+    scopeLabel: string,
+    summary: WorkspaceTreeCommitResult
+  ) => {
+    if (summary.errors.length > 0 && summary.committed.length > 0) {
+      setBanner({
+        phase: 'partial_error',
+        headline: `${scopeLabel}：已成功 Commit ${summary.committed.length} 篇，但有 ${summary.errors.length} 篇失败`,
+        detail: summary.errors.map((e) => `${e.docTitle || e.path || ''}: ${e.message}`).join('；'),
+      });
+      return;
+    }
+    if (summary.errors.length > 0) {
+      setBanner({
+        phase: 'error',
+        headline: `${scopeLabel}失败：${summary.errors.map((e) => e.message).join('；')}`,
+      });
+      return;
+    }
+    if (summary.conflicts.length > 0) {
+      setBanner({
+        phase: 'partial_conflict',
+        headline:
+          summary.committed.length > 0
+            ? `${scopeLabel}：已提交 ${summary.committed.length} 篇，另有 ${summary.conflicts.length} 篇冲突待裁决`
+            : `${scopeLabel}检测到 ${summary.conflicts.length} 篇冲突`,
+        detail: '请在顶层冲突裁决弹窗中逐块合并或确认保留版本。',
+      });
+      return;
+    }
+    if (summary.committed.length === 0) {
+      setBanner({
+        phase: 'up_to_date',
+        headline: `${scopeLabel}：当前内容与远程仓库完全一致，无需重复 Commit。`,
+      });
+      return;
+    }
+    setBanner({
+      phase: 'success',
+      headline: `${scopeLabel}成功！已推送 ${summary.committed.length} 篇文档至远程仓库`,
+      detail: summary.committed.map((c) => c.githubSync.path).slice(0, 4).join('、') +
+        (summary.committed.length > 4 ? ` 等 ${summary.committed.length} 个文件` : ''),
+    });
+  };
+
+  const singleDocPending = useMemo(() => {
+    if (!connected || !currentDoc) return null;
+    const allPending = getPendingCommitDocs(
+      [currentDoc],
+      folders,
+      syncPrefs,
+      providerConfig.apiBase,
+      {
+        includeUnboundEvenIfDisabled: true,
+        targetRepoFull: selectedRepoFull || syncPrefs.defaultRepoFull,
+        targetBranch: selectedBranch || syncPrefs.defaultBranch,
+      }
+    );
+    return allPending[0] || null;
+  }, [connected, currentDoc, folders, syncPrefs, providerConfig.apiBase, selectedRepoFull, selectedBranch]);
 
   if (!isOpen) return null;
 
   const handleProviderChange = (nextProvider: GitProviderType) => {
     setProviderInput(nextProvider);
-    setError(null);
+    setBanner({ phase: 'idle' });
     const saved = saveGitProviderConfig(nextProvider, serverUrlInput);
     setProviderConfig(saved);
   };
@@ -302,8 +388,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   };
 
   const handleOAuthConnect = async () => {
-    setError(null);
-    setStatusMsg(null);
+    setBanner({ phase: 'idle' });
     const saved = saveGitProviderConfig('github', '');
     setProviderConfig(saved);
     setConnecting(true);
@@ -312,7 +397,10 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
       const popup = window.open(url, 'oauth_popup', 'width=620,height=720');
       if (!popup) {
         setConnecting(false);
-        setError('浏览器拦截了授权弹窗，请允许弹出窗口后重试。');
+        setBanner({
+          phase: 'error',
+          headline: '浏览器拦截了授权弹窗，请允许弹出窗口后重试。',
+        });
         return;
       }
       popupRef.current = popup;
@@ -325,7 +413,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
       }, 500);
     } catch (err) {
       setConnecting(false);
-      setError(err instanceof Error ? err.message : '发起 GitHub 授权失败');
+      setBanner({ phase: 'error', headline: err instanceof Error ? err.message : '发起 GitHub 授权失败' });
     }
   };
 
@@ -334,13 +422,12 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     const cleaned = patInput.trim();
     if (!cleaned) return;
     if (providerInput !== 'github' && !serverUrlInput.trim()) {
-      setError('请先填写自建 Git 仓库服务器地址');
+      setBanner({ phase: 'error', headline: '请先填写自建 Git 仓库服务器地址' });
       return;
     }
     const saved = saveGitProviderConfig(providerInput, serverUrlInput);
     setProviderConfig(saved);
-    setError(null);
-    setStatusMsg(null);
+    setBanner({ phase: 'idle' });
     setVerifyingPat(true);
     try {
       const u = await fetchGitHubUser(cleaned);
@@ -350,10 +437,16 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
         saved.provider === 'github'
           ? 'GitHub'
           : `${saved.provider === 'gitea' ? 'Gitea/Forgejo' : 'GHE'} (${saved.serverUrl})`;
-      setStatusMsg(`已通过 Token 连接 ${serverLabel} 账号 (@${u.login})`);
+      setBanner({
+        phase: 'success',
+        headline: `已通过 Token 连接 ${serverLabel} 账号 (@${u.login})`,
+      });
       await onTokenChanged(cleaned);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Token 验证失败，请检查权限或服务器跨域设置');
+      setBanner({
+        phase: 'error',
+        headline: err instanceof Error ? err.message : 'Token 验证失败，请检查权限或服务器跨域设置',
+      });
     } finally {
       setVerifyingPat(false);
     }
@@ -365,7 +458,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     setRepos([]);
     setFiles([]);
     setSelectedRepoFull('');
-    setStatusMsg('已退出 Git 仓库同步会话');
+    setBanner({ phase: 'up_to_date', headline: '已退出 Git 仓库同步会话' });
   };
 
   const handleSelectRepoChange = (repoFull: string) => {
@@ -391,8 +484,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     e.preventDefault();
     if (!token || !newPrivateRepoName.trim()) return;
     setCreatingRepo(true);
-    setError(null);
-    setStatusMsg(null);
+    setBanner({ phase: 'idle' });
     try {
       const created = await createPrivateRepo(token, newPrivateRepoName, newPrivateRepoDesc);
       const nextBranch = created.default_branch || 'main';
@@ -406,9 +498,15 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
       setNewPrivateRepoName('');
       setNewPrivateRepoDesc('');
       setShowCreatePrivateRepo(false);
-      setStatusMsg(`已创建并设为默认 Private 私有仓库：${created.full_name}`);
+      setBanner({
+        phase: 'success',
+        headline: `已创建并设为默认 Private 私有仓库：${created.full_name}`,
+      });
     } catch (err) {
-      setError(err instanceof Error ? err.message : '创建 Private 仓库失败');
+      setBanner({
+        phase: 'error',
+        headline: err instanceof Error ? err.message : '创建 Private 仓库失败',
+      });
     } finally {
       setCreatingRepo(false);
     }
@@ -424,13 +522,15 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
       .replace(/^\/+|\/+$/g, '')
       .split('/');
     if (parts.length < 2 || !parts[0] || !parts[1]) {
-      setError('请输入正确的仓库路径格式，例如 owner/private-notes');
+      setBanner({
+        phase: 'error',
+        headline: '请输入正确的仓库路径格式，例如 owner/private-notes',
+      });
       return;
     }
     const [owner, repo] = parts;
     setLoadingManualRepo(true);
-    setError(null);
-    setStatusMsg(null);
+    setBanner({ phase: 'idle' });
     try {
       const found = await fetchGitHubRepo(token, owner, repo);
       const nextBranch = found.default_branch || 'main';
@@ -443,89 +543,97 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
       });
       setManualRepoInput('');
       setShowManualRepo(false);
-      setStatusMsg(`已添加并切换至默认仓库：${found.full_name}${found.private ? ' (Private)' : ''}`);
+      setBanner({
+        phase: 'success',
+        headline: `已添加并切换至默认仓库：${found.full_name}${found.private ? ' (Private)' : ''}`,
+      });
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载指定仓库失败');
+      setBanner({
+        phase: 'error',
+        headline: err instanceof Error ? err.message : '加载指定仓库失败',
+      });
     } finally {
       setLoadingManualRepo(false);
     }
   };
 
-  const handleBindAndPushCurrentDoc = async () => {
-    if (!token || !currentDoc || !selectedRepoFull || !targetPath.trim()) return;
-    const [owner, repo] = selectedRepoFull.split('/');
-    const cleanPath = targetPath.trim().replace(/^\/+/, '');
+  const handleCommitTreeNow = async () => {
     setBusyAction(true);
-    setError(null);
-    setStatusMsg(null);
+    setBanner({ phase: 'idle' });
     try {
-      const existingRemote = await fetchGitHubFile(token, owner, repo, cleanPath, selectedBranch);
-      const isCustomPath = cleanPath !== deriveDocTreePath(currentDoc, folders);
-      if (existingRemote) {
-        const updatedDoc: DocItem = {
-          ...currentDoc,
-          githubSync: {
-            owner,
-            repo,
-            branch: selectedBranch,
-            path: cleanPath,
-            lastSyncedSha: existingRemote.sha,
-            lastSyncedContent:
-              currentDoc.githubSync?.path === cleanPath
-                ? currentDoc.githubSync.lastSyncedContent
-                : '',
-            lastSyncedAt: Date.now(),
-            htmlUrl: existingRemote.html_url,
-            provider: providerConfig.provider,
-            apiBase: providerConfig.apiBase,
-            customPath: isCustomPath,
-          },
-        };
-        if (currentDoc.content === existingRemote.content) {
-          onLinkAndUpdateDoc(currentDoc.id, {
-            githubSync: {
-              ...updatedDoc.githubSync!,
-              lastSyncedContent: existingRemote.content,
-            },
-          });
-          setStatusMsg(`已绑定并确认与 ${cleanPath} 内容完全一致`);
-        } else {
-          onLinkAndUpdateDoc(currentDoc.id, { githubSync: updatedDoc.githubSync });
-          await onSyncDocNow(updatedDoc);
-        }
-      } else {
-        const res = await pushGitHubFile({
-          token,
-          owner,
-          repo,
-          branch: selectedBranch,
-          path: cleanPath,
-          content: currentDoc.content,
-          message: commitMessage.trim() || `Add ${cleanPath} from StackEdit MD Editor`,
-        });
-        if (res.status === 'pushed') {
-          onLinkAndUpdateDoc(currentDoc.id, {
-            githubSync: {
-              owner,
-              repo,
-              branch: selectedBranch,
-              path: cleanPath,
-              lastSyncedSha: res.sha,
-              lastSyncedContent: currentDoc.content,
-              lastSyncedAt: Date.now(),
-              htmlUrl: res.html_url,
-              provider: providerConfig.provider,
-              apiBase: providerConfig.apiBase,
-              customPath: isCustomPath,
-            },
-          });
-          setStatusMsg(`成功创建并推送至 ${owner}/${repo}/${cleanPath}`);
-          const refreshedTree = await fetchGitHubTree(token, owner, repo, selectedBranch);
-          setFiles(refreshedTree);
-        }
-      }
+      const summary = await onCommitWorkspaceTree(treeCommitMessage.trim() || undefined);
+      setTreeCommitMessage('');
+      applyCommitSummaryToBanner('整棵树 Commit', summary);
+      refreshTreeBestEffort();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '绑定/推送失败');
+      setBanner({
+        phase: 'error',
+        headline: err instanceof Error ? err.message : '整棵树 Commit 失败',
+      });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handlePullTreeNow = async () => {
+    const repoTarget = selectedRepoFull || syncPrefs.defaultRepoFull;
+    const branchTarget = selectedBranch || syncPrefs.defaultBranch || 'main';
+    if (!token || !repoTarget) return;
+    const [owner, repo] = repoTarget.split('/');
+    if (!owner || !repo) return;
+    setBusyAction(true);
+    setBanner({ phase: 'idle' });
+    try {
+      const summary = await onPullWorkspaceTree(owner, repo, branchTarget);
+      if (summary.conflicts > 0) {
+        setBanner({
+          phase: 'partial_conflict',
+          headline: `整棵树拉取完成（新导入 ${summary.imported} 篇，更新 ${summary.updated} 篇），发现 ${summary.conflicts} 篇冲突待裁决`,
+        });
+      } else {
+        setBanner({
+          phase: 'success',
+          headline: `整棵树拉取完成：新导入 ${summary.imported} 篇，更新 ${summary.updated} 篇，一致 ${summary.upToDate} 篇`,
+        });
+      }
+      refreshTreeBestEffort(repoTarget, branchTarget);
+    } catch (err) {
+      setBanner({
+        phase: 'error',
+        headline: err instanceof Error ? err.message : '拉取整棵远程目录树失败',
+      });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleCommitSingleDocNow = async () => {
+    if (!token || !currentDoc) return;
+    const effectiveRepo = selectedRepoFull || syncPrefs.defaultRepoFull;
+    const effectiveBranch = selectedBranch || syncPrefs.defaultBranch || 'main';
+    if (!currentDoc.githubSync && !effectiveRepo) {
+      setBanner({ phase: 'error', headline: '请先在上方选择或新建一个默认仓库' });
+      return;
+    }
+
+    setBusyAction(true);
+    setBanner({ phase: 'idle' });
+    try {
+      const cleanCustom = showCustomPathBox ? targetPath.trim().replace(/^\/+/, '') : undefined;
+      const summary = await onCommitSingleDoc(currentDoc.id, {
+        message: singleDocMsg.trim() || undefined,
+        repoFull: effectiveRepo,
+        branch: effectiveBranch,
+        customPath: cleanCustom,
+      });
+      setSingleDocMsg('');
+      applyCommitSummaryToBanner('单篇 Commit', summary);
+      refreshTreeBestEffort();
+    } catch (err) {
+      setBanner({
+        phase: 'error',
+        headline: err instanceof Error ? err.message : '单篇 Commit 失败',
+      });
     } finally {
       setBusyAction(false);
     }
@@ -539,8 +647,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     if (cleanNew === oldPath) return;
 
     setBusyAction(true);
-    setError(null);
-    setStatusMsg(null);
+    setBanner({ phase: 'idle' });
     try {
       const localDirty = currentDoc.content !== lastSyncedContent;
       const moved = await moveOrRenameGitHubFileAtomic({
@@ -552,8 +659,9 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
         newPath: cleanNew,
         expectedSourceSha: lastSyncedSha,
         contentOverride: localDirty ? currentDoc.content : undefined,
-        message: commitMessage.trim() || `Move ${oldPath} -> ${cleanNew}`,
+        message: singleDocMsg.trim() || `Move ${oldPath} -> ${cleanNew}`,
       });
+      const expectedTree = deriveDocTreePath(currentDoc, folders);
       onLinkAndUpdateDoc(currentDoc.id, {
         githubSync: {
           owner,
@@ -566,13 +674,19 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
           htmlUrl: moved.htmlUrl,
           provider: providerConfig.provider,
           apiBase: providerConfig.apiBase,
+          customPath: moved.path !== expectedTree,
         },
       });
-      setStatusMsg(`已在单次 Commit 中原子移动：${oldPath} → ${moved.path}`);
-      const refreshedTree = await fetchGitHubTree(token, owner, repo, branch);
-      setFiles(refreshedTree);
+      setBanner({
+        phase: 'success',
+        headline: `已在单次 Commit 中原子移动：${oldPath} → ${moved.path}`,
+      });
+      refreshTreeBestEffort(`${owner}/${repo}`, branch);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '原子移动文件失败');
+      setBanner({
+        phase: 'error',
+        headline: err instanceof Error ? err.message : '原子移动文件失败',
+      });
     } finally {
       setBusyAction(false);
     }
@@ -585,8 +699,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     if (cleanNew === oldPath) return;
 
     setBusyAction(true);
-    setError(null);
-    setStatusMsg(null);
+    setBanner({ phase: 'idle' });
     try {
       const copied = await copyGitHubFileAtomic({
         token,
@@ -596,13 +709,43 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
         sourcePath: oldPath,
         destPath: cleanNew,
         content: currentDoc.content,
-        message: commitMessage.trim() || `Copy ${oldPath} -> ${cleanNew}`,
+        message: singleDocMsg.trim() || `Copy ${oldPath} -> ${cleanNew}`,
       });
-      setStatusMsg(`已在仓库中原子复制创建：${copied.path}（原文件 ${oldPath} 保留不变）`);
-      const refreshedTree = await fetchGitHubTree(token, owner, repo, branch);
-      setFiles(refreshedTree);
+      setBanner({
+        phase: 'success',
+        headline: `已在仓库中原子复制创建：${copied.path}（原文件 ${oldPath} 保留不变）`,
+      });
+      refreshTreeBestEffort(`${owner}/${repo}`, branch);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '原子复制文件失败');
+      setBanner({
+        phase: 'error',
+        headline: err instanceof Error ? err.message : '原子复制文件失败',
+      });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleBindCustomPathAndPush = async () => {
+    if (!token || !currentDoc || !selectedRepoFull || !targetPath.trim()) return;
+    const cleanPath = targetPath.trim().replace(/^\/+/, '');
+    setBusyAction(true);
+    setBanner({ phase: 'idle' });
+    try {
+      const summary = await onCommitSingleDoc(currentDoc.id, {
+        message: singleDocMsg.trim() || `Add ${cleanPath}`,
+        repoFull: selectedRepoFull,
+        branch: selectedBranch,
+        customPath: cleanPath,
+      });
+      setSingleDocMsg('');
+      applyCommitSummaryToBanner('自定义路径单篇 Commit', summary);
+      refreshTreeBestEffort();
+    } catch (err) {
+      setBanner({
+        phase: 'error',
+        headline: err instanceof Error ? err.message : '绑定/推送自定义路径失败',
+      });
     } finally {
       setBusyAction(false);
     }
@@ -612,8 +755,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     if (!token || !selectedRepoFull) return;
     const [owner, repo] = selectedRepoFull.split('/');
     setBusyAction(true);
-    setError(null);
-    setStatusMsg(null);
+    setBanner({ phase: 'idle' });
     try {
       const data = await fetchGitHubFile(token, owner, repo, file.path, selectedBranch);
       if (!data) throw new Error('文件不存在');
@@ -631,9 +773,12 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
         provider: providerConfig.provider,
         apiBase: providerConfig.apiBase,
       });
-      setStatusMsg(`已拉取并打开 ${file.path}`);
+      setBanner({ phase: 'success', headline: `已拉取并打开 ${file.path}` });
     } catch (err) {
-      setError(err instanceof Error ? err.message : '拉取文件失败');
+      setBanner({
+        phase: 'error',
+        headline: err instanceof Error ? err.message : '拉取文件失败',
+      });
     } finally {
       setBusyAction(false);
     }
@@ -641,66 +786,28 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
 
   const handleBatchSyncAll = async () => {
     setBusyAction(true);
-    setError(null);
-    setStatusMsg(null);
+    setBanner({ phase: 'idle' });
     try {
       const summary = await onSyncAllLinked();
-      setStatusMsg(
-        `批量同步完成：${summary.synced} 个文档已更新/一致，${summary.conflicts} 个冲突待处理`
-      );
-      if (summary.errors.length > 0) {
-        setError(summary.errors.join('；'));
-      }
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const handleCommitTreeNow = async () => {
-    setBusyAction(true);
-    setError(null);
-    setStatusMsg(null);
-    try {
-      const summary = await onCommitWorkspaceTree(treeCommitMessage.trim() || undefined);
-      setTreeCommitMessage('');
-      if (summary.committed.length === 0 && summary.conflicts.length === 0) {
-        setStatusMsg('整棵树工作区当前没有需要 Commit 的修改。');
+      if (summary.errors.length > 0 && summary.synced > 0) {
+        setBanner({
+          phase: 'partial_error',
+          headline: `批量同步：${summary.synced} 篇完成，${summary.conflicts} 篇冲突，${summary.errors.length} 篇错误`,
+          detail: summary.errors.join('；'),
+        });
+      } else if (summary.errors.length > 0) {
+        setBanner({ phase: 'error', headline: summary.errors.join('；') });
+      } else if (summary.conflicts > 0) {
+        setBanner({
+          phase: 'partial_conflict',
+          headline: `批量同步：${summary.synced} 篇已更新/一致，${summary.conflicts} 篇存在冲突待裁决`,
+        });
       } else {
-        setStatusMsg(
-          `整棵树 Commit 完成：已推送 ${summary.committed.length} 篇文档，${summary.conflicts.length} 篇冲突待处理`
-        );
+        setBanner({
+          phase: 'success',
+          headline: `批量双向同步完成：全部 ${summary.synced} 篇已绑文档均已同步`,
+        });
       }
-      if (selectedRepoFull && selectedBranch && token) {
-        const [owner, repo] = selectedRepoFull.split('/');
-        if (owner && repo) {
-          fetchGitHubTree(token, owner, repo, selectedBranch)
-            .then((list) => setFiles(list))
-            .catch(() => {});
-        }
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '整棵树 Commit 失败');
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const handlePullTreeNow = async () => {
-    const repoTarget = selectedRepoFull || syncPrefs.defaultRepoFull;
-    const branchTarget = selectedBranch || syncPrefs.defaultBranch || 'main';
-    if (!token || !repoTarget) return;
-    const [owner, repo] = repoTarget.split('/');
-    if (!owner || !repo) return;
-    setBusyAction(true);
-    setError(null);
-    setStatusMsg(null);
-    try {
-      const summary = await onPullWorkspaceTree(owner, repo, branchTarget);
-      setStatusMsg(
-        `整棵树拉取完成：新导入 ${summary.imported} 篇，更新 ${summary.updated} 篇，无变化 ${summary.upToDate} 篇，冲突 ${summary.conflicts} 篇`
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '拉取整棵远程目录树失败');
     } finally {
       setBusyAction(false);
     }
@@ -713,6 +820,38 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   const filteredFiles = files.filter((f) =>
     f.path.toLowerCase().includes(fileSearch.trim().toLowerCase())
   );
+
+  const singleDocStatusBadge = (() => {
+    if (!currentDoc) return null;
+    if (singleDocPending?.isPathMoved) {
+      return {
+        label: '路径待迁移',
+        cls: 'bg-indigo-500/15 text-indigo-400 border-indigo-500/30',
+      };
+    }
+    if (!currentDoc.githubSync) {
+      return {
+        label: '未绑定 · 待 Add & Commit',
+        cls: 'bg-sky-500/15 text-sky-400 border-sky-500/30',
+      };
+    }
+    if (singleDocPending || currentDoc.content !== currentDoc.githubSync.lastSyncedContent) {
+      return {
+        label: '本地有修改 · 待 Commit',
+        cls: 'bg-amber-500/15 text-amber-400 border-amber-500/30',
+      };
+    }
+    return {
+      label: '已与远程同步一致',
+      cls: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
+    };
+  })();
+
+  const expectedSingleDocPath = currentDoc
+    ? singleDocPending?.path ||
+      currentDoc.githubSync?.path ||
+      deriveDocTreePath(currentDoc, folders)
+    : '';
 
   return (
     <div
@@ -735,10 +874,10 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
             </div>
             <div>
               <h2 className="text-sm font-bold text-slate-100 theme-light:text-slate-900">
-                Git 仓库直连同步（支持 Private 与自建仓库）
+                Git 仓库直连同步与 Commit 中心
               </h2>
               <p className="text-[11px] text-slate-400">
-                支持 GitHub 私有仓库、自建 Gitea / Forgejo、GitHub Enterprise · 基于 Git SHA 乐观锁
+                支持整棵树 Commit / 仅单篇 Commit / 定时自动 Commit · 支持私有与自建仓库
               </p>
             </div>
           </div>
@@ -751,19 +890,18 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
         </div>
 
         {/* Content */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-5">
-          {/* Anti-merge banner */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          {/* Security Banner */}
           <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 flex items-start gap-2.5 text-xs">
             <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
             <div className="text-slate-300 theme-light:text-slate-700 leading-relaxed">
-              <strong className="text-emerald-400">前端直连 + 私有仓库安全同步：</strong>
-              Token 仅保存在当前浏览器本地，文件拉取/推送直接访问{' '}
+              <strong className="text-emerald-400">前端直连 + SHA 乐观锁防护：</strong>
+              Token 仅保存在本地浏览器，直接请求{' '}
               <code className="text-sky-400">{providerConfig.apiBase}</code>；
-              仅当本地与远程同时修改时拦截自动合并，弹出逐行 Diff 解决器并自动备份快照。
+              遇到无法自动合并的远程分歧时自动拦截并启动三方逐块冲突裁决。
             </div>
           </div>
 
-          {/* Auth Section */}
           {!connected ? (
             <div className="space-y-4">
               {/* Server / Provider Selector */}
@@ -799,7 +937,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                 {providerInput !== 'github' && (
                   <div className="space-y-1.5 pt-1">
                     <label className="text-[11px] text-slate-400 block">
-                      自建服务器根地址（需要开启 HTTPS 及浏览器 CORS 允许跨域）
+                      自建服务器根地址（需开启 HTTPS 及 CORS 允许跨域）
                     </label>
                     <input
                       type="url"
@@ -821,7 +959,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                 )}
               </div>
 
-              {/* Option A-1: Direct PAT (GitHub Private / Gitea / GHE) */}
+              {/* Direct PAT */}
               <form
                 onSubmit={handlePatConnect}
                 className="p-4 rounded-xl bg-slate-950/70 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-200 space-y-3"
@@ -854,17 +992,9 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                   )}
                 </div>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  {providerInput === 'gitea' ? (
-                    <>
-                      在 Gitea / Forgejo 账户设置 → 应用 中生成包含{' '}
-                      <code className="text-sky-400">repository (read/write)</code> 权限的 Token，即可读写自建实例的私有笔记仓库。
-                    </>
-                  ) : (
-                    <>
-                      支持 Fine-grained PAT（勾选 <code className="text-sky-400">Contents: Read & write</code>，如需一键新建私有库请额外勾选{' '}
-                      <code className="text-sky-400">Administration</code>）或 Classic PAT（勾选 <code className="text-sky-400">repo</code>）。
-                    </>
-                  )}
+                  {providerInput === 'gitea'
+                    ? '在 Gitea / Forgejo 账户设置 → 应用 中生成包含 repository (read/write) 权限的 Token。'
+                    : '支持 Fine-grained PAT（勾选 Contents: Read & write）或 Classic PAT（勾选 repo）。'}
                 </p>
                 <div className="flex gap-2">
                   <input
@@ -888,22 +1018,21 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                 </div>
               </form>
 
-              {/* Option A-2: GitHub.com OAuth Gatekeeper */}
+              {/* OAuth */}
               {providerInput === 'github' && (
                 <div className="p-4 rounded-xl bg-slate-950/70 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-200 space-y-3">
                   <div className="flex items-center justify-between flex-wrap gap-3">
                     <div>
                       <div className="text-xs font-semibold text-slate-200 theme-light:text-slate-800 flex items-center gap-2">
                         <Github className="w-4 h-4 text-sky-400" />
-                        <span>方式二：GitHub OAuth / App 一键弹窗登录（Worker Gatekeeper）</span>
+                        <span>方式二：GitHub OAuth 一键弹窗登录</span>
                       </div>
                       <p className="text-[11px] text-slate-400 mt-1">
                         {configured
                           ? 'OAuth Gatekeeper 环境变量已就绪，点击右侧按钮授权登录。'
-                          : '部署到 Cloudflare Pages 后，在 Pages Secrets 添加 GITHUB_CLIENT_ID 与 GITHUB_CLIENT_SECRET 即可启用。'}
+                          : '部署时配置 GITHUB_CLIENT_ID 与 GITHUB_CLIENT_SECRET 即可启用。'}
                       </p>
                     </div>
-
                     <button
                       type="button"
                       onClick={handleOAuthConnect}
@@ -915,31 +1044,25 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                     </button>
                   </div>
 
-                  <div className="p-3 rounded-lg bg-slate-900 theme-light:bg-white border border-slate-800 theme-light:border-slate-200 space-y-1.5 text-[11px] text-slate-400">
-                    <div>
-                      当前环境 <strong>Authorization callback URL</strong>：
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <code className="flex-1 px-2 py-1 rounded bg-slate-950 theme-light:bg-slate-100 text-sky-400 font-mono truncate border border-slate-800">
-                        {callbackUrl}
-                      </code>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          navigator.clipboard.writeText(callbackUrl);
-                          setCopiedCallback(true);
-                          setTimeout(() => setCopiedCallback(false), 1800);
-                        }}
-                        className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1"
-                      >
-                        {copiedCallback ? (
-                          <Check className="w-3 h-3 text-emerald-400" />
-                        ) : (
-                          <Copy className="w-3 h-3" />
-                        )}
-                        <span>复制</span>
-                      </button>
-                    </div>
+                  <div className="p-2.5 rounded-lg bg-slate-900 theme-light:bg-white border border-slate-800 theme-light:border-slate-200 flex items-center gap-2 text-[11px] text-slate-400">
+                    <span className="shrink-0">Callback URL:</span>
+                    <code className="flex-1 text-sky-400 font-mono truncate">{callbackUrl}</code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(callbackUrl);
+                        setCopiedCallback(true);
+                        setTimeout(() => setCopiedCallback(false), 1800);
+                      }}
+                      className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 shrink-0"
+                    >
+                      {copiedCallback ? (
+                        <Check className="w-3 h-3 text-emerald-400" />
+                      ) : (
+                        <Copy className="w-3 h-3" />
+                      )}
+                      <span>复制</span>
+                    </button>
                   </div>
                 </div>
               )}
@@ -982,10 +1105,10 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                       onClick={handleBatchSyncAll}
                       disabled={busyAction}
                       className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-slate-200 theme-light:text-slate-800 text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
-                      title="双向同步全部已绑定文档（拉取远程更新并推送本地修改）"
+                      title="双向同步全部已绑定文档"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${busyAction ? 'animate-spin' : ''}`} />
-                      <span>双向拉取/同步 ({linkedDocsCount})</span>
+                      <span>双向同步已绑 ({linkedDocsCount})</span>
                     </button>
                   )}
                   <button
@@ -998,18 +1121,179 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                 </div>
               </div>
 
-              {/* Whole-Tree Default Sync & Manual/Timed Commit Panel */}
+              {/* Shared Default Repo & Branch Selector */}
+              <div className="p-4 rounded-xl bg-slate-950/60 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-200 space-y-3">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                        <span>目标 Git 仓库</span>
+                        {selectedRepoObj?.private && (
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-400 text-[10px]">
+                            <Lock className="w-2.5 h-2.5" />
+                            <span>Private</span>
+                          </span>
+                        )}
+                      </label>
+                      <div className="flex items-center gap-2 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowCreatePrivateRepo((v) => !v);
+                            setShowManualRepo(false);
+                          }}
+                          className="text-sky-400 hover:underline flex items-center gap-0.5"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>新建 Private 库</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowManualRepo((v) => !v);
+                            setShowCreatePrivateRepo(false);
+                          }}
+                          className="text-slate-400 hover:text-slate-200 theme-light:hover:text-slate-800 flex items-center gap-0.5"
+                        >
+                          <Search className="w-3 h-3" />
+                          <span>手动指定</span>
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <FolderGit2 className="w-4 h-4 text-slate-500 shrink-0" />
+                      <select
+                        value={selectedRepoFull}
+                        onChange={(e) => handleSelectRepoChange(e.target.value)}
+                        disabled={loadingRepos}
+                        className="flex-1 bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
+                      >
+                        {selectedRepoFull &&
+                          !repos.some((r) => r.full_name === selectedRepoFull) && (
+                            <option value={selectedRepoFull}>{selectedRepoFull}</option>
+                          )}
+                        {repos.map((r) => (
+                          <option key={r.id} value={r.full_name}>
+                            {r.full_name} {r.private ? '(Private)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="text-[11px] text-slate-400 mb-1 block">分支 (Branch)</label>
+                    <div className="flex items-center gap-1.5">
+                      <GitBranch className="w-4 h-4 text-slate-500 shrink-0" />
+                      <select
+                        value={selectedBranch}
+                        onChange={(e) => handleSelectBranchChange(e.target.value)}
+                        className="flex-1 bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
+                      >
+                        {branches.length === 0 ? (
+                          <option value={selectedBranch}>{selectedBranch}</option>
+                        ) : (
+                          branches.map((b) => (
+                            <option key={b} value={b}>
+                              {b}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                {showCreatePrivateRepo && (
+                  <form
+                    onSubmit={handleCreatePrivateRepoSubmit}
+                    className="p-3 rounded-lg bg-slate-900 theme-light:bg-white border border-amber-500/35 space-y-2"
+                  >
+                    <div className="flex items-center justify-between text-[11px] font-medium text-amber-400">
+                      <span className="flex items-center gap-1">
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>一键新建 Private 私有仓库</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowCreatePrivateRepo(false)}
+                        className="text-slate-400 hover:text-slate-200"
+                      >
+                        取消
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={newPrivateRepoName}
+                        onChange={(e) => setNewPrivateRepoName(e.target.value)}
+                        placeholder="私有仓库名称，如 my-private-notes"
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-950 theme-light:bg-slate-50 border border-slate-700 theme-light:border-slate-300 text-xs font-mono text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
+                      />
+                      <input
+                        type="text"
+                        value={newPrivateRepoDesc}
+                        onChange={(e) => setNewPrivateRepoDesc(e.target.value)}
+                        placeholder="描述（可选）"
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-950 theme-light:bg-slate-50 border border-slate-700 theme-light:border-slate-300 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
+                      />
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={creatingRepo || !newPrivateRepoName.trim()}
+                        className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-semibold disabled:opacity-50"
+                      >
+                        {creatingRepo ? '创建中...' : '创建 Private 仓库'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {showManualRepo && (
+                  <form
+                    onSubmit={handleManualRepoLookup}
+                    className="p-3 rounded-lg bg-slate-900 theme-light:bg-white border border-sky-500/35 space-y-2"
+                  >
+                    <div className="flex items-center justify-between text-[11px] font-medium text-sky-400">
+                      <span>手动指定 owner/repo（适用于受限令牌未列出的私有仓库）</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowManualRepo(false)}
+                        className="text-slate-400 hover:text-slate-200"
+                      >
+                        取消
+                      </button>
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={manualRepoInput}
+                        onChange={(e) => setManualRepoInput(e.target.value)}
+                        placeholder="输入 owner/repo 或仓库 URL"
+                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 theme-light:bg-slate-50 border border-slate-700 theme-light:border-slate-300 text-xs font-mono text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
+                      />
+                      <button
+                        type="submit"
+                        disabled={loadingManualRepo || !manualRepoInput.trim()}
+                        className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-600 text-white text-xs font-semibold disabled:opacity-50"
+                      >
+                        {loadingManualRepo ? '加载中...' : '添加并加载'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+
+              {/* 1. Whole-Tree Commit & Timed Policy Panel */}
               <div className="p-4 rounded-xl bg-slate-950/70 theme-light:bg-slate-50 border border-sky-500/30 space-y-3">
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <div className="flex items-center gap-2 text-xs font-semibold text-slate-100 theme-light:text-slate-900">
                     <FolderTree className="w-4 h-4 text-sky-400" />
-                    <span>整棵树默认同步与 Commit 策略</span>
+                    <span>整棵工作区树 Commit（全局同步）</span>
                   </div>
                   <div className="text-[11px] font-mono text-slate-400">
-                    默认仓库：
-                    <span className="text-sky-400">
-                      {syncPrefs.defaultRepoFull || '请在下方选择仓库'}
-                    </span>
+                    <span className="text-sky-400">{syncPrefs.defaultRepoFull || '未选仓库'}</span>
                     {syncPrefs.defaultRepoFull && (
                       <span className="text-slate-500"> ({syncPrefs.defaultBranch || 'main'})</span>
                     )}
@@ -1032,7 +1316,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                       <span>手动 Commit（默认）</span>
                     </div>
                     <p className="text-[11px] opacity-80 mt-0.5">
-                      本地编辑不打扰，需要时一键将整棵树改动合并 Commit 推送。
+                      随时手动一键将全树新增、修改及路径迁移原子提交。
                     </p>
                   </button>
 
@@ -1069,12 +1353,11 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                       </select>
                     </div>
                     <p className="text-[11px] opacity-80 mt-0.5">
-                      按设定的时间间隔自动检查未提交文档并提交至默认树路径。
+                      按设定时间自动检查整棵树未提交变动并推送。
                     </p>
                   </div>
                 </div>
 
-                {/* Whole-tree default auto-bind option */}
                 <label className="flex items-center gap-2 text-[11px] text-slate-300 theme-light:text-slate-700 cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -1083,12 +1366,11 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                     className="accent-sky-500"
                   />
                   <span>
-                    全树默认启用同步：未单独指定路径的文档自动按工作区目录树（如{' '}
+                    全树默认启用同步：未单独指定路径的文档自动按工作区目录树（
                     <code className="text-sky-400">目录/子目录/标题.md</code>）纳入 Commit
                   </span>
                 </label>
 
-                {/* Pending Tree Changes + Commit & Push Button */}
                 <div className="p-3 rounded-xl bg-slate-900/90 theme-light:bg-white border border-slate-800 theme-light:border-slate-200 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <button
@@ -1101,14 +1383,11 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                       ) : (
                         <ChevronDown className="w-3.5 h-3.5" />
                       )}
-                      <span>
-                        待 Commit 变更 ({pendingCommitDocs.length} 篇)
-                      </span>
+                      <span>全树待 Commit 变更 ({pendingCommitDocs.length} 篇)</span>
                     </button>
                     {syncPrefs.lastAutoCommitAt && (
                       <span className="text-[10px] text-slate-500">
-                        上次自动 Commit：
-                        {new Date(syncPrefs.lastAutoCommitAt).toLocaleTimeString()}
+                        上次自动 Commit：{new Date(syncPrefs.lastAutoCommitAt).toLocaleTimeString()}
                       </span>
                     )}
                   </div>
@@ -1176,357 +1455,295 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                 </div>
               </div>
 
-              {/* Current Document Binding Status */}
+              {/* 2. Single-Doc Commit Panel (focused, clean replacement) */}
               {currentDoc && (
                 <div className="p-4 rounded-xl bg-slate-950/60 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-200 space-y-3">
                   <div className="flex items-center justify-between flex-wrap gap-2">
-                    <div className="text-xs font-semibold text-slate-200 theme-light:text-slate-800 flex items-center gap-1.5">
-                      <Link2 className="w-4 h-4 text-sky-400" />
-                      <span>当前文档：{currentDoc.title}</span>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <FileText className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span className="text-xs font-semibold text-slate-100 theme-light:text-slate-900 truncate">
+                        单篇 Commit：{currentDoc.title}
+                      </span>
+                      {singleDocStatusBadge && (
+                        <span
+                          className={`px-2 py-0.5 rounded border text-[10px] font-medium shrink-0 ${singleDocStatusBadge.cls}`}
+                        >
+                          {singleDocStatusBadge.label}
+                        </span>
+                      )}
                     </div>
-                    {currentDoc.githubSync && (
-                      <div className="flex items-center gap-2">
-                        <button
-                          onClick={() => onSyncDocNow(currentDoc)}
-                          disabled={busyAction}
-                          className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 text-xs font-medium flex items-center gap-1"
-                        >
-                          <RefreshCw className="w-3 h-3" />
-                          <span>立即同步此文档</span>
-                        </button>
-                        <button
-                          onClick={() => onLinkAndUpdateDoc(currentDoc.id, { githubSync: undefined })}
-                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 text-xs flex items-center gap-1"
-                        >
-                          <Unlink className="w-3 h-3" />
-                          <span>解绑</span>
-                        </button>
-                      </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowCustomPathBox((v) => !v)}
+                        className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-slate-300 theme-light:text-slate-700 text-[11px] flex items-center gap-1"
+                      >
+                        <SlidersHorizontal className="w-3 h-3" />
+                        <span>{showCustomPathBox ? '收起自定义路径' : '自定义路径/移动'}</span>
+                      </button>
+                      {currentDoc.githubSync && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setBusyAction(true);
+                              setBanner({ phase: 'idle' });
+                              try {
+                                const r = await onSyncDocNow(currentDoc);
+                                setBanner(
+                                  r === 'conflict'
+                                    ? { phase: 'partial_conflict', headline: '检测到远程冲突，请确认裁决方式' }
+                                    : { phase: 'success', headline: `单篇「${currentDoc.title}」同步完成` }
+                                );
+                              } catch (e) {
+                                setBanner({
+                                  phase: 'error',
+                                  headline: e instanceof Error ? e.message : '同步失败',
+                                });
+                              } finally {
+                                setBusyAction(false);
+                              }
+                            }}
+                            disabled={busyAction}
+                            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 text-sky-400 theme-light:text-sky-700 text-[11px] flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>双向同步</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onLinkAndUpdateDoc(currentDoc.id, { githubSync: undefined })}
+                            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 text-slate-400 text-[11px] flex items-center gap-1"
+                            title="解除该文档与远程 Git 路径的绑定"
+                          >
+                            <Unlink className="w-3 h-3" />
+                            <span>解绑</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Single doc target info */}
+                  <div className="px-3 py-2 rounded-lg bg-slate-900 theme-light:bg-white border border-slate-800 theme-light:border-slate-200 text-[11px] flex items-center justify-between flex-wrap gap-2">
+                    <div className="font-mono text-slate-300 theme-light:text-slate-700 truncate">
+                      {currentDoc.githubSync ? (
+                        <>
+                          <span>
+                            {currentDoc.githubSync.owner}/{currentDoc.githubSync.repo} (
+                            {currentDoc.githubSync.branch}) →{' '}
+                          </span>
+                          {singleDocPending?.isPathMoved ? (
+                            <span className="text-indigo-400">
+                              {currentDoc.githubSync.path} → {singleDocPending.path}
+                            </span>
+                          ) : (
+                            <span className="text-sky-400">{currentDoc.githubSync.path}</span>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <span>
+                            将按树路径提交至 {selectedRepoFull || syncPrefs.defaultRepoFull || '默认仓库'} →{' '}
+                          </span>
+                          <span className="text-sky-400">{expectedSingleDocPath}</span>
+                        </>
+                      )}
+                    </div>
+                    {currentDoc.githubSync?.htmlUrl && (
+                      <a
+                        href={currentDoc.githubSync.htmlUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-sky-400 hover:underline flex items-center gap-0.5 shrink-0"
+                      >
+                        <span>查看远程</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
                     )}
                   </div>
 
-                  {currentDoc.githubSync && (
-                    <div className="p-2.5 rounded-lg bg-slate-900 theme-light:bg-white border border-slate-800 theme-light:border-slate-200 text-[11px] flex items-center justify-between flex-wrap gap-2">
-                      <div className="text-slate-300 theme-light:text-slate-700 font-mono">
-                        {currentDoc.githubSync.owner}/{currentDoc.githubSync.repo} (
-                        {currentDoc.githubSync.branch}) → {currentDoc.githubSync.path}
-                      </div>
-                      <div className="flex items-center gap-2 text-slate-400">
-                        <span>
-                          {currentDoc.content === currentDoc.githubSync.lastSyncedContent
-                            ? '本地与上次同步一致'
-                            : '本地有未同步修改'}
-                        </span>
-                        {currentDoc.githubSync.htmlUrl && (
-                          <a
-                            href={currentDoc.githubSync.htmlUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="text-sky-400 hover:underline flex items-center gap-0.5"
+                  {showCustomPathBox && (
+                    <div className="p-3 rounded-lg bg-slate-900 theme-light:bg-white border border-slate-800 theme-light:border-slate-200 space-y-2">
+                      <label className="text-[11px] text-slate-400 block">
+                        自定义远程路径（仅需偏离目录树时填写，例如 README.md 或 docs/intro.md）
+                      </label>
+                      <div className="flex flex-wrap gap-2">
+                        <input
+                          type="text"
+                          value={targetPath}
+                          onChange={(e) => setTargetPath(e.target.value)}
+                          placeholder="目录/子目录/文档名.md"
+                          className="flex-1 min-w-48 bg-slate-950 theme-light:bg-slate-50 border border-slate-700 theme-light:border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
+                        />
+                        {currentDoc.githubSync &&
+                        targetPath.trim().replace(/^\/+/, '') !== currentDoc.githubSync.path ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={handleAtomicGitHubMove}
+                              disabled={busyAction || !targetPath.trim()}
+                              className="px-3 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/40 text-indigo-300 theme-light:text-indigo-700 text-xs font-medium disabled:opacity-50"
+                            >
+                              原子移动至该路径
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleAtomicGitHubCopy}
+                              disabled={busyAction || !targetPath.trim()}
+                              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium disabled:opacity-50"
+                            >
+                              原子复制为新路径
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={handleBindCustomPathAndPush}
+                            disabled={busyAction || !selectedRepoFull || !targetPath.trim()}
+                            className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-600 text-white text-xs font-medium disabled:opacity-50"
                           >
-                            <span>GitHub</span>
-                            <ExternalLink className="w-3 h-3" />
-                          </a>
+                            按此路径绑定并推送
+                          </button>
                         )}
                       </div>
                     </div>
                   )}
 
-                  {/* Repo + Branch + Path Binding Controls */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
-                    <div>
-                      <div className="flex items-center justify-between gap-2 mb-1">
-                        <label className="text-[11px] text-slate-400 flex items-center gap-1.5">
-                          <span>选择仓库</span>
-                          {selectedRepoObj?.private && (
-                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-400 text-[10px]">
-                              <Lock className="w-2.5 h-2.5" />
-                              <span>Private</span>
-                            </span>
-                          )}
-                        </label>
-                        <div className="flex items-center gap-2 text-[11px]">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowCreatePrivateRepo((v) => !v);
-                              setShowManualRepo(false);
-                            }}
-                            className="text-sky-400 hover:underline flex items-center gap-0.5"
-                          >
-                            <Plus className="w-3 h-3" />
-                            <span>新建 Private 库</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowManualRepo((v) => !v);
-                              setShowCreatePrivateRepo(false);
-                            }}
-                            className="text-slate-400 hover:text-slate-200 theme-light:hover:text-slate-800 flex items-center gap-0.5"
-                          >
-                            <Search className="w-3 h-3" />
-                            <span>手动指定</span>
-                          </button>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <FolderGit2 className="w-4 h-4 text-slate-500 shrink-0" />
-                        <select
-                          value={selectedRepoFull}
-                          onChange={(e) => handleSelectRepoChange(e.target.value)}
-                          disabled={loadingRepos}
-                          className="flex-1 bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
-                        >
-                          {selectedRepoFull &&
-                            !repos.some((r) => r.full_name === selectedRepoFull) && (
-                              <option value={selectedRepoFull}>{selectedRepoFull}</option>
-                            )}
-                          {repos.map((r) => (
-                            <option key={r.id} value={r.full_name}>
-                              {r.full_name} {r.private ? '(Private)' : ''}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-
-                    <div>
-                      <label className="text-[11px] text-slate-400 mb-1 block">分支 (Branch)</label>
-                      <div className="flex items-center gap-1.5">
-                        <GitBranch className="w-4 h-4 text-slate-500 shrink-0" />
-                        <select
-                          value={selectedBranch}
-                          onChange={(e) => handleSelectBranchChange(e.target.value)}
-                          className="flex-1 bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
-                        >
-                          {branches.length === 0 ? (
-                            <option value={selectedBranch}>{selectedBranch}</option>
-                          ) : (
-                            branches.map((b) => (
-                              <option key={b} value={b}>
-                                {b}
-                              </option>
-                            ))
-                          )}
-                        </select>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Inline Create Private Repo Form */}
-                  {showCreatePrivateRepo && (
-                    <form
-                      onSubmit={handleCreatePrivateRepoSubmit}
-                      className="p-3 rounded-lg bg-slate-900 theme-light:bg-white border border-amber-500/35 space-y-2"
-                    >
-                      <div className="flex items-center justify-between text-[11px] font-medium text-amber-400">
-                        <span className="flex items-center gap-1">
-                          <Lock className="w-3.5 h-3.5" />
-                          <span>一键新建 Private 私有仓库</span>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setShowCreatePrivateRepo(false)}
-                          className="text-slate-400 hover:text-slate-200"
-                        >
-                          取消
-                        </button>
-                      </div>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                        <input
-                          type="text"
-                          value={newPrivateRepoName}
-                          onChange={(e) => setNewPrivateRepoName(e.target.value)}
-                          placeholder="私有仓库名称，如 my-private-notes"
-                          className="px-2.5 py-1.5 rounded-lg bg-slate-950 theme-light:bg-slate-50 border border-slate-700 theme-light:border-slate-300 text-xs font-mono text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
-                        />
-                        <input
-                          type="text"
-                          value={newPrivateRepoDesc}
-                          onChange={(e) => setNewPrivateRepoDesc(e.target.value)}
-                          placeholder="描述（可选）"
-                          className="px-2.5 py-1.5 rounded-lg bg-slate-950 theme-light:bg-slate-50 border border-slate-700 theme-light:border-slate-300 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
-                        />
-                      </div>
-                      <div className="flex justify-end">
-                        <button
-                          type="submit"
-                          disabled={creatingRepo || !newPrivateRepoName.trim()}
-                          className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-semibold disabled:opacity-50"
-                        >
-                          {creatingRepo ? '创建中...' : '创建 Private 仓库'}
-                        </button>
-                      </div>
-                    </form>
-                  )}
-
-                  {/* Inline Manual owner/repo Lookup Form */}
-                  {showManualRepo && (
-                    <form
-                      onSubmit={handleManualRepoLookup}
-                      className="p-3 rounded-lg bg-slate-900 theme-light:bg-white border border-sky-500/35 space-y-2"
-                    >
-                      <div className="flex items-center justify-between text-[11px] font-medium text-sky-400">
-                        <span>手动指定 owner/repo（适用于受限令牌未列出的私有仓库）</span>
-                        <button
-                          type="button"
-                          onClick={() => setShowManualRepo(false)}
-                          className="text-slate-400 hover:text-slate-200"
-                        >
-                          取消
-                        </button>
-                      </div>
-                      <div className="flex gap-2">
-                        <input
-                          type="text"
-                          value={manualRepoInput}
-                          onChange={(e) => setManualRepoInput(e.target.value)}
-                          placeholder="输入 owner/repo 或仓库 URL"
-                          className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 theme-light:bg-slate-50 border border-slate-700 theme-light:border-slate-300 text-xs font-mono text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
-                        />
-                        <button
-                          type="submit"
-                          disabled={loadingManualRepo || !manualRepoInput.trim()}
-                          className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-600 text-white text-xs font-semibold disabled:opacity-50"
-                        >
-                          {loadingManualRepo ? '加载中...' : '添加并加载'}
-                        </button>
-                      </div>
-                    </form>
-                  )}
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <div>
-                      <label className="text-[11px] text-slate-400 mb-1 block">
-                        绑定到仓库文件路径 (.md)
-                      </label>
-                      <input
-                        type="text"
-                        value={targetPath}
-                        onChange={(e) => setTargetPath(e.target.value)}
-                        placeholder="目录/子目录/文档名.md"
-                        className="w-full bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-[11px] text-slate-400 mb-1 block">
-                        Commit 提交备注 (可选)
-                      </label>
-                      <input
-                        type="text"
-                        value={commitMessage}
-                        onChange={(e) => setCommitMessage(e.target.value)}
-                        placeholder={`Update ${targetPath || 'note.md'}`}
-                        className="w-full bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
-                      />
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-end gap-2">
-                    {currentDoc.githubSync &&
-                      targetPath.trim().replace(/^\/+/, '') !== currentDoc.githubSync.path && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={handleAtomicGitHubMove}
-                            disabled={busyAction || !targetPath.trim()}
-                            title="使用 Git Tree API 单次 Commit 原子重命名/移动，不使用删除+重建"
-                            className="px-3 py-2 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/40 text-indigo-300 theme-light:text-indigo-700 text-xs font-medium transition-colors disabled:opacity-50"
-                          >
-                            原子移动/重命名至此路径
-                          </button>
-                          <button
-                            type="button"
-                            onClick={handleAtomicGitHubCopy}
-                            disabled={busyAction || !targetPath.trim()}
-                            title="在 GitHub 仓库中原子复制为新文件，保留原绑定不变"
-                            className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-slate-200 theme-light:text-slate-800 text-xs font-medium transition-colors disabled:opacity-50"
-                          >
-                            原子复制为新路径
-                          </button>
-                        </>
-                      )}
+                  {/* Single-Doc Commit Action Row */}
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={singleDocMsg}
+                      onChange={(e) => setSingleDocMsg(e.target.value)}
+                      placeholder={`单篇 Commit 备注（默认 Commit ${expectedSingleDocPath}）`}
+                      className="flex-1 px-3 py-1.5 rounded-lg bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
+                    />
                     <button
-                      onClick={handleBindAndPushCurrentDoc}
-                      disabled={busyAction || !selectedRepoFull || !targetPath.trim()}
-                      className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-600 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                      type="button"
+                      onClick={handleCommitSingleDocNow}
+                      disabled={
+                        busyAction ||
+                        (!currentDoc.githubSync && !(selectedRepoFull || syncPrefs.defaultRepoFull))
+                      }
+                      className="px-4 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
                     >
-                      <ArrowUpFromLine className="w-3.5 h-3.5" />
-                      <span>绑定并同步当前文档</span>
+                      <GitCommitHorizontal className="w-3.5 h-3.5" />
+                      <span>
+                        {busyAction
+                          ? '提交中...'
+                          : currentDoc.githubSync
+                            ? '单篇 Commit & Push'
+                            : '单篇 Add & Commit'}
+                      </span>
                     </button>
                   </div>
                 </div>
               )}
 
-              {/* Remote Markdown Browser */}
-              <div className="p-4 rounded-xl bg-slate-950/60 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-200 space-y-3">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="text-xs font-semibold text-slate-200 theme-light:text-slate-800 flex items-center gap-1.5">
+              {/* 3. Collapsible Remote File Browser */}
+              <div className="rounded-xl bg-slate-950/60 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-200 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowRemoteBrowser((v) => !v)}
+                  className="w-full px-4 py-3 flex items-center justify-between text-xs font-semibold text-slate-300 theme-light:text-slate-700 hover:bg-slate-900/50 theme-light:hover:bg-slate-100"
+                >
+                  <span className="flex items-center gap-1.5">
                     <FileCode2 className="w-4 h-4 text-indigo-400" />
-                    <span>从仓库拉取 Markdown 文档 ({filteredFiles.length})</span>
-                  </div>
-                  <input
-                    type="text"
-                    value={fileSearch}
-                    onChange={(e) => setFileSearch(e.target.value)}
-                    placeholder="过滤仓库文件..."
-                    className="px-2.5 py-1 rounded-lg bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500 w-48"
-                  />
-                </div>
+                    <span>浏览并单篇拉取远程仓库文件 ({files.length})</span>
+                  </span>
+                  {showRemoteBrowser ? (
+                    <ChevronUp className="w-4 h-4 text-slate-400" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-slate-400" />
+                  )}
+                </button>
 
-                {loadingTree ? (
-                  <div className="py-6 text-center text-xs text-slate-500">正在读取仓库目录树...</div>
-                ) : filteredFiles.length === 0 ? (
-                  <div className="py-6 text-center text-xs text-slate-500">
-                    该分支下暂无匹配的 .md / .markdown 文件
-                  </div>
-                ) : (
-                  <div className="max-h-52 overflow-y-auto divide-y divide-slate-800/70 theme-light:divide-slate-200 rounded-lg border border-slate-800 theme-light:border-slate-200 bg-slate-900/70 theme-light:bg-white">
-                    {filteredFiles.map((file) => (
-                      <div
-                        key={file.path}
-                        className="px-3 py-2 flex items-center justify-between gap-2 hover:bg-slate-800/60 theme-light:hover:bg-slate-50 text-xs"
-                      >
-                        <span className="font-mono text-slate-300 theme-light:text-slate-700 truncate">
-                          {file.path}
-                        </span>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            onClick={() => setTargetPath(file.path)}
-                            className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px]"
-                            title="填入上方绑定路径"
-                          >
-                            选为目标
-                          </button>
-                          <button
-                            onClick={() => handlePullFileAsNewDoc(file)}
-                            disabled={busyAction}
-                            className="px-2.5 py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-400 text-[11px] font-medium flex items-center gap-1"
-                          >
-                            <ArrowDownToLine className="w-3 h-3" />
-                            <span>拉取打开</span>
-                          </button>
-                        </div>
+                {showRemoteBrowser && (
+                  <div className="px-4 pb-4 space-y-3 border-t border-slate-800/80 theme-light:border-slate-200 pt-3">
+                    <input
+                      type="text"
+                      value={fileSearch}
+                      onChange={(e) => setFileSearch(e.target.value)}
+                      placeholder="按路径过滤仓库文件..."
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
+                    />
+                    {loadingTree ? (
+                      <div className="py-5 text-center text-xs text-slate-500">
+                        正在读取仓库目录树...
                       </div>
-                    ))}
+                    ) : filteredFiles.length === 0 ? (
+                      <div className="py-5 text-center text-xs text-slate-500">
+                        该分支下暂无匹配的 .md / .markdown 文件
+                      </div>
+                    ) : (
+                      <div className="max-h-48 overflow-y-auto divide-y divide-slate-800/70 theme-light:divide-slate-200 rounded-lg border border-slate-800 theme-light:border-slate-200 bg-slate-900/70 theme-light:bg-white">
+                        {filteredFiles.map((file) => (
+                          <div
+                            key={file.path}
+                            className="px-3 py-2 flex items-center justify-between gap-2 hover:bg-slate-800/60 theme-light:hover:bg-slate-50 text-xs"
+                          >
+                            <span className="font-mono text-slate-300 theme-light:text-slate-700 truncate">
+                              {file.path}
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setTargetPath(file.path);
+                                  setShowCustomPathBox(true);
+                                }}
+                                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px]"
+                              >
+                                设为目标
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handlePullFileAsNewDoc(file)}
+                                disabled={busyAction}
+                                className="px-2.5 py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-400 text-[11px] font-medium flex items-center gap-1"
+                              >
+                                <ArrowDownToLine className="w-3 h-3" />
+                                <span>拉取打开</span>
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
             </>
           )}
 
-          {/* Status & Error Banners */}
-          {statusMsg && (
-            <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-xs text-emerald-400 flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-              <span>{statusMsg}</span>
-            </div>
-          )}
-          {error && (
-            <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-xs text-rose-400 flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{error}</span>
+          {/* Deterministic State-Machine Status Banner */}
+          {banner.phase !== 'idle' && (
+            <div
+              className={`p-3 rounded-xl border text-xs flex items-start gap-2.5 ${
+                banner.phase === 'success'
+                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-400'
+                  : banner.phase === 'up_to_date'
+                    ? 'bg-sky-500/15 border-sky-500/35 text-sky-400'
+                    : banner.phase === 'partial_conflict' || banner.phase === 'partial_error'
+                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                      : 'bg-rose-500/15 border-rose-500/35 text-rose-400'
+              }`}
+            >
+              {banner.phase === 'success' || banner.phase === 'up_to_date' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              ) : banner.phase === 'partial_conflict' || banner.phase === 'partial_error' ? (
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              )}
+              <div className="space-y-0.5 min-w-0">
+                <div className="font-medium">{banner.headline}</div>
+                {'detail' in banner && banner.detail && (
+                  <div className="text-[11px] opacity-85 break-words">{banner.detail}</div>
+                )}
+              </div>
             </div>
           )}
         </div>

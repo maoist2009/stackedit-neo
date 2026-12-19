@@ -1,15 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
   Download,
   FilePlus,
+  GitCommitHorizontal,
   X,
 } from 'lucide-react';
-import { DocItem, FolderItem, TOCHeading } from '../types';
+import { DocItem, FolderItem, GitSyncPreferences, TOCHeading } from '../types';
+import {
+  collectScopeDocIds,
+  getPendingCommitDocs,
+  WorkspaceTreeCommitResult,
+} from '../services/githubSync';
 import {
   generateMasterTocMarkdown,
   parseMarkdownHeadings,
@@ -22,6 +30,10 @@ interface MasterTocModalProps {
   docs: DocItem[];
   folders: FolderItem[];
   activeDocId: string;
+  githubConnected?: boolean;
+  syncPrefs?: GitSyncPreferences;
+  onOpenGitHubSync?: () => void;
+  onCommitFolderScope?: (scopeId: string, message?: string) => Promise<WorkspaceTreeCommitResult>;
   onSelectDoc: (id: string) => void;
   onJumpToDocHeading: (docId: string, heading: TOCHeading) => void;
   onGenerateMasterTocDoc: (
@@ -39,6 +51,10 @@ export const MasterTocModal: React.FC<MasterTocModalProps> = ({
   docs,
   folders,
   activeDocId,
+  githubConnected = false,
+  syncPrefs,
+  onOpenGitHubSync,
+  onCommitFolderScope,
   onSelectDoc,
   onJumpToDocHeading,
   onGenerateMasterTocDoc,
@@ -49,11 +65,20 @@ export const MasterTocModal: React.FC<MasterTocModalProps> = ({
   const [expandedDocs, setExpandedDocs] = useState<Record<string, boolean>>({});
   const [copied, setCopied] = useState(false);
 
+  const [folderCommitMsg, setFolderCommitMsg] = useState('');
+  const [committingScope, setCommittingScope] = useState(false);
+  const [commitBanner, setCommitBanner] = useState<{
+    type: 'success' | 'warn' | 'error' | 'info';
+    text: string;
+  } | null>(null);
+
   useEffect(() => {
     if (isOpen) {
       setSelectedScopeId(initialScopeId || 'all');
       setExpandedDocs({});
       setCopied(false);
+      setFolderCommitMsg('');
+      setCommitBanner(null);
     }
   }, [isOpen, initialScopeId]);
 
@@ -127,6 +152,14 @@ export const MasterTocModal: React.FC<MasterTocModalProps> = ({
     };
   }, [selectedScopeId, activeDocs, folders, docsBySubtree]);
 
+  const pendingInScope = useMemo(() => {
+    if (!githubConnected || !syncPrefs) return [];
+    const scopeIds = new Set(collectScopeDocIds(selectedScopeId, docs, folders));
+    return getPendingCommitDocs(docs, folders, syncPrefs, undefined, {
+      includeUnboundEvenIfDisabled: true,
+    }).filter((item) => scopeIds.has(item.doc.id));
+  }, [githubConnected, syncPrefs, selectedScopeId, docs, folders]);
+
   const tree = useMemo(
     () =>
       scopeInfo.docs.map((doc) => ({
@@ -159,6 +192,61 @@ export const MasterTocModal: React.FC<MasterTocModalProps> = ({
     onClose();
   };
 
+  const handleFolderAddAndCommit = async () => {
+    if (!onCommitFolderScope) return;
+    if (!githubConnected || !syncPrefs?.defaultRepoFull) {
+      onOpenGitHubSync?.();
+      return;
+    }
+    setCommittingScope(true);
+    setCommitBanner(null);
+    try {
+      const res = await onCommitFolderScope(
+        selectedScopeId,
+        folderCommitMsg.trim() || `Add & commit folder: ${scopeInfo.title}`
+      );
+      setFolderCommitMsg('');
+      if (res.errors.length > 0 && res.committed.length > 0) {
+        setCommitBanner({
+          type: 'warn',
+          text: `已提交 ${res.committed.length} 篇，${res.errors.length} 篇失败：${res.errors
+            .map((e) => e.message)
+            .join('；')}`,
+        });
+      } else if (res.errors.length > 0) {
+        setCommitBanner({
+          type: 'error',
+          text: `目录 Commit 失败：${res.errors.map((e) => e.message).join('；')}`,
+        });
+      } else if (res.conflicts.length > 0) {
+        setCommitBanner({
+          type: 'warn',
+          text:
+            res.committed.length > 0
+              ? `已提交 ${res.committed.length} 篇，检测到 ${res.conflicts.length} 篇冲突，请在弹出裁决器逐块解决`
+              : `检测到 ${res.conflicts.length} 篇远程冲突，请在弹出裁决器中合并解决`,
+        });
+      } else if (res.committed.length === 0) {
+        setCommitBanner({
+          type: 'info',
+          text: '当前目录及子目录下所有文档均已与远程一致，无需 Commit。',
+        });
+      } else {
+        setCommitBanner({
+          type: 'success',
+          text: `目录 Add & Commit 成功：已原子推送 ${res.committed.length} 篇文档至 ${syncPrefs.defaultRepoFull}`,
+        });
+      }
+    } catch (err) {
+      setCommitBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : '目录 Add & Commit 失败',
+      });
+    } finally {
+      setCommittingScope(false);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
@@ -177,10 +265,10 @@ export const MasterTocModal: React.FC<MasterTocModalProps> = ({
             </div>
             <div className="min-w-0">
               <h2 className="text-sm font-bold text-slate-100 theme-light:text-slate-900 truncate">
-                笔记本总目录 · {scopeInfo.title}
+                目录概览与同步 · {scopeInfo.title}
               </h2>
               <p className="text-[11px] text-slate-400 truncate">
-                按章节顺序展开文件夹内文档，并接入各文档内部目录（点击即可跳转）
+                查看目录结构、打包 ZIP 或直接将该目录 Add &amp; Commit 到 Git 仓库
               </p>
             </div>
           </div>
@@ -196,7 +284,10 @@ export const MasterTocModal: React.FC<MasterTocModalProps> = ({
         <div className="px-5 py-3 border-b border-slate-800 theme-light:border-slate-200 flex flex-wrap items-center gap-2 bg-slate-900/60 theme-light:bg-slate-50/70">
           <select
             value={selectedScopeId}
-            onChange={(e) => setSelectedScopeId(e.target.value)}
+            onChange={(e) => {
+              setSelectedScopeId(e.target.value);
+              setCommitBanner(null);
+            }}
             className="flex-1 min-w-44 bg-slate-950 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-indigo-500"
           >
             <option value="all">全部笔记本 ({activeDocs.length})</option>
@@ -253,6 +344,92 @@ export const MasterTocModal: React.FC<MasterTocModalProps> = ({
             <span>生成/更新总目录文档</span>
           </button>
         </div>
+
+        {/* Scoped Folder Git Add & Commit Bar */}
+        {onCommitFolderScope && (
+          <div className="px-5 py-3 border-b border-slate-800 theme-light:border-slate-200 bg-slate-950/40 theme-light:bg-slate-100/60 space-y-2">
+            <div className="flex items-center justify-between flex-wrap gap-2 text-[11px]">
+              <div className="flex items-center gap-2 text-slate-300 theme-light:text-slate-700">
+                <GitCommitHorizontal className="w-3.5 h-3.5 text-sky-400" />
+                <span className="font-semibold">目录 Git Add &amp; Commit：</span>
+                {githubConnected && syncPrefs?.defaultRepoFull ? (
+                  <span className="font-mono text-sky-400">
+                    {syncPrefs.defaultRepoFull} ({syncPrefs.defaultBranch || 'main'})
+                  </span>
+                ) : (
+                  <span className="text-amber-400">尚未连接 Git 或未选择默认仓库</span>
+                )}
+              </div>
+              {githubConnected && syncPrefs?.defaultRepoFull && (
+                <span className="text-slate-400">
+                  此范围待提交 <strong className="text-slate-200 theme-light:text-slate-900">{pendingInScope.length}</strong> 篇（含新增{' '}
+                  {pendingInScope.filter((p) => p.isUnbound).length} / 修改{' '}
+                  {pendingInScope.filter((p) => !p.isUnbound && !p.isPathMoved).length} / 迁移{' '}
+                  {pendingInScope.filter((p) => p.isPathMoved).length}）
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="text"
+                value={folderCommitMsg}
+                onChange={(e) => setFolderCommitMsg(e.target.value)}
+                placeholder={`目录 Commit 备注（默认 Add & commit folder: ${scopeInfo.title}）`}
+                disabled={!githubConnected || !syncPrefs?.defaultRepoFull}
+                className="flex-1 px-3 py-1.5 rounded-lg bg-slate-950 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500 disabled:opacity-50"
+              />
+              {githubConnected && syncPrefs?.defaultRepoFull ? (
+                <button
+                  type="button"
+                  onClick={() => void handleFolderAddAndCommit()}
+                  disabled={committingScope || pendingInScope.length === 0}
+                  className="px-3.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-45"
+                >
+                  <GitCommitHorizontal className="w-3.5 h-3.5" />
+                  <span>
+                    {committingScope
+                      ? '正在 Commit...'
+                      : `目录 Add & Commit (${pendingInScope.length})`}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenGitHubSync?.();
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
+                >
+                  <GitCommitHorizontal className="w-3.5 h-3.5" />
+                  <span>去连接 Git 仓库</span>
+                </button>
+              )}
+            </div>
+
+            {commitBanner && (
+              <div
+                className={`px-3 py-2 rounded-lg border text-xs flex items-center gap-2 ${
+                  commitBanner.type === 'success'
+                    ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-400'
+                    : commitBanner.type === 'warn'
+                      ? 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+                      : commitBanner.type === 'error'
+                        ? 'bg-rose-500/15 border-rose-500/35 text-rose-400'
+                        : 'bg-sky-500/15 border-sky-500/35 text-sky-400'
+                }`}
+              >
+                {commitBanner.type === 'success' || commitBanner.type === 'info' ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{commitBanner.text}</span>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Hierarchical Tree */}
         <div className="flex-1 overflow-y-auto p-5 space-y-2.5">

@@ -29,6 +29,7 @@ export interface VditorEditorRef {
   getHtml: () => string;
   focus: () => void;
   scrollToHeading: (heading: TOCHeading) => void;
+  scrollToLineOrSnippet: (target: { line?: number; snippet?: string }) => void;
 }
 
 interface VditorEditorProps {
@@ -294,6 +295,176 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
           ) {
             el.scrollIntoView({ behavior: 'smooth', block: 'start' });
             break;
+          }
+        }
+      },
+      scrollToLineOrSnippet: (target: { line?: number; snippet?: string }) => {
+        const root = containerRef.current;
+        if (!root) return;
+
+        const flashElement = (el: HTMLElement | null) => {
+          if (!el) return;
+          el.classList.remove('agent-jump-highlight');
+          void el.offsetWidth;
+          el.classList.add('agent-jump-highlight');
+          window.setTimeout(() => el.classList.remove('agent-jump-highlight'), 1900);
+        };
+
+        const rawSnippet = (target.snippet || '').trim();
+        const candidateNeedles: string[] = [];
+        if (rawSnippet) {
+          const cleanedLines = rawSnippet
+            .replace(/^[…]+|[…]+$/g, '')
+            .split('\n')
+            .map((l) => l.trim().replace(/^#{1,6}\s+/, '').replace(/^[-*+]\s+/, '').trim())
+            .filter((l) => l.length >= 2);
+          for (const cl of cleanedLines) {
+            candidateNeedles.push(cl);
+            if (cl.length > 36) {
+              candidateNeedles.push(cl.slice(0, 36));
+              candidateNeedles.push(cl.slice(-30));
+            }
+          }
+        }
+
+        const totalLines = (() => {
+          try {
+            const val = vditorRef.current && isReadyRef.current ? vditorRef.current.getValue() : '';
+            return Math.max(1, val.split('\n').length);
+          } catch {
+            return 1;
+          }
+        })();
+
+        const svEl = root.querySelector('.vditor-sv') as HTMLElement | null;
+        const previewEl = root.querySelector('.vditor-preview') as HTMLElement | null;
+        const irEl = root.querySelector('.vditor-ir') as HTMLElement | null;
+        const wyEl = root.querySelector('.vditor-wysiwyg') as HTMLElement | null;
+
+        const isVisible = (el: HTMLElement | null) =>
+          Boolean(el && window.getComputedStyle(el).display !== 'none' && el.clientHeight > 0);
+
+        // Helper: find text match inside a root element via TreeWalker
+        const selectTextInRoot = (scope: HTMLElement, needles: string[]): HTMLElement | null => {
+          const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+          const nodes: Text[] = [];
+          let cur: Node | null;
+          while ((cur = walker.nextNode())) {
+            nodes.push(cur as Text);
+          }
+          for (const needle of needles) {
+            if (!needle) continue;
+            for (const node of nodes) {
+              const text = node.nodeValue || '';
+              const idx = text.indexOf(needle);
+              if (idx >= 0) {
+                const parent = node.parentElement;
+                try {
+                  const range = document.createRange();
+                  range.setStart(node, idx);
+                  range.setEnd(node, Math.min(text.length, idx + needle.length));
+                  const sel = window.getSelection();
+                  if (sel) {
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                  }
+                  const rect = range.getBoundingClientRect();
+                  const scopeRect = scope.getBoundingClientRect();
+                  if (scope.scrollHeight > scope.clientHeight) {
+                    const nextTop =
+                      scope.scrollTop + (rect.top - scopeRect.top) - scope.clientHeight * 0.35;
+                    scope.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' });
+                  }
+                } catch {
+                  // fallback to parent scroll
+                }
+                const blockEl =
+                  (parent?.closest('p,h1,h2,h3,h4,h5,h6,li,blockquote,pre,tr,div[data-block]') as HTMLElement | null) ||
+                  parent;
+                blockEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                flashElement(blockEl);
+                return blockEl;
+              }
+            }
+          }
+          return null;
+        };
+
+        const scrollByLineRatio = (scope: HTMLElement | null, lineNum?: number) => {
+          if (!scope || !lineNum || lineNum < 1) return;
+          const ratio = Math.min(1, Math.max(0, (lineNum - 1) / Math.max(1, totalLines - 1)));
+          // Also check if SV has newline-counted text nodes for exact line jump
+          if (scope.classList.contains('vditor-sv')) {
+            const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+            let currentLine = 1;
+            let node: Node | null;
+            while ((node = walker.nextNode())) {
+              const txt = node.nodeValue || '';
+              for (let i = 0; i < txt.length; i++) {
+                if (currentLine === lineNum) {
+                  try {
+                    const range = document.createRange();
+                    const end = Math.min(txt.length, Math.max(i + 1, txt.indexOf('\n', i) >= 0 ? txt.indexOf('\n', i) : txt.length));
+                    range.setStart(node, i);
+                    range.setEnd(node, end);
+                    const sel = window.getSelection();
+                    if (sel) {
+                      sel.removeAllRanges();
+                      sel.addRange(range);
+                    }
+                    const rect = range.getBoundingClientRect();
+                    const scopeRect = scope.getBoundingClientRect();
+                    scope.scrollTo({
+                      top: Math.max(0, scope.scrollTop + (rect.top - scopeRect.top) - scope.clientHeight * 0.35),
+                      behavior: 'smooth',
+                    });
+                    flashElement(node.parentElement);
+                    return;
+                  } catch {
+                    // fall through to ratio scroll
+                  }
+                }
+                if (txt[i] === '\n') currentLine++;
+              }
+            }
+          }
+          if (scope.scrollHeight > scope.clientHeight) {
+            scope.scrollTo({
+              top: Math.max(0, ratio * (scope.scrollHeight - scope.clientHeight)),
+              behavior: 'smooth',
+            });
+          }
+        };
+
+        // 1. Split-View mode (handle editor pane, preview pane, or both)
+        if (isVisible(svEl)) {
+          const hit = candidateNeedles.length > 0 ? selectTextInRoot(svEl!, candidateNeedles) : null;
+          if (!hit) {
+            scrollByLineRatio(svEl, target.line);
+          }
+          if (isVisible(previewEl)) {
+            const pHit =
+              candidateNeedles.length > 0 ? selectTextInRoot(previewEl!, candidateNeedles) : null;
+            if (!pHit) scrollByLineRatio(previewEl, target.line);
+          }
+          return;
+        }
+        if (isVisible(previewEl) && !isVisible(irEl) && !isVisible(wyEl)) {
+          const pHit =
+            candidateNeedles.length > 0 ? selectTextInRoot(previewEl!, candidateNeedles) : null;
+          if (!pHit) scrollByLineRatio(previewEl, target.line);
+          return;
+        }
+
+        // 2. IR or WYSIWYG mode
+        const activeEditable = isVisible(irEl) ? irEl : isVisible(wyEl) ? wyEl : null;
+        if (activeEditable) {
+          const hit =
+            candidateNeedles.length > 0
+              ? selectTextInRoot(activeEditable, candidateNeedles)
+              : null;
+          if (!hit) {
+            scrollByLineRatio(activeEditable, target.line);
           }
         }
       },

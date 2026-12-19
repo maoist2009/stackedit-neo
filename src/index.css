@@ -557,3 +557,25 @@
 * {
   -webkit-tap-highlight-color: transparent;
 }
+
+/* Brief highlight when jumping from Agent workbench to inspect source text */
+@keyframes agent-jump-flash {
+  0% {
+    background-color: rgba(139, 92, 246, 0.34);
+    box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.25);
+  }
+  70% {
+    background-color: rgba(139, 92, 246, 0.14);
+    box-shadow: 0 0 0 2px rgba(139, 92, 246, 0.1);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: none;
+  }
+}
+
+.agent-jump-highlight {
+  border-radius: 4px;
+  animation: agent-jump-flash 1.8s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+

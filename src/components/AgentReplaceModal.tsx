@@ -5,14 +5,14 @@ import {
   CheckCircle2,
   ChevronDown,
   ClipboardCopy,
+  Code2,
   Download,
+  ExternalLink,
   FileText,
   History,
   Info,
-  ListTodo,
   Play,
   RotateCcw,
-  Search,
   SearchCheck,
   Sparkles,
   Terminal,
@@ -25,26 +25,31 @@ import { DocItem } from '../types';
 import {
   AGENT_PROMPT_PRESETS,
   AgentExecutionResult,
-  AgentSearchGroup,
-  AgentTodoItem,
+  AgentLogEntry,
   buildAgentSystemPrompt,
-  buildFixRequestPrompt,
   executeAgentCommands,
   formatOutlineMarkdown,
   normalizeNewlines,
-  parseAgentOutline,
-  runQuickSearch,
 } from '../services/agentPatchEngine';
+
+export interface AgentPeekTarget {
+  line?: number;
+  snippet?: string;
+  label: string;
+  errorCount?: number;
+}
 
 interface AgentReplaceModalProps {
   isOpen: boolean;
   onClose: () => void;
+  onPeekEditor: (target: AgentPeekTarget) => void;
   currentDoc: DocItem | null;
   onApplyContent: (newContent: string, summaryNote: string) => void;
+  onExecutionSummaryChange?: (errCount: number, warnCount: number) => void;
 }
 
 type ModalTab = 'workbench' | 'prompts';
-type SideTab = 'outline' | 'search' | 'todo' | 'history';
+type LogFilter = 'all' | 'issues' | 'reads' | 'ok';
 
 interface AgentHistoryEntry {
   id: string;
@@ -66,36 +71,29 @@ const SAMPLE_SEARCH_TEMPLATE = `<<<SEARCH>>>
 const SAMPLE_CONTEXT_TEMPLATE = `<<<CONTEXT>>>
 锚点文本
 <<<OCCURRENCE>>>
-all
+1
 <<<RADIUS>>>
 160
 <<<END>>>`;
 
-function formatChars(n: number): string {
-  if (n >= 10000) return `${(n / 10000).toFixed(1)}w`;
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  return String(n);
-}
-
 export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
   isOpen,
   onClose,
+  onPeekEditor,
   currentDoc,
   onApplyContent,
+  onExecutionSummaryChange,
 }) => {
   const [activeTab, setActiveTab] = useState<ModalTab>('workbench');
-  const [sideTab, setSideTab] = useState<SideTab>('outline');
   const [commandsText, setCommandsText] = useState('');
   const [useRegex, setUseRegex] = useState(false);
   const [execResult, setExecResult] = useState<AgentExecutionResult | null>(null);
-  const [searchGroups, setSearchGroups] = useState<AgentSearchGroup[]>([]);
-  const [openSearchIds, setOpenSearchIds] = useState<Record<string, boolean>>({});
-  const [localSearchInput, setLocalSearchInput] = useState('');
-  const [todos, setTodos] = useState<AgentTodoItem[]>([]);
+  const [logFilter, setLogFilter] = useState<LogFilter>('all');
   const [undoStack, setUndoStack] = useState<string[]>([]);
   const [historyEntries, setHistoryEntries] = useState<AgentHistoryEntry[]>([]);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [copyMenuOpen, setCopyMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
 
   // Prompt generator state
@@ -103,27 +101,38 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
   const [taskText, setTaskText] = useState('');
   const [includeMeta, setIncludeMeta] = useState(true);
 
-  const copyDropdownRef = useRef<HTMLDivElement>(null);
+  const moreDropdownRef = useRef<HTMLDivElement>(null);
+  const historyDropdownRef = useRef<HTMLDivElement>(null);
   const commandsRef = useRef<HTMLTextAreaElement>(null);
+  const loadedDocIdRef = useRef<string | null>(null);
   const storageKey = currentDoc ? `stackedit_agent_cmds_${currentDoc.id}` : '';
 
+  // Load saved command draft ONLY when switching documents (never wipe on peek/reopen)
   useEffect(() => {
-    if (!isOpen) return;
+    const docId = currentDoc?.id || null;
+    if (loadedDocIdRef.current === docId) return;
+    loadedDocIdRef.current = docId;
+
+    setUndoStack([]);
+    setHistoryEntries([]);
     setExecResult(null);
-    setCopiedKey(null);
-    setCopyMenuOpen(false);
-    setActionFeedback(null);
-    if (storageKey) {
+    setLogFilter('all');
+    setMoreMenuOpen(false);
+    setHistoryOpen(false);
+    onExecutionSummaryChange?.(0, 0);
+
+    if (docId) {
       try {
-        setCommandsText(localStorage.getItem(storageKey) || '');
+        setCommandsText(localStorage.getItem(`stackedit_agent_cmds_${docId}`) || '');
       } catch {
         setCommandsText('');
       }
     } else {
       setCommandsText('');
     }
-  }, [isOpen, storageKey]);
+  }, [currentDoc?.id, onExecutionSummaryChange]);
 
+  // Persist draft commands per doc
   useEffect(() => {
     if (!storageKey) return;
     try {
@@ -133,37 +142,42 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
     }
   }, [commandsText, storageKey]);
 
-  // Reset per-doc undo/history/search/todo when switching doc
+  // Close menus on outside click
   useEffect(() => {
-    setUndoStack([]);
-    setHistoryEntries([]);
-    setSearchGroups([]);
-    setTodos([]);
-    setExecResult(null);
-  }, [currentDoc?.id]);
-
-  // Close copy dropdown on outside click
-  useEffect(() => {
-    if (!copyMenuOpen) return;
+    if (!moreMenuOpen && !historyOpen) return;
     const onDocClick = (e: MouseEvent) => {
-      if (copyDropdownRef.current && !copyDropdownRef.current.contains(e.target as Node)) {
-        setCopyMenuOpen(false);
+      if (moreDropdownRef.current && !moreDropdownRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+      if (historyDropdownRef.current && !historyDropdownRef.current.contains(e.target as Node)) {
+        setHistoryOpen(false);
       }
     };
     document.addEventListener('mousedown', onDocClick);
     return () => document.removeEventListener('mousedown', onDocClick);
-  }, [copyMenuOpen]);
+  }, [moreMenuOpen, historyOpen]);
+
+  // Escape closes/hides modal cleanly
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isOpen, onClose]);
 
   const docStats = useMemo(() => {
     const text = normalizeNewlines(currentDoc?.content || '');
-    const paras = text.split(/\n\s*\n/).filter((p) => p.trim()).length;
-    const heads = (text.match(/^#{1,6}\s+/gm) || []).length;
-    return { chars: text.length, paras, heads };
+    return { chars: text.length, lines: text ? text.split('\n').length : 0 };
   }, [currentDoc?.content]);
 
-  const outlineItems = useMemo(
-    () => parseAgentOutline(currentDoc?.content || ''),
-    [currentDoc?.content]
+  const cmdLineCount = useMemo(
+    () => (commandsText ? commandsText.split('\n').length : 0),
+    [commandsText]
   );
 
   const generatedPrompt = useMemo(() => {
@@ -177,13 +191,27 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
     });
   }, [presetIndex, taskText, includeMeta, currentDoc]);
 
+  const filteredLogs = useMemo(() => {
+    if (!execResult) return [];
+    if (logFilter === 'issues') {
+      return execResult.logs.filter((l) => l.type === 'err' || l.type === 'warn');
+    }
+    if (logFilter === 'reads') {
+      return execResult.logs.filter((l) => l.type === 'info');
+    }
+    if (logFilter === 'ok') {
+      return execResult.logs.filter((l) => l.type === 'ok');
+    }
+    return execResult.logs;
+  }, [execResult, logFilter]);
+
   if (!isOpen) return null;
 
   const flashFeedback = (msg: string) => {
     setActionFeedback(msg);
     window.setTimeout(() => {
       setActionFeedback((prev) => (prev === msg ? null : prev));
-    }, 2400);
+    }, 2200);
   };
 
   const markCopied = (key: string, label?: string) => {
@@ -211,17 +239,13 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
       useRegex,
     });
     setExecResult(result);
-    setTodos(result.todos);
+    onExecutionSummaryChange?.(result.summary.err, result.summary.warn);
 
-    if (result.searchGroups.length > 0) {
-      setSearchGroups((prev) => {
-        const next = [...result.searchGroups, ...prev].slice(0, 20);
-        return next;
-      });
-      setOpenSearchIds((prev) => ({
-        ...prev,
-        [result.searchGroups[0].id]: true,
-      }));
+    // Focus filter directly on problems when errors/warnings occur, otherwise show all
+    if (result.summary.err > 0 || result.summary.warn > 0) {
+      setLogFilter('issues');
+    } else {
+      setLogFilter('all');
     }
 
     if (!preview && result.changed) {
@@ -238,17 +262,14 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
       ]);
       onApplyContent(
         result.article,
-        `Agent 替换（成功 ${result.summary.ok}${result.summary.warn ? ` · 警告 ${result.summary.warn}` : ''}）`
+        `Agent 替换（成功 ${result.summary.ok}${result.summary.warn ? ` · 警告 ${result.summary.warn}` : ''}${result.summary.err ? ` · 失败 ${result.summary.err}` : ''}）`
       );
-      if (result.todos.length > 0) {
-        setSideTab('todo');
-      }
+      flashFeedback(
+        result.summary.err > 0 || result.summary.warn > 0
+          ? `已应用 ${result.summary.ok} 项，另有 ${result.summary.err + result.summary.warn} 项待处理`
+          : `已应用全部 ${result.summary.ok} 项修改`
+      );
     } else if (preview) {
-      if (result.todos.length > 0) {
-        setSideTab('todo');
-      } else if (result.searchGroups.length > 0) {
-        setSideTab('search');
-      }
       flashFeedback(
         `检查完成：成功 ${result.summary.ok} · 警告 ${result.summary.warn} · 失败 ${result.summary.err}`
       );
@@ -261,7 +282,8 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
     setUndoStack((prev) => prev.slice(0, -1));
     onApplyContent(prevContent, '撤销上次 Agent 替换');
     setExecResult(null);
-    flashFeedback('已撤销上一次应用替换');
+    onExecutionSummaryChange?.(0, 0);
+    flashFeedback('已撤销上一次替换');
   };
 
   const handleRollbackHistory = (entry: AgentHistoryEntry) => {
@@ -269,35 +291,49 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
     setUndoStack((prev) => [...prev.slice(-19), currentDoc.content]);
     onApplyContent(
       entry.snapshot,
-      `回滚到 ${new Date(entry.time).toLocaleTimeString()} 执行前状态`
+      `回滚到 ${new Date(entry.time).toLocaleTimeString()} 执行前`
     );
+    setHistoryOpen(false);
     flashFeedback(`已回滚至 ${new Date(entry.time).toLocaleTimeString()} 执行前`);
   };
 
-  const handleLocalSearch = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!currentDoc || !localSearchInput.trim()) return;
-    const res = runQuickSearch(currentDoc.content, localSearchInput, useRegex);
-    if (res.error) {
-      flashFeedback(res.error);
-      return;
+  const jumpToCommandLine = (lineNum: number) => {
+    const el = commandsRef.current;
+    if (!el) return;
+    const lines = commandsText.split('\n');
+    const safeIdx = Math.max(0, Math.min(lineNum - 1, lines.length - 1));
+    let start = 0;
+    for (let i = 0; i < safeIdx; i++) {
+      start += lines[i].length + 1;
     }
-    if (res.group) {
-      setSearchGroups((prev) => [res.group!, ...prev].slice(0, 20));
-      setOpenSearchIds((prev) => ({ ...prev, [res.group!.id]: true }));
-      setLocalSearchInput('');
-      setSideTab('search');
-      flashFeedback(`检索「${res.group.query}」命中 ${res.group.hits.length} 处`);
-    }
+    const end = start + (lines[safeIdx]?.length || 0);
+    el.focus();
+    el.setSelectionRange(start, end);
+    const approxLineHeight = 19.5;
+    el.scrollTop = Math.max(0, safeIdx * approxLineHeight - el.clientHeight * 0.35);
+    flashFeedback(`已定位到指令第 ${safeIdx + 1} 行`);
   };
 
-  const handleCopyDocWithLineNumbers = () => {
-    if (!currentDoc) return;
-    const numbered = normalizeNewlines(currentDoc.content)
-      .split('\n')
-      .map((line, i) => `${String(i + 1).padStart(5, ' ')} │ ${line}`)
-      .join('\n');
-    void copyText(numbered, 'copy-md-line', '已复制全文（带行号）');
+  const handlePeekFromLog = (log: AgentLogEntry) => {
+    const kindText =
+      log.type === 'err'
+        ? '疑似匹配'
+        : log.type === 'warn'
+          ? '多处首项'
+          : log.type === 'info'
+            ? '检索命中'
+            : '已修改';
+    onPeekEditor({
+      line: log.hitLine,
+      snippet: log.hitSnippet,
+      label: `${log.tag} ${kindText}${log.hitLine ? ` · 行 ${log.hitLine}` : ''}`,
+      errorCount: execResult ? execResult.summary.err + execResult.summary.warn : 0,
+    });
+  };
+
+  const appendTemplate = (tpl: string) => {
+    setCommandsText((prev) => (prev.trim() ? `${prev.replace(/\s+$/, '')}\n\n${tpl}` : tpl));
+    window.requestAnimationFrame(() => commandsRef.current?.focus());
   };
 
   const handleDownloadCurrentMd = () => {
@@ -314,852 +350,588 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
     flashFeedback('已下载 .md 文件');
   };
 
-  const appendTemplate = (tpl: string) => {
-    setCommandsText((prev) => (prev.trim() ? `${prev.replace(/\s+$/, '')}\n\n${tpl}` : tpl));
-  };
-
-  const handleCopyFixRequestForTodo = (item: AgentTodoItem) => {
-    const req = buildFixRequestPrompt({
-      find: item.find,
-      replace: item.replace,
-      diagnostic: item.detail || item.message,
-      readContextTexts: execResult?.readContextTexts,
-    });
-    void copyText(req, item.id, `已复制 #${item.idx} 修正请求`);
-  };
-
-  const handleCopyAllFixRequests = () => {
-    if (todos.length === 0) return;
-    const blocks = todos.map((item) =>
-      buildFixRequestPrompt({
-        find: item.find,
-        replace: item.replace,
-        diagnostic: item.detail || item.message,
-        readContextTexts: [],
-      })
-    );
-    const prefix =
-      execResult?.readContextTexts && execResult.readContextTexts.length > 0
-        ? `## 上一轮检索 / 上下文结果\n\n${execResult.readContextTexts.join('\n\n')}\n\n`
-        : '';
-    void copyText(prefix + blocks.join('\n\n---\n\n'), 'all-fix', '已复制全部待修正请求');
-  };
-
-  const errCount = todos.filter((t) => t.status === 'err').length;
-  const warnCount = todos.filter((t) => t.status === 'warn').length;
+  const hasIssues = Boolean(
+    execResult && (execResult.summary.err > 0 || execResult.summary.warn > 0)
+  );
+  const hasReads = Boolean(execResult && execResult.summary.info > 0);
+  const primaryEchoText = execResult?.errorEchoReport || '';
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4"
+      className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4"
       onClick={onClose}
     >
       <div
         id="agent-replace-modal"
-        className="w-full max-w-6xl h-[90vh] bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-200 rounded-2xl shadow-2xl overflow-hidden flex flex-col"
+        className="w-full max-w-4xl h-[86vh] bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-200 rounded-2xl shadow-2xl overflow-hidden flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Top Modal Header (matching agendtior.html topbar) */}
-        <div className="px-4 py-2.5 border-b border-slate-800 theme-light:border-slate-200 flex items-center justify-between gap-2 bg-slate-950/75 theme-light:bg-slate-50 shrink-0 flex-wrap">
+        {/* Clean Single-Row Top Header with Close Button Strictly at Top-Right */}
+        <div className="px-4 py-3 border-b border-slate-800 theme-light:border-slate-200 flex items-center justify-between gap-3 bg-slate-950/60 theme-light:bg-slate-50 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="p-2 rounded-xl bg-violet-500/15 text-violet-400 theme-light:text-violet-600 shrink-0">
+            <div className="p-1.5 rounded-lg bg-violet-500/15 text-violet-400 theme-light:text-violet-600 shrink-0">
               <Wand2 className="w-4 h-4" />
             </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h2 className="text-sm font-bold text-slate-100 theme-light:text-slate-900 whitespace-nowrap">
-                  MD 编辑 Agent
-                </h2>
-                {currentDoc && (
-                  <span className="text-[11px] px-2 py-0.5 rounded bg-slate-800 theme-light:bg-slate-200 text-slate-300 theme-light:text-slate-700 truncate max-w-44">
-                    {currentDoc.title}
-                  </span>
-                )}
-                <div className="hidden md:flex items-center gap-2.5 text-[11px] text-slate-400 ml-1">
-                  <span>
-                    字数 <b className="text-slate-200 theme-light:text-slate-800">{docStats.chars.toLocaleString()}</b>
-                  </span>
-                  <span>
-                    段落 <b className="text-slate-200 theme-light:text-slate-800">{docStats.paras.toLocaleString()}</b>
-                  </span>
-                  <span>
-                    章节 <b className="text-slate-200 theme-light:text-slate-800">{docStats.heads.toLocaleString()}</b>
-                  </span>
-                </div>
-              </div>
-              {actionFeedback && (
-                <p className="text-[11px] text-emerald-400 theme-light:text-emerald-600 truncate">
-                  {actionFeedback}
-                </p>
+            <div className="min-w-0 flex items-baseline gap-2 flex-wrap sm:flex-nowrap">
+              <h2 className="text-sm font-semibold text-slate-100 theme-light:text-slate-900 whitespace-nowrap shrink-0">
+                AI 指令替换
+              </h2>
+              {currentDoc && (
+                <span className="text-xs text-slate-400 theme-light:text-slate-500 truncate max-w-52 tabular-nums">
+                  {currentDoc.title} · {docStats.lines} 行 · {docStats.chars.toLocaleString()} 字
+                </span>
               )}
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-            {/* Switch between Workbench and System Prompt Generator */}
-            <div className="flex items-center bg-slate-800/80 theme-light:bg-slate-200/80 p-0.5 rounded-lg border border-slate-700/60 theme-light:border-slate-300">
+          <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center bg-slate-800/80 theme-light:bg-slate-200/80 p-0.5 rounded-lg">
               <button
                 type="button"
                 onClick={() => setActiveTab('workbench')}
-                className={`px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1 transition-colors ${
+                className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
                   activeTab === 'workbench'
-                    ? 'bg-violet-500 text-white shadow-xs'
+                    ? 'bg-slate-950 theme-light:bg-white text-slate-100 theme-light:text-slate-900 shadow-xs'
                     : 'text-slate-400 hover:text-slate-200 theme-light:text-slate-600 theme-light:hover:text-slate-900'
                 }`}
               >
-                <Terminal className="w-3.5 h-3.5" />
-                <span>指令工作台</span>
+                执行台
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('prompts')}
-                className={`px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1 transition-colors ${
+                className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors flex items-center gap-1 ${
                   activeTab === 'prompts'
-                    ? 'bg-violet-500 text-white shadow-xs'
+                    ? 'bg-slate-950 theme-light:bg-white text-slate-100 theme-light:text-slate-900 shadow-xs'
                     : 'text-slate-400 hover:text-slate-200 theme-light:text-slate-600 theme-light:hover:text-slate-900'
                 }`}
               >
-                <Sparkles className="w-3.5 h-3.5" />
-                <span>系统提示词</span>
+                <Sparkles className="w-3 h-3" />
+                <span>提示词</span>
               </button>
             </div>
 
-            {/* Copy Dropdown (exact agendtior.html menu actions) */}
             {currentDoc && (
-              <div className="relative" ref={copyDropdownRef}>
-                <button
-                  type="button"
-                  onClick={() => setCopyMenuOpen((v) => !v)}
-                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-slate-200 theme-light:text-slate-800 text-xs flex items-center gap-1"
-                >
-                  <ClipboardCopy className="w-3.5 h-3.5 text-sky-400" />
-                  <span>复制</span>
-                  <ChevronDown className="w-3 h-3 opacity-70" />
-                </button>
-                {copyMenuOpen && (
-                  <div className="absolute right-0 mt-1.5 w-52 rounded-xl bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-200 shadow-xl py-1 z-30 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCopyMenuOpen(false);
-                        void copyText(currentDoc.content, 'copy-md', '已复制全文（Markdown）');
-                      }}
-                      className="w-full text-left px-3 py-1.5 hover:bg-slate-800 theme-light:hover:bg-slate-100 text-slate-200 theme-light:text-slate-800"
-                    >
-                      复制全文（Markdown）
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCopyMenuOpen(false);
-                        handleCopyDocWithLineNumbers();
-                      }}
-                      className="w-full text-left px-3 py-1.5 hover:bg-slate-800 theme-light:hover:bg-slate-100 text-slate-200 theme-light:text-slate-800"
-                    >
-                      复制全文（带行号）
-                    </button>
-                    <div className="my-1 border-t border-slate-800 theme-light:border-slate-200" />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCopyMenuOpen(false);
-                        const ol = formatOutlineMarkdown(currentDoc.content, false);
-                        void copyText(ol || '（无标题）', 'copy-ol', '已复制目录大纲');
-                      }}
-                      className="w-full text-left px-3 py-1.5 hover:bg-slate-800 theme-light:hover:bg-slate-100 text-slate-200 theme-light:text-slate-800"
-                    >
-                      复制目录大纲
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCopyMenuOpen(false);
-                        const ol = formatOutlineMarkdown(currentDoc.content, true);
-                        void copyText(ol || '（无标题）', 'copy-ol-d', '已复制详细大纲');
-                      }}
-                      className="w-full text-left px-3 py-1.5 hover:bg-slate-800 theme-light:hover:bg-slate-100 text-slate-200 theme-light:text-slate-800"
-                    >
-                      复制详细大纲（含字数/行号）
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCopyMenuOpen(false);
-                        if (searchGroups.length === 0) {
-                          flashFeedback('还没有检索结果');
-                          return;
-                        }
-                        const allText = searchGroups.map((g) => g.formattedText).join('\n\n');
-                        void copyText(allText, 'copy-srch-all', '已复制全部检索结果');
-                      }}
-                      className="w-full text-left px-3 py-1.5 hover:bg-slate-800 theme-light:hover:bg-slate-100 text-slate-200 theme-light:text-slate-800"
-                    >
-                      复制全部检索结果
-                    </button>
-                    <div className="my-1 border-t border-slate-800 theme-light:border-slate-200" />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCopyMenuOpen(false);
-                        handleDownloadCurrentMd();
-                      }}
-                      className="w-full text-left px-3 py-1.5 hover:bg-slate-800 theme-light:hover:bg-slate-100 text-slate-200 theme-light:text-slate-800 flex items-center gap-1.5"
-                    >
-                      <Download className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>下载为 .md 文件</span>
-                    </button>
-                  </div>
-                )}
-              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  onPeekEditor({
+                    label: '已暂隐工作台，可随时返回',
+                    errorCount: execResult
+                      ? execResult.summary.err + execResult.summary.warn
+                      : 0,
+                  })
+                }
+                title="暂时隐藏对话框去查看或编辑原文，草稿与日志会保留"
+                className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-300 theme-light:text-slate-700 hover:bg-slate-800 theme-light:hover:bg-slate-200 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>暂隐看原文</span>
+              </button>
             )}
 
             <button
               type="button"
-              onClick={handleUndo}
-              disabled={undoStack.length === 0}
-              title="撤销上一次应用替换"
-              className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 theme-light:text-amber-700 text-xs font-medium flex items-center gap-1 disabled:opacity-40"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>撤销{undoStack.length > 0 ? ` (${undoStack.length})` : ''}</span>
-            </button>
-
-            <button
-              type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 theme-light:hover:text-slate-800 hover:bg-slate-800 theme-light:hover:bg-slate-200"
+              aria-label="关闭"
+              title="关闭 (Esc)"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 theme-light:hover:text-slate-900 hover:bg-slate-800 theme-light:hover:bg-slate-200 transition-colors shrink-0 ml-1"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         </div>
 
+        {/* Transient Action Feedback Strip */}
+        {actionFeedback && (
+          <div className="px-4 py-1.5 bg-violet-500/10 border-b border-violet-500/20 text-[11px] text-violet-300 theme-light:text-violet-700 shrink-0">
+            {actionFeedback}
+          </div>
+        )}
+
         {!currentDoc ? (
           <div className="flex-1 flex items-center justify-center text-xs text-slate-500">
-            请先打开一篇文档后再使用 Agent 编辑工作台
+            请先在主界面打开一篇文档后再执行指令替换
           </div>
         ) : activeTab === 'workbench' ? (
-          <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-800 theme-light:divide-slate-200">
-            {/* Left Side Tabs: Outline / Search / Todo / History (matching agendtior.html side pane) */}
-            <div className="lg:col-span-3 flex flex-col min-h-0 bg-slate-950/35 theme-light:bg-slate-50/70">
-              <div className="grid grid-cols-4 border-b border-slate-800 theme-light:border-slate-200 bg-slate-950/60 theme-light:bg-slate-100/70 shrink-0 text-[11px] font-medium">
-                <button
-                  type="button"
-                  onClick={() => setSideTab('outline')}
-                  className={`py-2 px-1 flex items-center justify-center gap-1 border-b-2 transition-colors ${
-                    sideTab === 'outline'
-                      ? 'border-violet-500 text-violet-400 theme-light:text-violet-700 font-semibold'
-                      : 'border-transparent text-slate-400 hover:text-slate-200 theme-light:hover:text-slate-800'
-                  }`}
-                >
-                  <span>大纲</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSideTab('search')}
-                  className={`py-2 px-1 flex items-center justify-center gap-1 border-b-2 transition-colors ${
-                    sideTab === 'search'
-                      ? 'border-violet-500 text-violet-400 theme-light:text-violet-700 font-semibold'
-                      : 'border-transparent text-slate-400 hover:text-slate-200 theme-light:hover:text-slate-800'
-                  }`}
-                >
-                  <Search className="w-3 h-3" />
-                  <span>检索</span>
-                  {searchGroups.length > 0 && (
-                    <span className="px-1 rounded bg-sky-500/20 text-sky-400 text-[10px]">
-                      {searchGroups.length}
-                    </span>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSideTab('todo')}
-                  className={`py-2 px-1 flex items-center justify-center gap-1 border-b-2 transition-colors ${
-                    sideTab === 'todo'
-                      ? 'border-violet-500 text-violet-400 theme-light:text-violet-700 font-semibold'
-                      : 'border-transparent text-slate-400 hover:text-slate-200 theme-light:hover:text-slate-800'
-                  }`}
-                >
-                  <ListTodo className="w-3 h-3" />
-                  <span>待办</span>
-                  {(errCount > 0 || warnCount > 0) && (
-                    <span
-                      className={`px-1 rounded text-[10px] ${
-                        errCount > 0
-                          ? 'bg-rose-500/20 text-rose-400'
-                          : 'bg-amber-500/20 text-amber-400'
-                      }`}
+          <div className="flex-1 min-h-0 flex flex-col divide-y divide-slate-800 theme-light:divide-slate-200">
+            {/* Upper Pane: Command Paste & Edit */}
+            <section className="flex-1 min-h-[38%] flex flex-col p-4 gap-2.5">
+              <div className="flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="text-xs font-semibold text-slate-200 theme-light:text-slate-800 whitespace-nowrap">
+                    粘贴 AI 指令
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => appendTemplate(SAMPLE_FIND_TEMPLATE)}
+                    className="text-[11px] font-mono text-slate-400 hover:text-violet-400 theme-light:hover:text-violet-600 whitespace-nowrap transition-colors"
+                  >
+                    + 替换块
+                  </button>
+                  <div className="relative" ref={moreDropdownRef}>
+                    <button
+                      type="button"
+                      onClick={() => setMoreMenuOpen((v) => !v)}
+                      className="text-[11px] text-slate-400 hover:text-slate-200 theme-light:hover:text-slate-800 flex items-center gap-0.5 whitespace-nowrap"
                     >
-                      {errCount + warnCount}
-                    </span>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSideTab('history')}
-                  className={`py-2 px-1 flex items-center justify-center gap-1 border-b-2 transition-colors ${
-                    sideTab === 'history'
-                      ? 'border-violet-500 text-violet-400 theme-light:text-violet-700 font-semibold'
-                      : 'border-transparent text-slate-400 hover:text-slate-200 theme-light:hover:text-slate-800'
-                  }`}
-                >
-                  <History className="w-3 h-3" />
-                  <span>历史</span>
-                  {historyEntries.length > 0 && (
-                    <span className="px-1 rounded bg-slate-700 theme-light:bg-slate-300 text-[10px]">
-                      {historyEntries.length}
-                    </span>
-                  )}
-                </button>
-              </div>
-
-              <div className="flex-1 overflow-y-auto p-3 space-y-2">
-                {sideTab === 'outline' && (
-                  <>
-                    {outlineItems.length === 0 ? (
-                      <div className="text-center py-8 text-xs text-slate-500">文档暂无 Markdown 标题</div>
-                    ) : (
-                      <div className="space-y-1">
-                        {outlineItems.map((item, idx) => (
-                          <button
-                            key={idx}
-                            type="button"
-                            onClick={() =>
-                              appendTemplate(
-                                `<<<CONTEXT>>>\n@line:${item.line + 1}\n<<<RADIUS>>>\n300\n<<<END>>>`
-                              )
-                            }
-                            style={{ paddingLeft: `${8 + (item.level - 1) * 10}px` }}
-                            title="点击插入取该节上下文的 @line 指令"
-                            className="w-full text-left py-1.5 pr-2 rounded-lg hover:bg-slate-800/70 theme-light:hover:bg-slate-200/70 text-xs flex items-center justify-between gap-2 group"
-                          >
-                            <span className="truncate text-slate-300 theme-light:text-slate-700 group-hover:text-violet-400">
-                              <span className="text-[10px] font-mono text-slate-500 mr-1">
-                                H{item.level}
-                              </span>
-                              {item.text}
-                            </span>
-                            <span className="text-[10px] font-mono text-slate-500 shrink-0">
-                              {formatChars(item.charCount)}字·行{item.line + 1}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </>
-                )}
-
-                {sideTab === 'search' && (
-                  <div className="space-y-2.5">
-                    <form onSubmit={handleLocalSearch} className="flex gap-1.5">
-                      <input
-                        type="text"
-                        value={localSearchInput}
-                        onChange={(e) => setLocalSearchInput(e.target.value)}
-                        placeholder={useRegex ? '正则检索...' : '本地关键词检索...'}
-                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-violet-500"
-                      />
-                      <button
-                        type="submit"
-                        className="px-2.5 py-1.5 rounded-lg bg-violet-500 hover:bg-violet-600 text-white text-xs font-medium"
-                      >
-                        找
-                      </button>
-                    </form>
-
-                    {searchGroups.length === 0 ? (
-                      <div className="text-center py-6 text-xs text-slate-500">
-                        暂无检索结果；可直接在上方输入，或运行 &lt;&lt;&lt;SEARCH&gt;&gt;&gt; 指令。
-                      </div>
-                    ) : (
-                      searchGroups.map((g) => {
-                        const isOpenGroup = Boolean(openSearchIds[g.id]);
-                        return (
-                          <div
-                            key={g.id}
-                            className="rounded-xl border border-slate-800 theme-light:border-slate-200 bg-slate-900/70 theme-light:bg-white overflow-hidden"
-                          >
-                            <div
-                              onClick={() =>
-                                setOpenSearchIds((prev) => ({ ...prev, [g.id]: !isOpenGroup }))
-                              }
-                              className="px-2.5 py-1.5 flex items-center justify-between gap-1.5 cursor-pointer bg-slate-950/60 theme-light:bg-slate-100 text-[11px]"
-                            >
-                              <span className="font-mono truncate text-slate-200 theme-light:text-slate-800">
-                                {g.query}
-                              </span>
-                              <div className="flex items-center gap-1 shrink-0">
-                                <span className="text-sky-400 font-semibold">{g.hits.length}处</span>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    void copyText(g.formattedText, g.id, '已复制该组检索结果');
-                                  }}
-                                  className="px-1.5 py-0.5 rounded bg-slate-800 theme-light:bg-slate-200 text-[10px]"
-                                >
-                                  复制
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setSearchGroups((prev) => prev.filter((x) => x.id !== g.id));
-                                  }}
-                                  className="px-1 rounded text-slate-400 hover:text-rose-400"
-                                >
-                                  ✕
-                                </button>
-                              </div>
-                            </div>
-                            {isOpenGroup && (
-                              <div className="max-h-48 overflow-y-auto divide-y divide-slate-800/60 theme-light:divide-slate-200">
-                                {g.hits.map((h, i) => {
-                                  const pre = h.lineText.slice(0, Math.max(0, h.col - 1));
-                                  const hitTxt = h.lineText.slice(
-                                    Math.max(0, h.col - 1),
-                                    Math.max(0, h.col - 1) + (h.len || g.query.length)
-                                  );
-                                  const post = h.lineText.slice(
-                                    Math.max(0, h.col - 1) + (h.len || g.query.length)
-                                  );
-                                  return (
-                                    <button
-                                      key={i}
-                                      type="button"
-                                      onClick={() =>
-                                        appendTemplate(
-                                          `<<<CONTEXT>>>\n@line:${h.line}\n<<<RADIUS>>>\n240\n<<<END>>>`
-                                        )
-                                      }
-                                      title="点击插入取该行上下文的 CONTEXT 指令"
-                                      className="w-full text-left px-2.5 py-1.5 text-[11px] hover:bg-slate-800/60 theme-light:hover:bg-slate-50 flex gap-2"
-                                    >
-                                      <span className="font-mono text-slate-500 shrink-0">
-                                        行{h.line}
-                                      </span>
-                                      <span className="truncate text-slate-300 theme-light:text-slate-700">
-                                        {pre}
-                                        <mark className="bg-amber-400/30 text-amber-200 theme-light:text-amber-900 rounded px-0.5">
-                                          {hitTxt}
-                                        </mark>
-                                        {post}
-                                      </span>
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                )}
-
-                {sideTab === 'todo' && (
-                  <div className="space-y-2">
-                    {todos.length === 0 ? (
-                      <div className="text-center py-8 text-xs text-slate-500">
-                        本轮没有需要待处理的失败或警告块
-                      </div>
-                    ) : (
-                      <>
+                      <span>更多</span>
+                      <ChevronDown className="w-3 h-3" />
+                    </button>
+                    {moreMenuOpen && (
+                      <div className="absolute left-0 mt-1.5 w-48 rounded-xl bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-200 shadow-xl py-1 z-30 text-xs">
                         <button
                           type="button"
-                          onClick={handleCopyAllFixRequests}
-                          className="w-full py-1.5 px-2.5 rounded-lg bg-violet-500/20 hover:bg-violet-500/30 border border-violet-500/40 text-violet-300 theme-light:text-violet-700 text-[11px] font-medium flex items-center justify-center gap-1"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            appendTemplate(SAMPLE_SEARCH_TEMPLATE);
+                          }}
+                          className="w-full text-left px-3 py-1.5 hover:bg-slate-800 theme-light:hover:bg-slate-100 text-slate-200 theme-light:text-slate-800"
                         >
-                          <ClipboardCopy className="w-3 h-3" />
-                          <span>复制全部待修正请求 ({todos.length})</span>
+                          插入 SEARCH 块
                         </button>
-                        {todos.map((td) => (
-                          <div
-                            key={td.id}
-                            className={`p-2.5 rounded-xl border text-xs space-y-1.5 ${
-                              td.status === 'err'
-                                ? 'bg-rose-500/10 border-rose-500/30'
-                                : 'bg-amber-500/10 border-amber-500/30'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-mono font-semibold text-slate-200 theme-light:text-slate-800">
-                                #{td.idx} {td.status === 'err' ? '失败' : '警告'}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => handleCopyFixRequestForTodo(td)}
-                                className="px-2 py-0.5 rounded bg-slate-900/80 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 text-[10px] text-slate-200 theme-light:text-slate-800"
-                              >
-                                {copiedKey === td.id ? '已复制' : '复制修正请求'}
-                              </button>
-                            </div>
-                            <p className="text-[11px] text-slate-300 theme-light:text-slate-700">
-                              {td.message}
-                            </p>
-                          </div>
-                        ))}
-                      </>
-                    )}
-                  </div>
-                )}
-
-                {sideTab === 'history' && (
-                  <div className="space-y-2">
-                    {historyEntries.length === 0 ? (
-                      <div className="text-center py-8 text-xs text-slate-500">还没有执行应用记录</div>
-                    ) : (
-                      historyEntries.map((h) => (
-                        <div
-                          key={h.id}
-                          className="p-2.5 rounded-xl border border-slate-800 theme-light:border-slate-200 bg-slate-900/70 theme-light:bg-white space-y-1.5 text-xs"
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            appendTemplate(SAMPLE_CONTEXT_TEMPLATE);
+                          }}
+                          className="w-full text-left px-3 py-1.5 hover:bg-slate-800 theme-light:hover:bg-slate-100 text-slate-200 theme-light:text-slate-800"
                         >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-slate-200 theme-light:text-slate-800 font-medium text-[11px]">
-                              {h.summary}
-                            </span>
-                            <span className="text-[10px] text-slate-500 font-mono">
-                              {new Date(h.time).toLocaleTimeString()}
-                            </span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleRollbackHistory(h)}
-                            className="w-full py-1 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:hover:bg-slate-200 text-slate-300 theme-light:text-slate-700 text-[11px] flex items-center justify-center gap-1"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                            <span>回滚到此次执行前</span>
-                          </button>
-                        </div>
-                      ))
+                          插入 CONTEXT 块
+                        </button>
+                        <label className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-slate-800 theme-light:hover:bg-slate-100 text-slate-200 theme-light:text-slate-800 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={useRegex}
+                            onChange={(e) => setUseRegex(e.target.checked)}
+                            className="accent-violet-500"
+                          />
+                          <span>SEARCH 启用正则</span>
+                        </label>
+                        <div className="my-1 border-t border-slate-800 theme-light:border-slate-200" />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            void copyText(currentDoc.content, 'doc-raw', '已复制当前原文');
+                          }}
+                          className="w-full text-left px-3 py-1.5 hover:bg-slate-800 theme-light:hover:bg-slate-100 text-slate-200 theme-light:text-slate-800"
+                        >
+                          复制原文（Markdown）
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            const ol = formatOutlineMarkdown(currentDoc.content, false);
+                            void copyText(ol || '（无标题）', 'doc-ol', '已复制目录大纲');
+                          }}
+                          className="w-full text-left px-3 py-1.5 hover:bg-slate-800 theme-light:hover:bg-slate-100 text-slate-200 theme-light:text-slate-800"
+                        >
+                          复制目录大纲
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            handleDownloadCurrentMd();
+                          }}
+                          className="w-full text-left px-3 py-1.5 hover:bg-slate-800 theme-light:hover:bg-slate-100 text-slate-200 theme-light:text-slate-800 flex items-center gap-1.5"
+                        >
+                          <Download className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>下载为 .md</span>
+                        </button>
+                      </div>
                     )}
                   </div>
-                )}
-              </div>
-            </div>
-
-            {/* Center/Right: Command Editor + Execution Logs (9 cols) */}
-            <div className="lg:col-span-9 flex flex-col min-h-0 divide-y divide-slate-800 theme-light:divide-slate-200">
-              {/* Commands Editor */}
-              <div className="flex-1 min-h-0 flex flex-col p-3.5 gap-2.5">
-                <div className="flex items-center justify-between gap-2 flex-wrap shrink-0">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="text-xs font-semibold text-slate-200 theme-light:text-slate-800 mr-1">
-                      修改指令
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => appendTemplate(SAMPLE_FIND_TEMPLATE)}
-                      className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:hover:bg-slate-200 text-slate-300 theme-light:text-slate-700 text-[11px] font-mono"
-                    >
-                      + FIND/REPLACE
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => appendTemplate(SAMPLE_SEARCH_TEMPLATE)}
-                      className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:hover:bg-slate-200 text-slate-300 theme-light:text-slate-700 text-[11px] font-mono"
-                    >
-                      + SEARCH
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => appendTemplate(SAMPLE_CONTEXT_TEMPLATE)}
-                      className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:hover:bg-slate-200 text-slate-300 theme-light:text-slate-700 text-[11px] font-mono"
-                    >
-                      + CONTEXT
-                    </button>
-                  </div>
-
-                  <label className="flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={useRegex}
-                      onChange={(e) => setUseRegex(e.target.checked)}
-                      className="accent-violet-500"
-                    />
-                    <span>SEARCH 按正则</span>
-                  </label>
                 </div>
 
-                <textarea
-                  ref={commandsRef}
-                  value={commandsText}
-                  onChange={(e) => setCommandsText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Tab') {
-                      e.preventDefault();
-                      const el = commandsRef.current;
-                      if (!el) return;
-                      const start = el.selectionStart;
-                      const end = el.selectionEnd;
-                      const nextVal =
-                        commandsText.slice(0, start) + '  ' + commandsText.slice(end);
-                      setCommandsText(nextVal);
-                      window.requestAnimationFrame(() => {
-                        el.selectionStart = el.selectionEnd = start + 2;
-                      });
-                      return;
-                    }
-                    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === 'Enter') {
-                      e.preventDefault();
-                      handleRun(true);
-                    } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                      e.preventDefault();
-                      handleRun(false);
-                    }
-                  }}
-                  spellCheck={false}
-                  placeholder={`在此粘贴 AI 生成的指令块，例如：\n\n${SAMPLE_FIND_TEMPLATE}\n\n快捷键：Ctrl/Cmd+Shift+Enter 检查 · Ctrl/Cmd+Enter 应用 · Tab 插入缩进`}
-                  className="flex-1 min-h-36 w-full p-3 rounded-xl bg-slate-950 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-300 text-xs font-mono leading-relaxed text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-violet-500 resize-none"
-                />
+                <div className="flex items-center gap-2 shrink-0">
+                  {undoStack.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleUndo}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-amber-400 theme-light:text-amber-700 hover:bg-amber-500/10 whitespace-nowrap"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span className="tabular-nums">撤销 ({undoStack.length})</span>
+                    </button>
+                  )}
 
-                <div className="flex items-center justify-between gap-2 flex-wrap shrink-0">
+                  {historyEntries.length > 0 && (
+                    <div className="relative" ref={historyDropdownRef}>
+                      <button
+                        type="button"
+                        onClick={() => setHistoryOpen((v) => !v)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-slate-400 hover:text-slate-200 theme-light:hover:text-slate-800 hover:bg-slate-800 theme-light:hover:bg-slate-100 whitespace-nowrap"
+                      >
+                        <History className="w-3 h-3" />
+                        <span className="tabular-nums">记录 ({historyEntries.length})</span>
+                      </button>
+                      {historyOpen && (
+                        <div className="absolute right-0 mt-1.5 w-64 rounded-xl bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-200 shadow-xl py-1 z-30 max-h-64 overflow-y-auto">
+                          {historyEntries.map((h) => (
+                            <div
+                              key={h.id}
+                              className="px-3 py-2 border-b last:border-b-0 border-slate-800 theme-light:border-slate-100 flex items-center justify-between gap-2 text-[11px]"
+                            >
+                              <div className="min-w-0">
+                                <div className="text-slate-200 theme-light:text-slate-800 truncate">
+                                  {h.summary}
+                                </div>
+                                <div className="text-[10px] text-slate-500 font-mono tabular-nums">
+                                  {new Date(h.time).toLocaleTimeString()}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleRollbackHistory(h)}
+                                className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:hover:bg-slate-200 text-slate-300 theme-light:text-slate-700 shrink-0"
+                              >
+                                回滚
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <textarea
+                ref={commandsRef}
+                value={commandsText}
+                onChange={(e) => setCommandsText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Tab') {
+                    e.preventDefault();
+                    const el = commandsRef.current;
+                    if (!el) return;
+                    const start = el.selectionStart;
+                    const end = el.selectionEnd;
+                    const nextVal =
+                      commandsText.slice(0, start) + '  ' + commandsText.slice(end);
+                    setCommandsText(nextVal);
+                    window.requestAnimationFrame(() => {
+                      el.selectionStart = el.selectionEnd = start + 2;
+                    });
+                    return;
+                  }
+                  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === 'Enter') {
+                    e.preventDefault();
+                    handleRun(true);
+                  } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    handleRun(false);
+                  }
+                }}
+                spellCheck={false}
+                placeholder={`在此粘贴 AI 输出的 <<<FIND>>> / <<<REPLACE>>> / <<<END>>> 指令块\n快捷键：Ctrl/Cmd+Shift+Enter 检查 · Ctrl/Cmd+Enter 应用`}
+                className="flex-1 min-h-28 w-full p-3 rounded-xl bg-slate-950 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-200 text-xs font-mono leading-[19.5px] text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-violet-500 resize-none"
+              />
+
+              <div className="flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-3">
                   <button
                     type="button"
                     onClick={() => {
                       setCommandsText('');
                       setExecResult(null);
+                      onExecutionSummaryChange?.(0, 0);
                     }}
                     disabled={!commandsText.trim()}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-slate-300 theme-light:text-slate-700 text-xs flex items-center gap-1 disabled:opacity-40"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:text-slate-200 theme-light:hover:text-slate-800 hover:bg-slate-800 theme-light:hover:bg-slate-100 disabled:opacity-40 whitespace-nowrap"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>清空指令</span>
+                    <span>清空</span>
                   </button>
-
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => handleRun(true)}
-                      disabled={!commandsText.trim()}
-                      className="px-3.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-slate-100 theme-light:text-slate-900 text-xs font-medium flex items-center gap-1.5 disabled:opacity-40"
-                    >
-                      <SearchCheck className="w-3.5 h-3.5 text-sky-400" />
-                      <span>检查 (Ctrl+Shift+Enter)</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleRun(false)}
-                      disabled={!commandsText.trim()}
-                      className="px-4 py-1.5 rounded-xl bg-violet-500 hover:bg-violet-600 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm disabled:opacity-40"
-                    >
-                      <Play className="w-3.5 h-3.5" />
-                      <span>应用 (Ctrl+Enter)</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {/* Execution Log & Round Echo */}
-              <div className="h-[44%] min-h-44 flex flex-col p-3.5 gap-2 bg-slate-950/35 theme-light:bg-slate-50/70">
-                <div className="flex items-center justify-between gap-2 flex-wrap shrink-0">
-                  <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
-                    <span className="font-semibold text-xs text-slate-200 theme-light:text-slate-800 mr-1">
-                      执行日志
+                  {cmdLineCount > 0 && (
+                    <span className="text-[11px] text-slate-500 tabular-nums font-mono">
+                      {cmdLineCount} 行
                     </span>
-                    {execResult && (
-                      <>
-                        {execResult.summary.ok > 0 && (
-                          <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 theme-light:text-emerald-700">
-                            成功 {execResult.summary.ok}
-                          </span>
-                        )}
-                        {execResult.summary.warn > 0 && (
-                          <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-400 theme-light:text-amber-700">
-                            警告 {execResult.summary.warn}
-                          </span>
-                        )}
-                        {execResult.summary.err > 0 && (
-                          <span className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-400 theme-light:text-rose-700">
-                            失败 {execResult.summary.err}
-                          </span>
-                        )}
-                        {execResult.summary.info > 0 && (
-                          <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-400 theme-light:text-sky-700">
-                            检索 {execResult.summary.info}
-                          </span>
-                        )}
-                      </>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-1.5">
-                    {execResult && (
-                      <button
-                        type="button"
-                        onClick={() => setExecResult(null)}
-                        className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 text-slate-300 theme-light:text-slate-700 text-[11px]"
-                      >
-                        清空日志
-                      </button>
-                    )}
-                    {execResult?.echoReport && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void copyText(execResult.echoReport, 'echo', '已复制本轮回显')
-                        }
-                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-slate-200 theme-light:text-slate-800 text-[11px] font-medium flex items-center gap-1"
-                      >
-                        {copiedKey === 'echo' ? (
-                          <Check className="w-3 h-3 text-emerald-400" />
-                        ) : (
-                          <ClipboardCopy className="w-3 h-3 text-violet-400" />
-                        )}
-                        <span>{copiedKey === 'echo' ? '已复制回显' : '复制本轮回显'}</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex-1 overflow-y-auto space-y-2 pr-1">
-                  {!execResult ? (
-                    <div className="h-full flex flex-col items-center justify-center text-center px-6 text-xs text-slate-500 space-y-1.5">
-                      <p>
-                        可先切换到顶部「系统提示词」复制提示词给外部大模型，将生成的{' '}
-                        <code className="text-violet-400">&lt;&lt;&lt;FIND&gt;&gt;&gt;</code> 指令贴入上方运行。
-                      </p>
-                    </div>
-                  ) : (
-                    execResult.logs.map((log) => (
-                      <div
-                        key={log.id}
-                        className={`p-2.5 rounded-xl border text-xs space-y-1.5 ${
-                          log.type === 'ok'
-                            ? 'bg-emerald-500/10 border-emerald-500/30'
-                            : log.type === 'warn'
-                              ? 'bg-amber-500/10 border-amber-500/30'
-                              : log.type === 'err'
-                                ? 'bg-rose-500/10 border-rose-500/30'
-                                : 'bg-sky-500/10 border-sky-500/30'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2 flex-wrap">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            {log.type === 'ok' && (
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                            )}
-                            {log.type === 'warn' && (
-                              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                            )}
-                            {log.type === 'err' && (
-                              <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-                            )}
-                            {log.type === 'info' && (
-                              <Info className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                            )}
-                            <span className="font-mono font-semibold text-slate-200 theme-light:text-slate-800 shrink-0">
-                              {log.tag}
-                            </span>
-                            <span className="text-slate-300 theme-light:text-slate-700 truncate">
-                              {log.message}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            {log.copyText && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void copyText(log.copyText!, log.id, '已复制该条结果')
-                                }
-                                className="px-2 py-0.5 rounded bg-slate-900/80 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 text-[10px] text-slate-300 theme-light:text-slate-700"
-                              >
-                                {copiedKey === log.id ? '已复制' : '复制结果'}
-                              </button>
-                            )}
-                            {(log.type === 'err' || log.type === 'warn') && log.rawFind !== undefined && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const req = buildFixRequestPrompt({
-                                    find: log.rawFind || '',
-                                    replace: log.rawReplace,
-                                    diagnostic: log.detail || log.message,
-                                    readContextTexts: execResult.readContextTexts,
-                                  });
-                                  void copyText(req, `fix-${log.id}`, '已复制 AI 修正请求');
-                                }}
-                                className="px-2 py-0.5 rounded bg-violet-500/20 border border-violet-500/40 text-[10px] text-violet-300 theme-light:text-violet-700"
-                              >
-                                {copiedKey === `fix-${log.id}` ? '已复制修正请求' : '复制修正请求'}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {log.diff && (
-                          <div className="font-mono text-[11px] rounded-lg bg-slate-950/70 theme-light:bg-white p-2 border border-slate-800/80 theme-light:border-slate-200 space-y-1 overflow-x-auto">
-                            <div className="text-rose-400 theme-light:text-rose-600 whitespace-pre-wrap break-all">
-                              - {log.diff.del}
-                            </div>
-                            <div className="text-emerald-400 theme-light:text-emerald-700 whitespace-pre-wrap break-all">
-                              + {log.diff.add || '(空)'}
-                            </div>
-                          </div>
-                        )}
-
-                        {log.detail && (
-                          <details open={log.type === 'info' || log.type === 'err'}>
-                            <summary className="cursor-pointer text-[11px] text-slate-400 hover:text-slate-200 select-none">
-                              查看详情
-                            </summary>
-                            <pre className="mt-1.5 p-2 rounded-lg bg-slate-950/80 theme-light:bg-white border border-slate-800 theme-light:border-slate-200 text-[11px] font-mono text-slate-300 theme-light:text-slate-800 whitespace-pre-wrap break-words max-h-48 overflow-y-auto">
-                              {log.detail}
-                            </pre>
-                          </details>
-                        )}
-                      </div>
-                    ))
                   )}
                 </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleRun(true)}
+                    disabled={!commandsText.trim()}
+                    className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:hover:bg-slate-200 text-slate-200 theme-light:text-slate-800 text-xs font-medium flex items-center gap-1.5 disabled:opacity-40 whitespace-nowrap transition-colors"
+                  >
+                    <SearchCheck className="w-3.5 h-3.5 text-sky-400 theme-light:text-sky-600" />
+                    <span>检查</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRun(false)}
+                    disabled={!commandsText.trim()}
+                    className="px-4 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-40 whitespace-nowrap transition-colors"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    <span>应用修改</span>
+                  </button>
+                </div>
               </div>
-            </div>
+            </section>
+
+            {/* Lower Pane: Minimal Echo & Contextual Jump Actions */}
+            <section className="flex-1 min-h-[40%] flex flex-col bg-slate-950/35 theme-light:bg-slate-50/60">
+              <div className="px-4 py-2.5 border-b border-slate-800/80 theme-light:border-slate-200 flex items-center justify-between gap-2 flex-wrap shrink-0">
+                <div className="flex items-center gap-3 min-w-0 flex-wrap">
+                  <span className="text-xs font-semibold text-slate-200 theme-light:text-slate-800 whitespace-nowrap">
+                    执行回显
+                  </span>
+
+                  {execResult && (
+                    <span className="text-[11px] text-slate-400 theme-light:text-slate-500 tabular-nums whitespace-nowrap">
+                      成功 {execResult.summary.ok}
+                      <span className="mx-1.5">·</span>
+                      警告{' '}
+                      <span
+                        className={
+                          execResult.summary.warn > 0
+                            ? 'text-amber-400 theme-light:text-amber-600 font-semibold'
+                            : ''
+                        }
+                      >
+                        {execResult.summary.warn}
+                      </span>
+                      <span className="mx-1.5">·</span>
+                      失败{' '}
+                      <span
+                        className={
+                          execResult.summary.err > 0
+                            ? 'text-rose-400 theme-light:text-rose-600 font-semibold'
+                            : ''
+                        }
+                      >
+                        {execResult.summary.err}
+                      </span>
+                      {execResult.summary.info > 0 && (
+                        <>
+                          <span className="mx-1.5">·</span>
+                          检索 {execResult.summary.info}
+                        </>
+                      )}
+                    </span>
+                  )}
+
+                  {execResult && execResult.logs.length > 1 && (
+                    <div className="flex items-center gap-0.5 bg-slate-900 theme-light:bg-slate-200/70 p-0.5 rounded-lg text-[11px]">
+                      {(
+                        [
+                          { id: 'all', label: '全部' },
+                          ...(hasIssues ? [{ id: 'issues', label: '问题' }] : []),
+                          ...(hasReads ? [{ id: 'reads', label: '检索' }] : []),
+                          ...(execResult.summary.ok > 0 ? [{ id: 'ok', label: '已改' }] : []),
+                        ] as Array<{ id: LogFilter; label: string }>
+                      ).map((tab) => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setLogFilter(tab.id)}
+                          className={`px-2 py-0.5 rounded-md transition-colors whitespace-nowrap ${
+                            logFilter === tab.id
+                              ? 'bg-slate-800 theme-light:bg-white text-slate-100 theme-light:text-slate-900 font-medium'
+                              : 'text-slate-400 hover:text-slate-200 theme-light:text-slate-600'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {execResult && primaryEchoText ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyText(primaryEchoText, 'echo-err', '已复制精简错误回显')
+                      }
+                      className="px-3 py-1 rounded-lg bg-violet-500/15 hover:bg-violet-500/25 border border-violet-500/35 text-violet-300 theme-light:text-violet-700 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                    >
+                      {copiedKey === 'echo-err' ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : (
+                        <ClipboardCopy className="w-3.5 h-3.5" />
+                      )}
+                      <span className="tabular-nums">
+                        {copiedKey === 'echo-err'
+                          ? '已复制'
+                          : `复制${hasIssues ? '错误回显' : '回显'} (${primaryEchoText.length}字)`}
+                      </span>
+                    </button>
+                  ) : execResult?.echoReport ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyText(execResult.echoReport, 'echo-ok', '已复制简短回显')
+                      }
+                      className="text-[11px] text-slate-400 hover:text-slate-200 theme-light:hover:text-slate-800 whitespace-nowrap"
+                    >
+                      {copiedKey === 'echo-ok' ? '已复制简报' : '复制简报'}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto divide-y divide-slate-800/70 theme-light:divide-slate-200">
+                {!execResult ? (
+                  <div className="h-full flex flex-col items-center justify-center text-center px-6 py-8 text-xs text-slate-500 gap-1.5">
+                    <Terminal className="w-5 h-5 opacity-40" />
+                    <p>粘贴指令并点击「应用修改」或「检查」。</p>
+                    <p className="text-[11px] text-slate-600 theme-light:text-slate-400">
+                      报错时可一键复制精简回显给 AI，或直接点「定位原文 / 定位指令」自己修改。
+                    </p>
+                  </div>
+                ) : filteredLogs.length === 0 ? (
+                  <div className="h-full flex items-center justify-center text-xs text-slate-500 py-8">
+                    当前筛选下暂无条目
+                  </div>
+                ) : (
+                  filteredLogs.map((log) => (
+                    <div
+                      key={log.id}
+                      className="px-4 py-2.5 text-xs hover:bg-slate-900/40 theme-light:hover:bg-white transition-colors space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap">
+                        <div className="flex items-center gap-2 min-w-0">
+                          {log.type === 'ok' && (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 theme-light:text-emerald-600 shrink-0" />
+                          )}
+                          {log.type === 'warn' && (
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-400 theme-light:text-amber-600 shrink-0" />
+                          )}
+                          {log.type === 'err' && (
+                            <XCircle className="w-3.5 h-3.5 text-rose-400 theme-light:text-rose-600 shrink-0" />
+                          )}
+                          {log.type === 'info' && (
+                            <Info className="w-3.5 h-3.5 text-sky-400 theme-light:text-sky-600 shrink-0" />
+                          )}
+                          <span className="font-mono font-semibold text-slate-200 theme-light:text-slate-800 shrink-0 tabular-nums">
+                            {log.tag}
+                          </span>
+                          <span className="text-slate-300 theme-light:text-slate-700 truncate">
+                            {log.message}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {log.hitLine && (
+                            <button
+                              type="button"
+                              onClick={() => handlePeekFromLog(log)}
+                              title="暂隐工作台，跳转到主界面原文对应位置"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800/80 hover:bg-sky-500/20 theme-light:bg-slate-100 theme-light:hover:bg-sky-50 text-sky-300 theme-light:text-sky-700 text-[11px] font-medium whitespace-nowrap transition-colors"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              <span className="tabular-nums">
+                                {log.type === 'ok' ? '看原文' : '定位原文'} L{log.hitLine}
+                              </span>
+                            </button>
+                          )}
+
+                          {log.cmdLine && (log.type === 'err' || log.type === 'warn') && (
+                            <button
+                              type="button"
+                              onClick={() => jumpToCommandLine(log.cmdLine!)}
+                              title="定位到上方指令输入框对应行自行修改"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800/80 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:hover:bg-slate-200 text-slate-300 theme-light:text-slate-700 text-[11px] whitespace-nowrap transition-colors"
+                            >
+                              <Code2 className="w-3 h-3" />
+                              <span className="tabular-nums">指令 L{log.cmdLine}</span>
+                            </button>
+                          )}
+
+                          {log.copyText && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void copyText(log.copyText!, log.id, '已复制该条回显')
+                              }
+                              className="px-2 py-1 rounded-md bg-slate-800/80 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:hover:bg-slate-200 text-slate-300 theme-light:text-slate-700 text-[11px] whitespace-nowrap transition-colors"
+                            >
+                              {copiedKey === log.id ? '已复制' : '复制'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {log.diff && (
+                        <div className="ml-5 font-mono text-[11px] text-slate-400 theme-light:text-slate-600 flex flex-col gap-0.5">
+                          <div className="text-rose-400/90 theme-light:text-rose-600 truncate">
+                            - {log.diff.del}
+                          </div>
+                          <div className="text-emerald-400/90 theme-light:text-emerald-700 truncate">
+                            + {log.diff.add || '(空)'}
+                          </div>
+                        </div>
+                      )}
+
+                      {log.detail && (
+                        <details className="ml-5" open={log.type === 'err'}>
+                          <summary className="cursor-pointer text-[11px] text-slate-500 hover:text-slate-300 theme-light:hover:text-slate-700 select-none w-fit">
+                            {log.type === 'err' ? '近似原文诊断' : '查看详情'}
+                          </summary>
+                          <pre className="mt-1.5 p-2.5 rounded-lg bg-slate-950/90 theme-light:bg-white border border-slate-800 theme-light:border-slate-200 text-[11px] font-mono text-slate-300 theme-light:text-slate-800 whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
+                            {log.detail}
+                          </pre>
+                        </details>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </section>
           </div>
         ) : (
-          /* System Prompt Generator View */
-          <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-800 theme-light:divide-slate-200">
-            <div className="lg:col-span-4 p-4 overflow-y-auto space-y-2">
-              <div className="text-xs font-semibold text-slate-300 theme-light:text-slate-700 mb-2">
-                预制系统提示词
-              </div>
+          /* Clean System Prompt Tab */
+          <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-12 divide-y md:divide-y-0 md:divide-x divide-slate-800 theme-light:divide-slate-200">
+            <div className="md:col-span-4 p-3 overflow-y-auto divide-y divide-slate-800/60 theme-light:divide-slate-100">
               {AGENT_PROMPT_PRESETS.map((preset, idx) => (
                 <button
                   key={preset.id}
                   type="button"
                   onClick={() => setPresetIndex(idx)}
-                  className={`w-full text-left p-2.5 rounded-xl border transition-colors ${
+                  className={`w-full text-left px-3 py-2.5 rounded-lg transition-colors ${
                     presetIndex === idx
-                      ? 'bg-violet-500/15 border-violet-500 text-slate-100 theme-light:text-slate-900'
-                      : 'bg-slate-950/60 theme-light:bg-slate-50 border-slate-800 theme-light:border-slate-200 text-slate-300 theme-light:text-slate-700 hover:border-slate-600'
+                      ? 'bg-violet-500/15 text-slate-100 theme-light:text-slate-900'
+                      : 'text-slate-300 theme-light:text-slate-700 hover:bg-slate-800/60 theme-light:hover:bg-slate-100'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold">{preset.name}</span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 theme-light:bg-slate-200 text-slate-400 theme-light:text-slate-600">
-                      推荐 {preset.rounds} 轮
+                    <span className="text-[11px] text-slate-500 tabular-nums shrink-0">
+                      {preset.rounds} 轮
                     </span>
                   </div>
-                  <p className="text-[11px] text-slate-400 mt-1">{preset.desc}</p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">{preset.desc}</p>
                 </button>
               ))}
             </div>
 
-            <div className="lg:col-span-8 p-4 flex flex-col min-h-0 gap-3">
+            <div className="md:col-span-8 p-4 flex flex-col min-h-0 gap-3">
               <div className="space-y-2 shrink-0">
                 <textarea
                   value={taskText}
                   onChange={(e) => setTaskText(e.target.value)}
                   rows={2}
-                  placeholder="本次修改需求，例如：统一「异化」的用法，把误用的「异化现象」改成「异化」"
-                  className="w-full px-3 py-2 rounded-xl bg-slate-950 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-300 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-violet-500 resize-none"
+                  placeholder="填写本次修改需求（可选）..."
+                  className="w-full px-3 py-2 rounded-xl bg-slate-950 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-200 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-violet-500 resize-none"
                 />
-                <label className="flex items-center gap-2 text-xs text-slate-300 theme-light:text-slate-700 cursor-pointer">
+                <label className="flex items-center gap-2 text-xs text-slate-400 theme-light:text-slate-600 cursor-pointer w-fit">
                   <input
                     type="checkbox"
                     checked={includeMeta}
                     onChange={(e) => setIncludeMeta(e.target.checked)}
                     className="accent-violet-500"
                   />
-                  <span>追加文章信息（标题 / 字数 / 章节 / 目录）</span>
+                  <span>附带标题与目录信息</span>
                 </label>
               </div>
 
@@ -1167,44 +939,32 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
                 readOnly
                 value={generatedPrompt}
                 spellCheck={false}
-                className="flex-1 min-h-48 w-full p-3 rounded-xl bg-slate-950 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-300 text-xs font-mono leading-relaxed text-slate-300 theme-light:text-slate-800 focus:outline-none resize-none"
+                className="flex-1 min-h-40 w-full p-3 rounded-xl bg-slate-950 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-200 text-xs font-mono leading-relaxed text-slate-300 theme-light:text-slate-800 focus:outline-none resize-none"
               />
 
               <div className="flex items-center justify-between gap-2 flex-wrap shrink-0">
-                <span className="text-[11px] text-slate-400">
-                  当前：{AGENT_PROMPT_PRESETS[presetIndex]?.name} · 推荐{' '}
-                  {AGENT_PROMPT_PRESETS[presetIndex]?.rounds} 轮 · 约 {generatedPrompt.length} 字符
+                <span className="text-[11px] text-slate-500 tabular-nums">
+                  约 {generatedPrompt.length.toLocaleString()} 字符
                 </span>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => {
-                      setPresetIndex(0);
-                      setTaskText('');
-                      setIncludeMeta(true);
-                    }}
-                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-slate-300 theme-light:text-slate-700 text-xs font-medium"
-                  >
-                    重置
-                  </button>
-                  <button
-                    type="button"
                     onClick={() => void copyText(currentDoc.content, 'prompt-doc', '已复制全文')}
-                    className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-slate-200 theme-light:text-slate-800 text-xs font-medium flex items-center gap-1"
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:hover:bg-slate-200 text-slate-200 theme-light:text-slate-800 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
                   >
                     {copiedKey === 'prompt-doc' ? (
                       <Check className="w-3.5 h-3.5 text-emerald-400" />
                     ) : (
                       <FileText className="w-3.5 h-3.5 text-sky-400" />
                     )}
-                    <span>{copiedKey === 'prompt-doc' ? '已复制正文' : '复制全文'}</span>
+                    <span>{copiedKey === 'prompt-doc' ? '已复制原文' : '复制原文'}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() =>
                       void copyText(generatedPrompt, 'prompt-sys', '已复制系统提示词')
                     }
-                    className="px-4 py-1.5 rounded-xl bg-violet-500 hover:bg-violet-600 text-white text-xs font-semibold flex items-center gap-1.5"
+                    className="px-4 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
                   >
                     {copiedKey === 'prompt-sys' ? (
                       <Check className="w-3.5 h-3.5" />

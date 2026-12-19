@@ -61,6 +61,8 @@ export interface AgentTodoItem {
   find: string;
   replace: string;
   hitLine?: number;
+  hitSnippet?: string;
+  cmdLine?: number;
 }
 
 export interface AgentLogEntry {
@@ -76,6 +78,8 @@ export interface AgentLogEntry {
   rawFind?: string;
   rawReplace?: string;
   hitLine?: number;
+  hitSnippet?: string;
+  cmdLine?: number;
 }
 
 export interface AgentOutlineItem {
@@ -101,6 +105,8 @@ export interface AgentExecutionResult {
   todos: AgentTodoItem[];
   readContextTexts: string[];
   echoReport: string;
+  /** Compact echo containing only errors, warnings, syntax issues, and read outputs (no ok blocks). */
+  errorEchoReport: string;
 }
 
 export function normalizeNewlines(s: string): string {
@@ -407,25 +413,30 @@ export function runQuickSearch(
   };
 }
 
+function clipText(s: string, max: number): string {
+  const clean = s.trim();
+  if (clean.length <= max) return clean;
+  return clean.slice(0, max) + '…';
+}
+
 export function buildFixRequestPrompt(params: {
   find: string;
   replace?: string;
   diagnostic: string;
   readContextTexts?: string[];
+  idx?: number;
 }): string {
-  const lines = ['我上一条 FIND 执行失败，请修正。', ''];
+  const head = params.idx ? `#${params.idx} 替换失败，请仅修正这一块：` : '替换失败，请修正：';
+  const lines = [head, `诊断：${clipText(params.diagnostic || '未找到精确匹配', 420)}`];
+  if (params.find) {
+    lines.push('原 FIND：', '```', clipText(params.find, 320), '```');
+  }
+  if (params.replace !== undefined && params.replace.length > 0 && params.replace.length <= 240) {
+    lines.push('原 REPLACE：', '```', params.replace, '```');
+  }
   if (params.readContextTexts && params.readContextTexts.length > 0) {
-    lines.push('## 上一轮检索 / 上下文结果', '');
-    params.readContextTexts.forEach((t) => {
-      lines.push(t, '');
-    });
+    lines.push('参考上下文：', clipText(params.readContextTexts.join('\n'), 500));
   }
-  lines.push('## 失败的替换块', '', '[FIND]', '```', params.find || '', '```', '');
-  if (params.replace) {
-    lines.push('[REPLACE]', '```', params.replace, '```', '');
-  }
-  lines.push('[诊断]', params.diagnostic || '未找到精确匹配', '');
-  lines.push('请基于上面的检索结果和原文，给出修正后的 FIND / REPLACE。');
   return lines.join('\n');
 }
 
@@ -441,7 +452,8 @@ export function executeAgentCommands(
   const searchGroups: AgentSearchGroup[] = [];
   const todos: AgentTodoItem[] = [];
   const readContextTexts: string[] = [];
-  const echoSections: string[] = ['# 本轮执行结果回显', ''];
+  const echoSections: string[] = [];
+  const errorEchoLines: string[] = [];
 
   let ok = 0;
   let warn = 0;
@@ -461,13 +473,14 @@ export function executeAgentCommands(
           type: 'warn',
           tag: '提示',
           message:
-            '未解析到任何有效指令块（需以 <<<FIND>>> / <<<SEARCH>>> / <<<CONTEXT>>> 开头并以 <<<END>>> 结束）',
+            '未解析到指令块（需以 <<<FIND>>> / <<<SEARCH>>> / <<<CONTEXT>>> 开头并以 <<<END>>> 结束）',
         },
       ],
       searchGroups: [],
       todos: [],
       readContextTexts: [],
       echoReport: '',
+      errorEchoReport: '',
     };
   }
 
@@ -477,16 +490,19 @@ export function executeAgentCommands(
   for (const item of parsed) {
     if (item.type === 'syntax') {
       err++;
-      const msg = `${item.error}（第 ${item.line} 行）`;
+      const msg = `${item.error}`;
       logs.push({
         id: `syn-${item.idx}`,
         idx: item.idx,
         kind: 'syntax',
         type: 'err',
         tag: `#${item.idx}`,
-        message: msg,
+        message: `${msg}（指令行 ${item.line}）`,
+        copyText: `#${item.idx} 语法错误(指令行${item.line}): ${msg}`,
+        cmdLine: item.line,
       });
-      echoSections.push(`## #${item.idx} 语法错误`, msg, '');
+      echoSections.push(`#${item.idx} 语法错误(指令行${item.line}): ${msg}`);
+      errorEchoLines.push(`#${item.idx} 语法错误(指令行${item.line}): ${msg}`);
     } else if (item.type === 'search' || item.type === 'context') {
       reads.push(item);
     } else {
@@ -494,13 +510,14 @@ export function executeAgentCommands(
     }
   }
 
-  // Execute read commands first (matches agendtior.html)
+  // Execute read commands first
   for (const rc of reads) {
     if (rc.type === 'search') {
       const sr = runQuickSearch(article, rc.query, options.useRegex);
       if (sr.error || !sr.group) {
         err++;
         const msg = sr.error || 'SEARCH 执行失败';
+        const compactErr = `#${rc.idx} SEARCH失败("${clipText(rc.query, 24)}"): ${msg}`;
         logs.push({
           id: `s-${rc.idx}`,
           idx: rc.idx,
@@ -508,46 +525,60 @@ export function executeAgentCommands(
           type: 'err',
           tag: `#${rc.idx}`,
           message: msg,
+          copyText: compactErr,
+          cmdLine: rc.line,
         });
-        echoSections.push(`## #${rc.idx} SEARCH（${rc.query.slice(0, 30)}）— 失败`, msg, '');
+        echoSections.push(compactErr);
+        errorEchoLines.push(compactErr);
         continue;
       }
 
       info++;
       searchGroups.push(sr.group);
-      readContextTexts.push(sr.group.formattedText);
+      const compactHits = sr.group.hits
+        .slice(0, 20)
+        .map((h) => `L${h.line}: ${clipText(h.lineText, 80)}`)
+        .join('\n');
+      const compactSearch =
+        `#${rc.idx} SEARCH("${clipText(sr.group.query, 24)}") 命中${sr.group.hits.length}处` +
+        (sr.group.hits.length > 0 ? `\n${compactHits}` : '') +
+        (sr.group.hits.length > 20 ? `\n…(另${sr.group.hits.length - 20}处)` : '');
+      readContextTexts.push(compactSearch);
+      const firstHit = sr.group.hits[0];
       logs.push({
         id: `s-${rc.idx}`,
         idx: rc.idx,
         kind: 'search',
         type: 'info',
         tag: `#${rc.idx} 检索`,
-        message: `"${sr.group.query.slice(0, 40)}" 命中 ${sr.group.hits.length} 处${
-          sr.group.truncated ? '（仅保留前 500 处）' : ''
+        message: `"${clipText(sr.group.query, 28)}" 命中 ${sr.group.hits.length} 处${
+          sr.group.truncated ? '（前500处）' : ''
         }`,
         detail: sr.group.formattedText,
-        copyText: sr.group.formattedText,
-        hitLine: sr.group.hits[0]?.line,
+        copyText: compactSearch,
+        hitLine: firstHit?.line,
+        hitSnippet: firstHit?.lineText.slice(0, 60),
+        cmdLine: rc.line,
       });
-      echoSections.push(
-        `## #${rc.idx} SEARCH（${sr.group.query.slice(0, 30)}）— 命中 ${sr.group.hits.length} 处`,
-        sr.group.formattedText,
-        ''
-      );
+      echoSections.push(compactSearch);
+      errorEchoLines.push(compactSearch);
     } else {
       const anchor = rc.anchor.trim();
       if (!anchor) {
         err++;
-        const msg = 'CONTEXT 锚点为空';
+        const compactErr = `#${rc.idx} CONTEXT失败: 锚点为空`;
         logs.push({
           id: `c-${rc.idx}`,
           idx: rc.idx,
           kind: 'context',
           type: 'err',
           tag: `#${rc.idx}`,
-          message: msg,
+          message: 'CONTEXT 锚点为空',
+          copyText: compactErr,
+          cmdLine: rc.line,
         });
-        echoSections.push(`## #${rc.idx} CONTEXT — 失败`, msg, '');
+        echoSections.push(compactErr);
+        errorEchoLines.push(compactErr);
         continue;
       }
 
@@ -578,16 +609,19 @@ export function executeAgentCommands(
 
       if (positions.length === 0) {
         err++;
-        const msg = `CONTEXT 未找到锚点「${anchor.slice(0, 50)}」`;
+        const compactErr = `#${rc.idx} CONTEXT失败: 未找到"${clipText(anchor, 36)}"`;
         logs.push({
           id: `c-${rc.idx}`,
           idx: rc.idx,
           kind: 'context',
           type: 'err',
           tag: `#${rc.idx}`,
-          message: msg,
+          message: `未找到锚点「${clipText(anchor, 36)}」`,
+          copyText: compactErr,
+          cmdLine: rc.line,
         });
-        echoSections.push(`## #${rc.idx} CONTEXT（${anchor.slice(0, 30)}）— 失败`, msg, '');
+        echoSections.push(compactErr);
+        errorEchoLines.push(compactErr);
         continue;
       }
 
@@ -599,52 +633,55 @@ export function executeAgentCommands(
         if (isNaN(n) || n < 1) n = 1;
         if (n > positions.length) {
           err++;
-          const msg = `CONTEXT 第 ${n} 处不存在（共 ${positions.length} 处）`;
+          const compactErr = `#${rc.idx} CONTEXT失败: 第${n}处不存在(共${positions.length}处)`;
           logs.push({
             id: `c-${rc.idx}`,
             idx: rc.idx,
             kind: 'context',
             type: 'err',
             tag: `#${rc.idx}`,
-            message: msg,
+            message: `第 ${n} 处不存在（共 ${positions.length} 处）`,
+            copyText: compactErr,
+            cmdLine: rc.line,
           });
-          echoSections.push(`## #${rc.idx} CONTEXT（${anchor.slice(0, 30)}）— 失败`, msg, '');
+          echoSections.push(compactErr);
+          errorEchoLines.push(compactErr);
           continue;
         }
         pick = [positions[n - 1]];
       }
 
       const outLines = [
-        `[CONTEXT] ${anchor}`,
-        `半径 ${radius} · 全文共 ${positions.length} 处 · 本段输出 ${pick.length} 段`,
+        `#${rc.idx} CONTEXT(${clipText(anchor, 28)}) ${pick.length}/${positions.length}段:`,
       ];
-      pick.forEach((pp, k) => {
+      pick.forEach((pp) => {
         const s = Math.max(0, pp.index - radius);
         const e = Math.min(article.length, pp.index + pp.len + radius);
         const ln = lineOfIndex(article, pp.index) + 1;
-        outLines.push('');
-        outLines.push(`--- 第 ${occ === 'all' ? k + 1 : occ} 处 · 行 ${ln} · 偏移 ${pp.index} ---`);
-        outLines.push(article.slice(s, e));
+        outLines.push(`[L${ln}]\n${article.slice(s, e)}`);
       });
       const detailText = outLines.join('\n');
       info++;
       readContextTexts.push(detailText);
+      const firstLine = lineOfIndex(article, pick[0].index) + 1;
+      const firstSnippet = article
+        .slice(Math.max(0, pick[0].index - 12), Math.min(article.length, pick[0].index + Math.max(40, pick[0].len + 20)))
+        .trim();
       logs.push({
         id: `c-${rc.idx}`,
         idx: rc.idx,
         kind: 'context',
         type: 'info',
         tag: `#${rc.idx} 上下文`,
-        message: `「${anchor.slice(0, 30)}」取到 ${pick.length} 段`,
+        message: `「${clipText(anchor, 28)}」取到 ${pick.length} 段`,
         detail: detailText,
         copyText: detailText,
-        hitLine: lineOfIndex(article, pick[0].index) + 1,
+        hitLine: firstLine,
+        hitSnippet: firstSnippet,
+        cmdLine: rc.line,
       });
-      echoSections.push(
-        `## #${rc.idx} CONTEXT（${anchor.slice(0, 30)}）— 取得 ${pick.length} 段`,
-        detailText,
-        ''
-      );
+      echoSections.push(detailText);
+      errorEchoLines.push(detailText);
     }
   }
 
@@ -654,7 +691,19 @@ export function executeAgentCommands(
     if (!cmd.find) {
       err++;
       const msg = '查找文本为空';
-      logs.push({ id: `w-${cmd.idx}`, idx: cmd.idx, kind: 'replace', type: 'err', tag, message: msg });
+      const compactErr = `${tag} 失败(指令行${cmd.line}): ${msg}`;
+      logs.push({
+        id: `w-${cmd.idx}`,
+        idx: cmd.idx,
+        kind: 'replace',
+        type: 'err',
+        tag,
+        message: msg,
+        copyText: compactErr,
+        rawFind: '',
+        rawReplace: cmd.replace,
+        cmdLine: cmd.line,
+      });
       todos.push({
         id: `td-${cmd.idx}`,
         idx: cmd.idx,
@@ -662,22 +711,10 @@ export function executeAgentCommands(
         message: msg,
         find: '',
         replace: cmd.replace,
+        cmdLine: cmd.line,
       });
-      echoSections.push(
-        `## ${tag} FIND / REPLACE — 失败`,
-        `说明：${msg}`,
-        '',
-        '[FIND]',
-        '```',
-        '',
-        '```',
-        '',
-        '[REPLACE]',
-        '```',
-        cmd.replace || '',
-        '```',
-        ''
-      );
+      echoSections.push(compactErr);
+      errorEchoLines.push(compactErr);
       continue;
     }
 
@@ -685,21 +722,33 @@ export function executeAgentCommands(
     if (idx < 0) {
       err++;
       const closest = findClosest(article, cmd.find);
-      let detail =
-        `查找文本（${cmd.find.length} 字）：\n` +
-        cmd.find.slice(0, 500) +
-        (cmd.find.length > 500 ? '\n…' : '');
       const closestLine = closest ? lineOfIndex(article, Math.max(0, closest.index)) + 1 : undefined;
+      const closestSnippetFull = closest
+        ? getContextSnippet(article, Math.max(0, closest.index), 140)
+        : '';
+      const closestAnchor = closest
+        ? article
+            .slice(Math.max(0, closest.index), Math.min(article.length, Math.max(0, closest.index) + Math.max(20, closest.length)))
+            .trim()
+        : undefined;
+      const compactFind = clipText(cmd.find, 160);
+      const compactSnippet = closest ? getContextSnippet(article, Math.max(0, closest.index), 90) : '';
+
+      let detail = `查找文本（${cmd.find.length} 字）：\n${clipText(cmd.find, 420)}`;
       if (closest) {
-        detail += `\n\n最相近原文位置（行 ${closestLine}，${closest.pos} 匹配 ${closest.length} 字）：\n${getContextSnippet(
-          article,
-          Math.max(0, closest.index),
-          260
-        )}`;
+        detail += `\n\n最相近原文（行 ${closestLine}，${closest.pos} 匹配 ${closest.length} 字）：\n${closestSnippetFull}`;
       } else {
-        detail += '\n\n未找到任何相似片段。';
+        detail += '\n\n未找到相似片段。';
       }
-      const msg = '未找到精确匹配';
+
+      const compactErr = closest
+        ? `${tag} 失败(未精确匹配) · 疑似原文L${closestLine}(${closest.pos}命中${closest.length}字)\nFIND: ${compactFind}\n原文: ${compactSnippet}`
+        : `${tag} 失败(未精确匹配·无相似片段)\nFIND: ${compactFind}`;
+
+      const msg = closest
+        ? `未精确匹配 · 疑似第 ${closestLine} 行（${closest.pos} 命中 ${closest.length} 字）`
+        : '未找到精确匹配（无相似片段）';
+
       logs.push({
         id: `w-${cmd.idx}`,
         idx: cmd.idx,
@@ -708,36 +757,27 @@ export function executeAgentCommands(
         tag,
         message: msg,
         detail,
-        copyText: detail,
+        copyText: compactErr,
         rawFind: cmd.find,
         rawReplace: cmd.replace,
         hitLine: closestLine,
+        hitSnippet: closestAnchor,
+        cmdLine: cmd.line,
       });
       todos.push({
         id: `td-${cmd.idx}`,
         idx: cmd.idx,
         status: 'err',
         message: msg,
-        detail,
+        detail: compactErr,
         find: cmd.find,
         replace: cmd.replace,
         hitLine: closestLine,
+        hitSnippet: closestAnchor,
+        cmdLine: cmd.line,
       });
-      echoSections.push(
-        `## ${tag} FIND / REPLACE — 失败`,
-        `说明：${msg}`,
-        '',
-        '[FIND]',
-        '```',
-        cmd.find,
-        '```',
-        '',
-        '[REPLACE]',
-        '```',
-        cmd.replace || '',
-        '```',
-        ''
-      );
+      echoSections.push(compactErr);
+      errorEchoLines.push(compactErr);
       continue;
     }
 
@@ -749,11 +789,13 @@ export function executeAgentCommands(
       if (count > 100) break;
     }
     const hitLine = lineOfIndex(article, idx) + 1;
+    const hitSnippet = clipText(cmd.find, 64);
 
     if (options.preview) {
       if (count > 1) {
         warn++;
-        const msg = `找到 ${count} 处匹配（应用时仅替换第 1 处 · 行 ${hitLine}）`;
+        const msg = `命中 ${count} 处（仅替换第 1 处 · 行 ${hitLine}）`;
+        const compactWarn = `${tag} 警告(命中${count}处, 首处L${hitLine}, 需扩大上下文唯一化)\nFIND: ${clipText(cmd.find, 120)}`;
         logs.push({
           id: `w-${cmd.idx}`,
           idx: cmd.idx,
@@ -761,38 +803,31 @@ export function executeAgentCommands(
           type: 'warn',
           tag,
           message: msg,
-          detail: cmd.find.slice(0, 300),
+          detail: clipText(cmd.find, 300),
+          copyText: compactWarn,
           rawFind: cmd.find,
           rawReplace: cmd.replace,
           hitLine,
+          hitSnippet,
+          cmdLine: cmd.line,
         });
         todos.push({
           id: `td-${cmd.idx}`,
           idx: cmd.idx,
           status: 'warn',
           message: msg,
+          detail: compactWarn,
           find: cmd.find,
           replace: cmd.replace,
           hitLine,
+          hitSnippet,
+          cmdLine: cmd.line,
         });
-        echoSections.push(
-          `## ${tag} FIND / REPLACE — 警告`,
-          `说明：${msg}`,
-          '',
-          '[FIND]',
-          '```',
-          cmd.find,
-          '```',
-          '',
-          '[REPLACE]',
-          '```',
-          cmd.replace || '',
-          '```',
-          ''
-        );
+        echoSections.push(compactWarn);
+        errorEchoLines.push(compactWarn);
       } else {
         ok++;
-        const msg = `检查通过：1 处唯一匹配（行 ${hitLine}）`;
+        const msg = `唯一匹配（行 ${hitLine}）`;
         logs.push({
           id: `w-${cmd.idx}`,
           idx: cmd.idx,
@@ -801,34 +836,24 @@ export function executeAgentCommands(
           tag,
           message: msg,
           diff: {
-            del: cmd.find.slice(0, 180) + (cmd.find.length > 180 ? ' …' : ''),
-            add: cmd.replace.slice(0, 180) + (cmd.replace.length > 180 ? ' …' : ''),
+            del: clipText(cmd.find, 140),
+            add: clipText(cmd.replace, 140),
           },
           hitLine,
+          hitSnippet,
+          cmdLine: cmd.line,
         });
-        echoSections.push(
-          `## ${tag} FIND / REPLACE — 成功`,
-          `说明：${msg}`,
-          '',
-          '[FIND]',
-          '```',
-          cmd.find,
-          '```',
-          '',
-          '[REPLACE]',
-          '```',
-          cmd.replace || '',
-          '```',
-          ''
-        );
+        echoSections.push(`${tag} 通过(L${hitLine})`);
       }
       continue;
     }
 
     article = article.slice(0, idx) + cmd.replace + article.slice(idx + cmd.find.length);
+    const afterSnippet = clipText(cmd.replace || cmd.find, 64);
     if (count > 1) {
       warn++;
-      const msg = `找到 ${count} 处匹配，已替换第 1 处（行 ${hitLine}）`;
+      const msg = `命中 ${count} 处，已替换第 1 处（行 ${hitLine}）`;
+      const compactWarn = `${tag} 警告(命中${count}处, 已改第1处L${hitLine})\nFIND: ${clipText(cmd.find, 120)}`;
       logs.push({
         id: `w-${cmd.idx}`,
         idx: cmd.idx,
@@ -836,38 +861,31 @@ export function executeAgentCommands(
         type: 'warn',
         tag,
         message: msg,
-        detail: cmd.find.slice(0, 300),
+        detail: clipText(cmd.find, 300),
+        copyText: compactWarn,
         rawFind: cmd.find,
         rawReplace: cmd.replace,
         hitLine,
+        hitSnippet: afterSnippet,
+        cmdLine: cmd.line,
       });
       todos.push({
         id: `td-${cmd.idx}`,
         idx: cmd.idx,
         status: 'warn',
         message: msg,
+        detail: compactWarn,
         find: cmd.find,
         replace: cmd.replace,
         hitLine,
+        hitSnippet: afterSnippet,
+        cmdLine: cmd.line,
       });
-      echoSections.push(
-        `## ${tag} FIND / REPLACE — 警告`,
-        `说明：${msg}`,
-        '',
-        '[FIND]',
-        '```',
-        cmd.find,
-        '```',
-        '',
-        '[REPLACE]',
-        '```',
-        cmd.replace || '',
-        '```',
-        ''
-      );
+      echoSections.push(compactWarn);
+      errorEchoLines.push(compactWarn);
     } else {
       ok++;
-      const msg = `替换成功（行 ${hitLine}）`;
+      const msg = `已替换（行 ${hitLine}）`;
       logs.push({
         id: `w-${cmd.idx}`,
         idx: cmd.idx,
@@ -876,38 +894,23 @@ export function executeAgentCommands(
         tag,
         message: msg,
         diff: {
-          del: cmd.find.slice(0, 180) + (cmd.find.length > 180 ? ' …' : ''),
-          add: cmd.replace.slice(0, 180) + (cmd.replace.length > 180 ? ' …' : ''),
+          del: clipText(cmd.find, 140),
+          add: clipText(cmd.replace, 140),
         },
         hitLine,
+        hitSnippet: afterSnippet,
+        cmdLine: cmd.line,
       });
-      echoSections.push(
-        `## ${tag} FIND / REPLACE — 成功`,
-        `说明：${msg}`,
-        '',
-        '[FIND]',
-        '```',
-        cmd.find,
-        '```',
-        '',
-        '[REPLACE]',
-        '```',
-        cmd.replace || '',
-        '```',
-        ''
-      );
+      echoSections.push(`${tag} 成功(L${hitLine})`);
     }
   }
 
-  if (err > 0 || warn > 0) {
-    echoSections.push(
-      '---',
-      '请基于上面的检索/上下文结果与原文，修正失败或警告的块。',
-      '不需要重复已经成功的块。'
-    );
-  } else {
-    echoSections.push('---', '本轮全部成功。');
-  }
+  const headSummary = `${options.preview ? '检查' : '应用'}结果：成功${ok} / 警告${warn} / 失败${err}${info > 0 ? ` / 检索${info}` : ''}`;
+  const fullEcho = [headSummary, ...echoSections].join('\n').trim();
+  const compactErrorEcho =
+    errorEchoLines.length > 0
+      ? [headSummary, ...errorEchoLines, '仅修正上述失败/警告块，勿重复成功项。'].join('\n').trim()
+      : '';
 
   return {
     article,
@@ -917,7 +920,8 @@ export function executeAgentCommands(
     searchGroups,
     todos,
     readContextTexts,
-    echoReport: echoSections.join('\n').trim(),
+    echoReport: fullEcho,
+    errorEchoReport: compactErrorEcho,
   };
 }
 

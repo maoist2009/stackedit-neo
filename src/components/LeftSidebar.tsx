@@ -24,6 +24,7 @@ import {
   ChevronsDownUp,
   ChevronsUpDown,
   Download,
+  GitCommitHorizontal,
 } from 'lucide-react';
 import { DocItem, FolderItem, SnapshotItem } from '../types';
 
@@ -49,6 +50,7 @@ interface LeftSidebarProps {
   onImportFiles: (files: FileList) => void;
   onOpenMasterToc: (scopeId: string) => void;
   onDownloadFolderZip: (scopeId: string) => void;
+  onCommitFolderScope?: (scopeId: string) => void;
   snapshots: SnapshotItem[];
   onRestoreSnapshot: (snapshot: SnapshotItem) => void;
   onDeleteSnapshot: (id: string) => void;
@@ -85,6 +87,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onImportFiles,
   onOpenMasterToc,
   onDownloadFolderZip,
+  onCommitFolderScope,
   snapshots,
   onRestoreSnapshot,
   onDeleteSnapshot,
@@ -1208,6 +1211,19 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 <Download className="w-3.5 h-3.5 text-emerald-400 theme-light:text-emerald-600" />
                 <span>打包下载目录 (.zip)</span>
               </button>
+              {onCommitFolderScope && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCommitFolderScope(contextFolder.id);
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-slate-800 theme-light:hover:bg-slate-100 flex items-center gap-2"
+                >
+                  <GitCommitHorizontal className="w-3.5 h-3.5 text-sky-400 theme-light:text-sky-600" />
+                  <span>目录 Add &amp; Commit</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -1309,6 +1325,19 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 <Download className="w-3.5 h-3.5 text-emerald-400 theme-light:text-emerald-600" />
                 <span>打包下载全部 MD (.zip)</span>
               </button>
+              {onCommitFolderScope && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCommitFolderScope('all');
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-slate-800 theme-light:hover:bg-slate-100 flex items-center gap-2"
+                >
+                  <GitCommitHorizontal className="w-3.5 h-3.5 text-sky-400 theme-light:text-sky-600" />
+                  <span>全工作区 Add &amp; Commit</span>
+                </button>
+              )}
             </>
           )}
 
