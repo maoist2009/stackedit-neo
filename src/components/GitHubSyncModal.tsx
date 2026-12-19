@@ -151,6 +151,8 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   const [showPendingList, setShowPendingList] = useState(true);
   const [loadingRepos, setLoadingRepos] = useState(false);
   const [loadingTree, setLoadingTree] = useState(false);
+  const [treeError, setTreeError] = useState<string | null>(null);
+  const [repoIsEmpty, setRepoIsEmpty] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [copiedCallback, setCopiedCallback] = useState(false);
 
@@ -247,7 +249,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
             defaultRepoFull: linkedFull,
             defaultBranch: currentDoc.githubSync.branch,
           });
-        } else if (list.length > 0) {
+        } else if (list.length === 1) {
           const defaultBranch = list[0].default_branch || 'main';
           setSelectedRepoFull(list[0].full_name);
           setSelectedBranch(defaultBranch);
@@ -255,6 +257,9 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
             defaultRepoFull: list[0].full_name,
             defaultBranch,
           });
+        } else {
+          // Do not blindly auto-bind list[0] when user has multiple repos (could be an unrelated code repo)
+          setSelectedRepoFull('');
         }
       })
       .catch((err) =>
@@ -264,21 +269,41 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   }, [isOpen, token]);
 
   useEffect(() => {
-    if (!isOpen || !token || !selectedRepoFull) return;
+    if (!isOpen || !token || !selectedRepoFull) {
+      setBranches([]);
+      return;
+    }
     const [owner, repo] = selectedRepoFull.split('/');
     if (!owner || !repo) return;
     fetchGitHubBranches(token, owner, repo)
       .then((list) => {
         setBranches(list);
         if (list.length > 0 && !list.includes(selectedBranch)) {
-          setSelectedBranch(list[0]);
+          const preferred =
+            selectedRepoObj?.default_branch && list.includes(selectedRepoObj.default_branch)
+              ? selectedRepoObj.default_branch
+              : list[0];
+          setSelectedBranch(preferred);
           if (syncPrefs.defaultRepoFull === selectedRepoFull) {
-            onUpdateSyncPrefs({ defaultBranch: list[0] });
+            onUpdateSyncPrefs({ defaultBranch: preferred });
           }
         }
       })
       .catch(() => {});
   }, [isOpen, token, selectedRepoFull]);
+
+  const applyTreeError = (err: unknown) => {
+    const msg = err instanceof Error ? err.message : '获取仓库目录树失败';
+    if (msg.startsWith('EMPTY_REPO:')) {
+      setRepoIsEmpty(true);
+      setTreeError(null);
+      setFiles([]);
+    } else {
+      setRepoIsEmpty(false);
+      setTreeError(msg);
+      setFiles([]);
+    }
+  };
 
   const refreshTreeBestEffort = (repoFull?: string, branchName?: string) => {
     const rFull = repoFull || selectedRepoFull;
@@ -287,19 +312,44 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     const [owner, repo] = rFull.split('/');
     if (!owner || !repo) return;
     fetchGitHubTree(token, owner, repo, bName)
-      .then((list) => setFiles(list))
-      .catch(() => {});
+      .then((list) => {
+        setFiles(list);
+        setTreeError(null);
+        setRepoIsEmpty(false);
+      })
+      .catch((err) => applyTreeError(err));
   };
 
   useEffect(() => {
-    if (!isOpen || !token || !selectedRepoFull || !selectedBranch) return;
+    if (!isOpen || !token || !selectedRepoFull || !selectedBranch) {
+      setFiles([]);
+      setTreeError(null);
+      setRepoIsEmpty(false);
+      return;
+    }
     const [owner, repo] = selectedRepoFull.split('/');
     if (!owner || !repo) return;
+    let cancelled = false;
     setLoadingTree(true);
+    setTreeError(null);
+    setRepoIsEmpty(false);
     fetchGitHubTree(token, owner, repo, selectedBranch)
-      .then((list) => setFiles(list))
-      .catch(() => setFiles([]))
-      .finally(() => setLoadingTree(false));
+      .then((list) => {
+        if (cancelled) return;
+        setFiles(list);
+        setTreeError(null);
+        setRepoIsEmpty(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        applyTreeError(err);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingTree(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, token, selectedRepoFull, selectedBranch]);
 
   useEffect(() => {
@@ -371,6 +421,35 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     );
     return allPending[0] || null;
   }, [connected, currentDoc, folders, syncPrefs, providerConfig.apiBase, selectedRepoFull, selectedBranch]);
+
+  const initialSyncStats = useMemo(() => {
+    if (!selectedRepoFull || !selectedBranch) {
+      return { linkedCount: 0, unpulledCount: 0, unboundLocalCount: 0 };
+    }
+    const targetLower = selectedRepoFull.toLowerCase();
+    const activeDocs = docs.filter((d) => !d.trashed);
+    const linkedPaths = new Set<string>();
+    let linkedCount = 0;
+    let unboundLocalCount = 0;
+    for (const d of activeDocs) {
+      if (!d.githubSync) {
+        unboundLocalCount++;
+        continue;
+      }
+      if (d.githubSync.apiBase && d.githubSync.apiBase !== providerConfig.apiBase) continue;
+      if (
+        `${d.githubSync.owner}/${d.githubSync.repo}`.toLowerCase() === targetLower &&
+        d.githubSync.branch === selectedBranch
+      ) {
+        linkedCount++;
+        linkedPaths.add(d.githubSync.path.replace(/^\/+/, '').toLowerCase());
+      }
+    }
+    const unpulledCount = files.filter(
+      (f) => !linkedPaths.has(f.path.replace(/^\/+/, '').toLowerCase())
+    ).length;
+    return { linkedCount, unpulledCount, unboundLocalCount };
+  }, [docs, files, selectedRepoFull, selectedBranch, providerConfig.apiBase]);
 
   if (!isOpen) return null;
 
@@ -463,6 +542,10 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
 
   const handleSelectRepoChange = (repoFull: string) => {
     setSelectedRepoFull(repoFull);
+    if (!repoFull) {
+      onUpdateSyncPrefs({ defaultRepoFull: '' });
+      return;
+    }
     const repoObj = repos.find((r) => r.full_name === repoFull);
     const nextBranch = repoObj?.default_branch || selectedBranch || 'main';
     setSelectedBranch(nextBranch);
@@ -1168,6 +1251,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                         disabled={loadingRepos}
                         className="flex-1 bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
                       >
+                        <option value="">-- 请先选择要同步的仓库 --</option>
                         {selectedRepoFull &&
                           !repos.some((r) => r.full_name === selectedRepoFull) && (
                             <option value={selectedRepoFull}>{selectedRepoFull}</option>
@@ -1284,6 +1368,63 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                   </form>
                 )}
               </div>
+
+              {/* Initial Sync / Remote Tree Status Guard */}
+              {selectedRepoFull && !loadingTree && treeError && (
+                <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-300 theme-light:text-rose-700 flex items-start gap-2.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div className="space-y-1 min-w-0">
+                    <div className="font-semibold">读取远程仓库目录树失败</div>
+                    <div className="text-[11px] opacity-90 break-words">{treeError}</div>
+                  </div>
+                </div>
+              )}
+
+              {selectedRepoFull && !loadingTree && !treeError && repoIsEmpty && (
+                <div className="p-3.5 rounded-xl bg-sky-500/10 border border-sky-500/30 text-xs text-sky-300 theme-light:text-sky-700 flex items-start gap-2.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-semibold">当前仓库为空（尚无提交）</span>
+                    <span className="ml-1 opacity-90">
+                      — 直接执行「Commit &amp; Push 整棵树」即可初始化分支 <code className="font-mono">{selectedBranch}</code>。
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {selectedRepoFull &&
+                !loadingTree &&
+                !treeError &&
+                !repoIsEmpty &&
+                initialSyncStats.unpulledCount > 0 &&
+                initialSyncStats.linkedCount === 0 && (
+                  <div className="p-4 rounded-xl bg-indigo-500/12 border border-indigo-500/40 text-xs text-indigo-200 theme-light:text-indigo-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <ArrowDownToLine className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="font-semibold">
+                          首次打开此仓库：远程已有 {initialSyncStats.unpulledCount} 篇 Markdown 文档尚未拉取
+                        </div>
+                        <div className="text-[11px] opacity-85">
+                          建议先将远程目录树完整拉取到本地并建立 SHA 绑定，避免本地未绑定文档
+                          {initialSyncStats.unboundLocalCount > 0
+                            ? `（${initialSyncStats.unboundLocalCount} 篇）`
+                            : ''}
+                          误推或发生路径冲突。
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handlePullTreeNow}
+                      disabled={busyAction}
+                      className="px-3.5 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50"
+                    >
+                      <ArrowDownToLine className="w-3.5 h-3.5" />
+                      <span>立即拉取远程树 ({initialSyncStats.unpulledCount})</span>
+                    </button>
+                  </div>
+                )}
 
               {/* 1. Whole-Tree Commit & Timed Policy Panel */}
               <div className="p-4 rounded-xl bg-slate-950/70 theme-light:bg-slate-50 border border-sky-500/30 space-y-3">
@@ -1436,12 +1577,16 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                       className="px-3 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/40 text-indigo-300 theme-light:text-indigo-700 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
                     >
                       <ArrowDownToLine className="w-3.5 h-3.5" />
-                      <span>拉取远程树</span>
+                      <span>
+                        {initialSyncStats.unpulledCount > 0
+                          ? `拉取远程树 (+${initialSyncStats.unpulledCount} 新)`
+                          : '拉取远程树'}
+                      </span>
                     </button>
                     <button
                       type="button"
                       onClick={handleCommitTreeNow}
-                      disabled={busyAction || pendingCommitDocs.length === 0}
+                      disabled={busyAction || !selectedRepoFull || pendingCommitDocs.length === 0}
                       className="px-4 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
                     >
                       <GitCommitHorizontal className="w-3.5 h-3.5" />
@@ -1673,9 +1818,17 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                       <div className="py-5 text-center text-xs text-slate-500">
                         正在读取仓库目录树...
                       </div>
+                    ) : treeError ? (
+                      <div className="py-5 text-center text-xs text-rose-400 break-words px-2">
+                        {treeError}
+                      </div>
+                    ) : repoIsEmpty ? (
+                      <div className="py-5 text-center text-xs text-sky-400">
+                        当前仓库为空，首次 Commit 后将自动初始化分支。
+                      </div>
                     ) : filteredFiles.length === 0 ? (
                       <div className="py-5 text-center text-xs text-slate-500">
-                        该分支下暂无匹配的 .md / .markdown 文件
+                        该分支下暂无匹配的 .md / .markdown / .txt 文件
                       </div>
                     ) : (
                       <div className="max-h-48 overflow-y-auto divide-y divide-slate-800/70 theme-light:divide-slate-200 rounded-lg border border-slate-800 theme-light:border-slate-200 bg-slate-900/70 theme-light:bg-white">

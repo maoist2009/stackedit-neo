@@ -151,7 +151,9 @@ export function deriveDocTreePath(doc: DocItem, folders: FolderItem[]): string {
 
   let baseTitle = sanitizeGitSegment(doc.title, 'untitled');
   if (!/\.(md|markdown|txt)$/i.test(baseTitle)) {
-    baseTitle = `${baseTitle}.md`;
+    const existingExtMatch = doc.githubSync?.path?.match(/\.(md|markdown|txt)$/i);
+    const ext = existingExtMatch ? existingExtMatch[0] : '.md';
+    baseTitle = `${baseTitle}${ext}`;
   }
   return segments.length > 0 ? `${segments.join('/')}/${baseTitle}` : baseTitle;
 }
@@ -409,15 +411,18 @@ export async function fetchGitHubTree(
 ): Promise<GitHubTreeFile[]> {
   const resp = await githubApiFetch(
     token,
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeGitHubPath(branch)}?recursive=1`
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`
   );
   const data = await parseJsonSafe<{
     tree?: Array<{ path: string; type: string; sha: string; size?: number }>;
     truncated?: boolean;
     message?: string;
   }>(resp);
+  if (resp.status === 409 && /empty/i.test(data?.message || '')) {
+    throw new Error('EMPTY_REPO: 该仓库当前为空，尚无提交历史');
+  }
   if (!resp.ok || !data) {
-    throw new Error(data?.message || '获取仓库目录树失败');
+    throw new Error(data?.message || `获取仓库目录树失败 (HTTP ${resp.status})`);
   }
   if (data.truncated) {
     throw new Error('仓库文件树过大且已被 API 截断，为防止同步遗漏或误判，已中止目录树拉取');
@@ -1347,11 +1352,13 @@ export function getPendingCommitDocs(
     targetRepoFull?: string;
     targetBranch?: string;
     customPathByDocId?: Record<string, string>;
+    forceDocIds?: string[];
   }
 ): PendingCommitDocItem[] {
   const cfg = getSavedGitProviderConfig();
   const activeApiBase = currentApiBase || cfg.apiBase;
   const activeDocs = docs.filter((d) => !d.trashed);
+  const forceSet = options?.forceDocIds ? new Set(options.forceDocIds) : null;
 
   const effectiveRepoFull = options?.targetRepoFull || prefs.defaultRepoFull;
   const effectiveBranch = options?.targetBranch || prefs.defaultBranch || 'main';
@@ -1375,7 +1382,8 @@ export function getPendingCommitDocs(
       : '';
     const matchesDefaultRepo =
       !hasDefaultRepo ||
-      `${sync.owner}/${sync.repo}`.toLowerCase() === effectiveRepoFull.toLowerCase();
+      (`${sync.owner}/${sync.repo}`.toLowerCase() === effectiveRepoFull.toLowerCase() &&
+        sync.branch === effectiveBranch);
     const shouldFollowTree =
       !explicitOverride && prefs.autoBindTree && !sync.customPath && matchesDefaultRepo;
     const canonicalTreePath = explicitOverride
@@ -1387,8 +1395,10 @@ export function getPendingCommitDocs(
     if ((explicitOverride || shouldFollowTree) && canonicalTreePath && canonicalTreePath !== currentPath) {
       movingBoundDocs.push({ doc, desiredPath: canonicalTreePath });
     } else {
-      usedPaths.add(currentPath.toLowerCase());
-      if (doc.content !== sync.lastSyncedContent) {
+      if (matchesDefaultRepo) {
+        usedPaths.add(currentPath.toLowerCase());
+      }
+      if (doc.content !== sync.lastSyncedContent || forceSet?.has(doc.id)) {
         fixedPending.push({
           doc,
           owner: sync.owner,
@@ -1488,6 +1498,7 @@ export async function commitWorkspaceTreeChanges(params: {
   targetRepoFull?: string;
   targetBranch?: string;
   customPathByDocId?: Record<string, string>;
+  forceDocIds?: string[];
 }): Promise<WorkspaceTreeCommitResult> {
   const cfg = getSavedGitProviderConfig();
   let pending = getPendingCommitDocs(params.docs, params.folders, params.prefs, cfg.apiBase, {
@@ -1495,6 +1506,7 @@ export async function commitWorkspaceTreeChanges(params: {
     targetRepoFull: params.targetRepoFull,
     targetBranch: params.targetBranch,
     customPathByDocId: params.customPathByDocId,
+    forceDocIds: params.forceDocIds,
   });
   if (params.onlyDocIds) {
     const idSet = new Set(params.onlyDocIds);
@@ -2320,6 +2332,7 @@ export async function pullWorkspaceTreeFromGitHub(params: {
   const boundByPath = new Map<string, DocItem>();
   for (const d of params.docs) {
     if (d.trashed || !d.githubSync) continue;
+    if (d.githubSync.apiBase && d.githubSync.apiBase !== cfg.apiBase) continue;
     if (
       d.githubSync.owner.toLowerCase() === params.owner.toLowerCase() &&
       d.githubSync.repo.toLowerCase() === params.repo.toLowerCase() &&

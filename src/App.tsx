@@ -29,10 +29,12 @@ import {
   copyGitHubFileAtomic,
   deleteGitHubFileSafe,
   deriveDocTreePath,
+  fetchGitHubFile,
   fetchGitHubUser,
   fetchOAuthConfiguredStatus,
   getPendingCommitDocs,
   getSavedGitHubToken,
+  getSavedGitProviderConfig,
   getSavedGitSyncPrefs,
   GitAuthError,
   moveOrRenameGitHubFileAtomic,
@@ -855,21 +857,183 @@ export default function App() {
   };
 
   const handleSyncAllLinked = async () => {
+    if (!githubToken) {
+      throw new Error('请先连接 Git 仓库后再执行批量同步');
+    }
     const flushed = flushActiveEditorContent();
+    const cfg = getSavedGitProviderConfig();
     const linked = flushed.filter((d) => !d.trashed && d.githubSync);
+    if (linked.length === 0) {
+      return { synced: 0, conflicts: 0, errors: [] };
+    }
+
+    const pendingByDocId = new Map(
+      getPendingCommitDocs(flushed, latestFoldersRef.current, latestSyncPrefsRef.current, cfg.apiBase)
+        .filter((p) => !p.isUnbound)
+        .map((p) => [p.doc.id, p])
+    );
+
+    setGithubSyncing(true);
     let synced = 0;
     let conflicts = 0;
     const errors: string[] = [];
+    const localDirtyDocIds: string[] = [];
+    const forceDocIds: string[] = [];
 
-    for (const d of linked) {
-      try {
-        const res = await handleSyncDocNow(d);
-        if (res === 'conflict') conflicts++;
-        else synced++;
-      } catch (err) {
-        errors.push(`${d.title}: ${err instanceof Error ? err.message : '同步失败'}`);
+    try {
+      // Phase 1: Check remote files, pull clean remote updates, detect moves & conflicts
+      for (const d of linked) {
+        try {
+          const meta = d.githubSync!;
+          if (meta.apiBase && meta.apiBase !== cfg.apiBase) {
+            errors.push(`${d.title}: 绑定于其他 Git 服务器 (${meta.apiBase})，已跳过`);
+            continue;
+          }
+
+          const pendingMove = pendingByDocId.get(d.id);
+          if (pendingMove?.isPathMoved) {
+            localDirtyDocIds.push(d.id);
+            continue;
+          }
+
+          const remote = await fetchGitHubFile(
+            githubToken,
+            meta.owner,
+            meta.repo,
+            meta.path,
+            meta.branch
+          );
+          const localDirty = d.content !== meta.lastSyncedContent;
+
+          if (!remote) {
+            // File not on remote yet or deleted remotely -> collect for atomic push
+            localDirtyDocIds.push(d.id);
+            if (!localDirty) {
+              forceDocIds.push(d.id);
+            }
+            continue;
+          }
+
+          const remoteDirty = remote.sha !== meta.lastSyncedSha;
+
+          if (!localDirty && !remoteDirty) {
+            synced++;
+            continue;
+          }
+
+          if (!localDirty && remoteDirty) {
+            // Remote updated, local clean -> Pull safely
+            handleUpdateDocFields(d.id, {
+              content: remote.content,
+              githubSync: {
+                ...meta,
+                lastSyncedSha: remote.sha,
+                lastSyncedContent: remote.content,
+                lastSyncedAt: Date.now(),
+                htmlUrl: remote.html_url ?? meta.htmlUrl,
+              },
+            });
+            if (activeDocIdRef.current === d.id && editorRef.current) {
+              if (saveTimeoutRef.current) {
+                clearTimeout(saveTimeoutRef.current);
+                saveTimeoutRef.current = null;
+              }
+              setIsSaving(false);
+              editorRef.current.setValue(remote.content);
+            }
+            synced++;
+            continue;
+          }
+
+          if (localDirty && !remoteDirty) {
+            // Local edited, remote clean -> Collect for single atomic tree commit!
+            localDirtyDocIds.push(d.id);
+            continue;
+          }
+
+          // Both local and remote diverged
+          if (d.content === remote.content) {
+            handleUpdateDocFields(d.id, {
+              githubSync: {
+                ...meta,
+                lastSyncedSha: remote.sha,
+                lastSyncedContent: remote.content,
+                lastSyncedAt: Date.now(),
+                htmlUrl: remote.html_url ?? meta.htmlUrl,
+              },
+            });
+            synced++;
+          } else {
+            conflicts++;
+            enqueueConflicts([
+              {
+                docId: d.id,
+                docTitle: d.title,
+                owner: meta.owner,
+                repo: meta.repo,
+                branch: meta.branch,
+                path: meta.path,
+                baseContent: meta.lastSyncedContent,
+                localContent: d.content,
+                remoteContent: remote.content,
+                remoteSha: remote.sha,
+                htmlUrl: remote.html_url,
+                reason: 'diverged',
+              },
+            ]);
+          }
+        } catch (err) {
+          errors.push(`${d.title}: ${err instanceof Error ? err.message : '检查同步状态失败'}`);
+        }
       }
+
+      // Phase 2: Commit all outgoing edits / moves / re-creates in ONE atomic Git Tree commit per repo/branch
+      if (localDirtyDocIds.length > 0) {
+        try {
+          const treeRes = await commitWorkspaceTreeChanges({
+            token: githubToken,
+            docs: latestDocsRef.current,
+            folders: latestFoldersRef.current,
+            prefs: latestSyncPrefsRef.current,
+            message: `Sync ${localDirtyDocIds.length} documents via workspace tree commit`,
+            onlyDocIds: localDirtyDocIds,
+            includeUnboundEvenIfDisabled: true,
+            forceDocIds: forceDocIds.length > 0 ? forceDocIds : undefined,
+          });
+          applyCommittedDocsToState(treeRes.committed);
+          synced += treeRes.committed.length;
+          if (treeRes.conflicts.length > 0) {
+            conflicts += treeRes.conflicts.length;
+            enqueueConflicts(
+              treeRes.conflicts.map((c) => ({
+                docId: c.doc.id,
+                docTitle: c.doc.title,
+                owner: c.owner,
+                repo: c.repo,
+                branch: c.branch,
+                path: c.path,
+                baseContent: c.doc.githubSync?.lastSyncedContent || '',
+                localContent: c.doc.content,
+                remoteContent: c.remoteContent,
+                remoteSha: c.remoteSha,
+                htmlUrl: c.htmlUrl,
+                reason: c.reason || 'diverged',
+                oldPath: c.oldPath,
+                oldSha: c.oldSha,
+              }))
+            );
+          }
+          for (const err of treeRes.errors) {
+            errors.push(err.message);
+          }
+        } catch (err) {
+          errors.push(`原子提交推送失败: ${err instanceof Error ? err.message : '未知错误'}`);
+        }
+      }
+    } finally {
+      setGithubSyncing(false);
     }
+
     return { synced, conflicts, errors };
   };
 
