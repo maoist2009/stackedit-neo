@@ -32,7 +32,7 @@ export const TikzDiagramCard: React.FC<TikzDiagramCardProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [logText, setLogText] = useState<string>('');
   const [copied, setCopied] = useState(false);
-  const [paperLight, setPaperLight] = useState(true);
+  const [paperLight, setPaperLight] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [reloadSeq, setReloadSeq] = useState(0);
 
@@ -97,7 +97,7 @@ export const TikzDiagramCard: React.FC<TikzDiagramCardProps> = ({
         className={`relative rounded-xl border overflow-hidden transition-colors ${
           theme === 'light' || paperLight
             ? 'bg-white border-slate-200 text-slate-900'
-            : 'bg-slate-950 border-slate-800 text-slate-100'
+            : 'bg-slate-800 border-slate-700 text-slate-100'
         }`}
       >
         {/* Top floating controls */}
@@ -177,8 +177,8 @@ export const TikzDiagramCard: React.FC<TikzDiagramCardProps> = ({
             </div>
           ) : svg ? (
             <div
-              className={`tikz-svg-stage flex items-center justify-center max-w-full ${
-                !paperLight ? 'invert hue-rotate-180' : ''
+              className={`tikz-svg-stage flex items-center justify-center max-w-full text-black ${
+                theme === 'dark' && !paperLight ? 'tikz-svg-dark-invert' : ''
               }`}
               // TikZJax generates sanitized vector SVG from local WASM TeX compilation
               dangerouslySetInnerHTML={{ __html: svg }}
@@ -194,22 +194,36 @@ export const TikzDiagramCard: React.FC<TikzDiagramCardProps> = ({
           onClick={() => setFullscreen(false)}
         >
           <div
-            className="relative max-w-[92vw] max-h-[90vh] bg-white rounded-2xl p-6 overflow-auto shadow-2xl"
+            className={`relative max-w-[92vw] max-h-[90vh] rounded-2xl p-6 overflow-auto shadow-2xl ${
+              theme === 'light' || paperLight
+                ? 'bg-white text-slate-900'
+                : 'bg-slate-900 text-slate-100 border border-slate-700'
+            }`}
             onClick={(e) => e.stopPropagation()}
           >
             <button
               type="button"
               onClick={() => setFullscreen(false)}
-              className="absolute top-3 right-3 p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700"
+              className={`absolute top-3 right-3 p-1.5 rounded-lg ${
+                theme === 'light' || paperLight
+                  ? 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+              }`}
             >
               <X className="w-4 h-4" />
             </button>
             <div
-              className="flex items-center justify-center min-w-[300px] min-h-[200px]"
+              className={`flex items-center justify-center min-w-[300px] min-h-[200px] text-black ${
+                theme === 'dark' && !paperLight ? 'tikz-svg-dark-invert' : ''
+              }`}
               dangerouslySetInnerHTML={{ __html: svg }}
             />
             {meta?.caption && (
-              <div className="mt-3 text-center text-xs text-slate-600 font-medium">
+              <div
+                className={`mt-3 text-center text-xs font-medium ${
+                  theme === 'light' || paperLight ? 'text-slate-600' : 'text-slate-300'
+                }`}
+              >
                 {meta.caption}
               </div>
             )}

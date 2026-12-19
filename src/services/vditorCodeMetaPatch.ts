@@ -51,7 +51,9 @@ export function extractFencedCodeBlocks(markdown: string): FencedCodeBlockMeta[]
     const strippedContainer = rawLine.replace(/^(?:[ \t]*>[ \t]?)+/, '');
 
     if (!inFence) {
-      const match = strippedContainer.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+      const match = strippedContainer.match(
+        /^[ ]{0,3}(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})(.*)$/
+      );
       if (match) {
         const marker = match[1];
         const info = match[2];
@@ -68,7 +70,7 @@ export function extractFencedCodeBlocks(markdown: string): FencedCodeBlockMeta[]
         currentLines = [];
       }
     } else {
-      const closeRe = new RegExp(`^[ ]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
+      const closeRe = new RegExp(`^[ ]{0,12}${fenceChar}{${fenceLen},}[ \\t]*$`);
       if (closeRe.test(strippedContainer)) {
         blocks.push({
           info: currentInfo,
@@ -462,7 +464,11 @@ export function patchLuteInstance(lute: any): void {
         const hasLang = codeEl.className.includes('language-');
 
         // Skip indented code blocks (which have no class and don't match fenced code)
-        if (!hasLang && fenced[fIdx].code.replace(/\n$/, '') !== codeText) {
+        if (
+          !hasLang &&
+          fenced[fIdx].code.replace(/\n$/, '') !== codeText &&
+          fenced[fIdx].code.trim() !== codeText.trim()
+        ) {
           continue;
         }
 
@@ -642,6 +648,8 @@ function resolveTikzInfoForPreview(previewEl: HTMLElement): string {
   return 'tikz';
 }
 
+const tikzPaperLightSet = new Set<string>();
+
 function buildTikzFigureElement(
   svg: string,
   meta: TikzFenceMeta,
@@ -650,12 +658,36 @@ function buildTikzFigureElement(
   onRecompile: () => void
 ): HTMLElement {
   const figure = document.createElement('div');
-  figure.className = 'tikz-ir-figure';
+  const isPaperLight = tikzPaperLightSet.has(cacheKey);
+  figure.className = isPaperLight ? 'tikz-ir-figure is-paper-light' : 'tikz-ir-figure';
   figure.setAttribute('contenteditable', 'false');
 
   // Subtle top-right quick actions visible on hover (stopPropagation so clicking SVG itself expands code like normal IR)
   const actions = document.createElement('div');
   actions.className = 'tikz-ir-actions';
+
+  const paperBtn = document.createElement('button');
+  paperBtn.type = 'button';
+  paperBtn.className = 'tikz-ir-btn tikz-dark-only';
+  paperBtn.title = isPaperLight ? '恢复暗色反相画布' : '切换白纸原始配色';
+  paperBtn.textContent = isPaperLight ? '暗底' : '白底';
+  paperBtn.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  paperBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const nextLight = !figure.classList.contains('is-paper-light');
+    figure.classList.toggle('is-paper-light', nextLight);
+    if (nextLight) {
+      tikzPaperLightSet.add(cacheKey);
+    } else {
+      tikzPaperLightSet.delete(cacheKey);
+    }
+    paperBtn.textContent = nextLight ? '暗底' : '白底';
+    paperBtn.title = nextLight ? '恢复暗色反相画布' : '切换白纸原始配色';
+  });
 
   const recompileBtn = document.createElement('button');
   recompileBtn.type = 'button';
@@ -719,6 +751,7 @@ function buildTikzFigureElement(
     URL.revokeObjectURL(url);
   });
 
+  actions.appendChild(paperBtn);
   actions.appendChild(recompileBtn);
   actions.appendChild(copyBtn);
   actions.appendChild(dlBtn);
@@ -760,6 +793,10 @@ function renderSinglePreviewPanel(previewPanel: HTMLElement): void {
   const code = codeEl ? extractCleanCodeFromElement(codeEl) : extractCleanCodeFromElement(previewPanel);
   const rawInfo = resolveTikzInfoForPreview(previewPanel);
   const { meta } = parseTikzFenceInfo(rawInfo);
+  const renderSig = `${rawInfo}\n__TIKZ_CODE__\n${code}`;
+
+  previewPanel.setAttribute('data-tikz-info', rawInfo);
+  previewPanel.setAttribute('data-tikz-rendered-sig', renderSig);
 
   if (!code) {
     previewPanel.innerHTML =
@@ -990,9 +1027,109 @@ export function enrichHtmlWithCachedTikz(html: string, editorRoot?: HTMLElement 
   return container.innerHTML;
 }
 
+const TIKZ_RENDERED_SELECTOR = '.tikz-ir-figure, .tikz-ir-loading, .tikz-ir-error, .tikz-ir-empty';
+
+function reconcileIrCodeBlockPreview(blockEl: Element): void {
+  const infoEl = blockEl.querySelector('[data-type="code-block-info"]');
+  const preCode = blockEl.querySelector('.vditor-ir__marker--pre > code');
+  const previewEl = blockEl.querySelector('.vditor-ir__preview') as HTMLElement | null;
+  if (!infoEl || !previewEl) return;
+
+  const { info } = readInfoAndWbrOffset(infoEl);
+  const fullInfo = normalizeInfoSpaces(info);
+  syncIrCodeBlockClasses(blockEl, fullInfo);
+
+  const sourceCode = preCode ? extractCleanCodeFromElement(preCode) : '';
+  const { isTikz } = parseTikzFenceInfo(fullInfo);
+  const firstToken = fullInfo.trim().split(/\s+/)[0] || '';
+  const langClass = isTikz ? 'language-tikz' : firstToken ? `language-${firstToken}` : '';
+
+  if (isTikz) {
+    const sig = `${fullInfo}\n__TIKZ_CODE__\n${sourceCode}`;
+    const alreadyRendered =
+      previewEl.getAttribute('data-tikz-rendered-sig') === sig &&
+      previewEl.querySelector(TIKZ_RENDERED_SELECTOR) !== null;
+    if (!alreadyRendered) {
+      previewEl.innerHTML = `<code class="language-tikz">${escapeHtml(sourceCode)}</code>`;
+      previewEl.setAttribute('data-tikz-info', fullInfo);
+      previewEl.setAttribute('data-tikz-rendered-sig', sig);
+      previewEl.setAttribute('data-render', '1');
+      renderTikzCustom(previewEl);
+    }
+  } else if (
+    previewEl.hasAttribute('data-tikz-rendered-sig') ||
+    previewEl.querySelector(TIKZ_RENDERED_SELECTOR) !== null
+  ) {
+    previewEl.removeAttribute('data-tikz-rendered-sig');
+    previewEl.removeAttribute('data-tikz-info');
+    previewEl.innerHTML = `<code class="${escapeHtml(langClass)}">${escapeHtml(sourceCode)}</code>`;
+    previewEl.setAttribute('data-render', '2');
+  }
+}
+
+function reconcileWysiwygCodeBlockPreview(blockEl: Element, overrideInfo?: string): void {
+  const preCode = blockEl.querySelector('.vditor-wysiwyg__pre > code');
+  const previewEl = blockEl.querySelector('.vditor-wysiwyg__preview') as HTMLElement | null;
+  if (!preCode || !previewEl) return;
+
+  const rawInfo =
+    overrideInfo !== undefined
+      ? normalizeInfoSpaces(overrideInfo)
+      : blockEl.getAttribute('data-code-info') ||
+        (preCode.className.startsWith('language-')
+          ? preCode.className.slice('language-'.length)
+          : '');
+  syncWysiwygCodeBlock(blockEl, rawInfo);
+
+  const sourceCode = extractCleanCodeFromElement(preCode);
+  const { isTikz } = parseTikzFenceInfo(rawInfo);
+  const firstToken = rawInfo.trim().split(/\s+/)[0] || '';
+  const langClass = isTikz ? 'language-tikz' : firstToken ? `language-${firstToken}` : '';
+
+  if (isTikz) {
+    const sig = `${rawInfo}\n__TIKZ_CODE__\n${sourceCode}`;
+    const alreadyRendered =
+      previewEl.getAttribute('data-tikz-rendered-sig') === sig &&
+      previewEl.querySelector(TIKZ_RENDERED_SELECTOR) !== null;
+    if (!alreadyRendered) {
+      previewEl.innerHTML = `<code class="language-tikz">${escapeHtml(sourceCode)}</code>`;
+      previewEl.setAttribute('data-tikz-info', rawInfo);
+      previewEl.setAttribute('data-tikz-rendered-sig', sig);
+      previewEl.setAttribute('data-render', '1');
+      renderTikzCustom(previewEl);
+    }
+  } else if (
+    previewEl.hasAttribute('data-tikz-rendered-sig') ||
+    previewEl.querySelector(TIKZ_RENDERED_SELECTOR) !== null
+  ) {
+    previewEl.removeAttribute('data-tikz-rendered-sig');
+    previewEl.removeAttribute('data-tikz-info');
+    previewEl.innerHTML = `<code class="${escapeHtml(langClass)}">${escapeHtml(sourceCode)}</code>`;
+    previewEl.setAttribute('data-render', '2');
+  }
+}
+
+function getActiveWysiwygCodeBlock(wyElement: HTMLElement | undefined): Element | null {
+  if (!wyElement) return null;
+  const blocks = Array.from(wyElement.querySelectorAll('.vditor-wysiwyg__block[data-type="code-block"]'));
+  for (const block of blocks) {
+    const pre = block.querySelector('.vditor-wysiwyg__pre') as HTMLElement | null;
+    if (pre && pre.style.display !== 'none') {
+      return block;
+    }
+  }
+  const sel = window.getSelection();
+  let node: Node | null = sel && sel.rangeCount > 0 ? sel.getRangeAt(0).startContainer : null;
+  if (node && node.nodeType === Node.TEXT_NODE) {
+    node = node.parentElement;
+  }
+  return (node as Element | null)?.closest?.('.vditor-wysiwyg__block[data-type="code-block"]') || null;
+}
+
 /**
  * Prevents Vditor's code language autocomplete (Hint) from wiping out metadata after spaces
- * inside `code-block-info`, and preserves full metadata when editing WYSIWYG code language input.
+ * inside `code-block-info`, adds `tikz` to language autocomplete, and reconciles TikZ rendering
+ * whenever code block type or metadata changes in IR or WYSIWYG mode.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function patchVditorHintAndBehavior(vditorInstance: any): void {
@@ -1004,7 +1141,45 @@ export function patchVditorHintAndBehavior(vditorInstance: any): void {
     patchLuteInstance(internal.lute);
   }
 
-  // 1. Protect metadata when hint.fillEmoji inserts a selected language in IR mode
+  // 1. Include `tikz` in code language hint suggestions for prefixes like `t`, `ti`, `tik`
+  if (internal.hint && typeof internal.hint.genHTML === 'function') {
+    const origGenHTML = internal.hint.genHTML.bind(internal.hint);
+    internal.hint.genHTML = (
+      dataList: Array<{ html: string; value: string }>,
+      key: string,
+      vditor: unknown
+    ) => {
+      try {
+        const lowerKey = (key || '').toLowerCase();
+        const isStrictTikzPrefix =
+          lowerKey.length > 0 && lowerKey !== 'tikz' && 'tikz'.startsWith(lowerKey);
+        if (isStrictTikzPrefix) {
+          const sel = window.getSelection();
+          let node: Node | null = sel && sel.rangeCount > 0 ? sel.getRangeAt(0).startContainer : null;
+          if (node && node.nodeType === Node.TEXT_NODE) {
+            node = node.parentElement;
+          }
+          const inIrInfo =
+            internal.currentMode === 'ir' &&
+            Boolean((node as Element | null)?.closest?.('[data-type="code-block-info"]'));
+          const activeEl = document.activeElement as HTMLElement | null;
+          const inWyInput =
+            internal.currentMode === 'wysiwyg' &&
+            Boolean(activeEl?.classList?.contains('vditor-input')) &&
+            Boolean(activeEl?.closest?.('.vditor-wysiwyg__popover'));
+
+          if ((inIrInfo || inWyInput) && !dataList.some((d) => d.value === 'tikz')) {
+            dataList = [{ html: 'tikz', value: 'tikz' }, ...dataList];
+          }
+        }
+      } catch {
+        // ignore hint augmentation error
+      }
+      origGenHTML(dataList, key, vditor);
+    };
+  }
+
+  // 2. Protect metadata & clean preview DOM when hint.fillEmoji inserts a selected language
   if (internal.hint && typeof internal.hint.fillEmoji === 'function') {
     const origFillEmoji = internal.hint.fillEmoji.bind(internal.hint);
     internal.hint.fillEmoji = (element: HTMLElement, vditor: unknown) => {
@@ -1017,19 +1192,53 @@ export function patchVditorHintAndBehavior(vditorInstance: any): void {
         }
         const infoEl = (node as Element | null)?.closest?.('[data-type="code-block-info"]');
         if (infoEl && internal.currentMode === 'ir') {
+          const blockEl = infoEl.closest('[data-type="code-block"]');
           const { info } = readInfoAndWbrOffset(infoEl);
           const spaceIdx = info.search(/\s/);
           const trailingMeta = spaceIdx >= 0 ? info.slice(spaceIdx) : '';
+
+          // Reset previewEl to bare <code> before origFillEmoji so Vditor's I() reads `firstElementChild.className` cleanly
+          const preCode = blockEl?.querySelector('.vditor-ir__marker--pre > code');
+          const previewEl = blockEl?.querySelector('.vditor-ir__preview') as HTMLElement | null;
+          if (previewEl) {
+            const sourceCode = preCode ? extractCleanCodeFromElement(preCode) : '';
+            previewEl.removeAttribute('data-tikz-rendered-sig');
+            previewEl.removeAttribute('data-tikz-info');
+            previewEl.innerHTML = `<code>${escapeHtml(sourceCode)}</code>`;
+          }
+
           origFillEmoji(element, vditor);
+
           if (trailingMeta) {
-            const restored = infoEl.textContent?.replace(/\u200b/g, '').trimEnd() + trailingMeta;
+            const restored = (infoEl.textContent?.replace(/\u200b/g, '') || '').trimEnd() + trailingMeta;
             writeInfoWithOptionalWbr(document, infoEl, restored, restored.length, true);
-            const blockEl = infoEl.closest('[data-type="code-block"]');
-            if (blockEl) {
-              syncIrCodeBlockClasses(blockEl, restored);
-            }
+          }
+          if (blockEl) {
+            reconcileIrCodeBlockPreview(blockEl);
           }
           return;
+        }
+
+        if (internal.currentMode === 'wysiwyg') {
+          const activeEl = document.activeElement as HTMLInputElement | null;
+          const wyInput =
+            activeEl?.classList?.contains('vditor-input') &&
+            activeEl.closest('.vditor-wysiwyg__popover')
+              ? activeEl
+              : (internal.wysiwyg?.popover?.querySelector('input.vditor-input') as HTMLInputElement | null);
+          if (wyInput) {
+            const spaceIdx = wyInput.value.search(/\s/);
+            const trailingMeta = spaceIdx >= 0 ? wyInput.value.slice(spaceIdx) : '';
+            const activeBlock = getActiveWysiwygCodeBlock(internal.wysiwyg?.element);
+            origFillEmoji(element, vditor);
+            if (trailingMeta) {
+              wyInput.value = wyInput.value.trimEnd() + trailingMeta;
+            }
+            if (activeBlock) {
+              queueMicrotask(() => reconcileWysiwygCodeBlockPreview(activeBlock, wyInput.value.trim()));
+            }
+            return;
+          }
         }
       } catch {
         // fall through to original fillEmoji
@@ -1038,8 +1247,22 @@ export function patchVditorHintAndBehavior(vditorInstance: any): void {
     };
   }
 
-  // 2. Hide hint immediately if user types Space inside code-block-info in IR mode
+  // 3. IR mode: hide hint on Space in code-block-info & reconcile TikZ blocks after edits/pastes/IME
   if (internal.ir?.element) {
+    const scheduleIrReconcile = (delayMs = 0) => {
+      const run = () => {
+        if (!internal.ir?.element?.isConnected) return;
+        internal.ir.element.querySelectorAll('[data-type="code-block"]').forEach((blockEl: Element) => {
+          reconcileIrCodeBlockPreview(blockEl);
+        });
+      };
+      if (delayMs > 0) {
+        window.setTimeout(run, delayMs);
+      } else {
+        queueMicrotask(run);
+      }
+    };
+
     internal.ir.element.addEventListener(
       'keydown',
       (e: KeyboardEvent) => {
@@ -1053,5 +1276,60 @@ export function patchVditorHintAndBehavior(vditorInstance: any): void {
       },
       true
     );
+
+    internal.ir.element.addEventListener('input', () => scheduleIrReconcile(0));
+    internal.ir.element.addEventListener('compositionend', () => scheduleIrReconcile(10));
+    internal.ir.element.addEventListener('paste', () => scheduleIrReconcile(30));
+    internal.ir.element.addEventListener('focusout', () => scheduleIrReconcile(20));
+  }
+
+  // 4. WYSIWYG mode: keep popover language input & TikZ preview synced (including spaces/metadata)
+  if (internal.wysiwyg?.popover) {
+    const popoverEl = internal.wysiwyg.popover as HTMLElement;
+    const syncPopoverInputValue = () => {
+      const inputEl = popoverEl.querySelector('input.vditor-input') as HTMLInputElement | null;
+      if (!inputEl || inputEl.dataset['tikzPopoverInit'] === 'true') return;
+      const activeBlock = getActiveWysiwygCodeBlock(internal.wysiwyg?.element);
+      const savedInfo = activeBlock?.getAttribute('data-code-info');
+      if (savedInfo && inputEl.value !== savedInfo) {
+        inputEl.value = savedInfo;
+      }
+      inputEl.dataset['tikzPopoverInit'] = 'true';
+    };
+
+    const popoverObserver = new MutationObserver(syncPopoverInputValue);
+    popoverObserver.observe(popoverEl, { childList: true, subtree: true });
+
+    popoverEl.addEventListener('input', (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      if (!target || !target.classList.contains('vditor-input')) return;
+      const inputEl = target as HTMLInputElement;
+      const activeBlock = getActiveWysiwygCodeBlock(internal.wysiwyg?.element);
+      if (!activeBlock) return;
+      queueMicrotask(() => {
+        reconcileWysiwygCodeBlockPreview(activeBlock, inputEl.value.trim());
+      });
+    });
+
+    if (internal.wysiwyg.element) {
+      const scheduleWyReconcile = (delayMs = 0) => {
+        const run = () => {
+          if (!internal.wysiwyg?.element?.isConnected) return;
+          internal.wysiwyg.element
+            .querySelectorAll('.vditor-wysiwyg__block[data-type="code-block"]')
+            .forEach((blockEl: Element) => {
+              reconcileWysiwygCodeBlockPreview(blockEl);
+            });
+        };
+        if (delayMs > 0) {
+          window.setTimeout(run, delayMs);
+        } else {
+          queueMicrotask(run);
+        }
+      };
+      internal.wysiwyg.element.addEventListener('input', () => scheduleWyReconcile(0));
+      internal.wysiwyg.element.addEventListener('compositionend', () => scheduleWyReconcile(10));
+      internal.wysiwyg.element.addEventListener('paste', () => scheduleWyReconcile(30));
+    }
   }
 }

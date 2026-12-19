@@ -4,7 +4,16 @@ import React, {
   useImperativeHandle,
   forwardRef,
   useState,
+  useCallback,
 } from 'react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Columns2,
+  Eye,
+  GripVertical,
+  PenLine,
+} from 'lucide-react';
 import Vditor from 'vditor';
 import { EditorMode, EditorSettings, TOCHeading } from '../types';
 import {
@@ -47,12 +56,178 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
     ref
   ) => {
     const containerRef = useRef<HTMLDivElement>(null);
+    const stageRef = useRef<HTMLDivElement>(null);
     const vditorRef = useRef<Vditor | null>(null);
     const isReadyRef = useRef(false);
     const isUpdatingFromPropRef = useRef(false);
     const lastEmittedValueRef = useRef(initialValue);
 
     const [initError, setInitError] = useState<string | null>(null);
+
+    // Split-View (SV) layout state (persisted in localStorage; mobile defaults to left-only editor)
+    const [activeMode, setActiveMode] = useState<EditorMode>(mode);
+    const [svLayout, setSvLayout] = useState<'both' | 'editor' | 'preview'>(() => {
+      try {
+        const saved = localStorage.getItem('stackedit_sv_layout');
+        if (saved === 'both' || saved === 'editor' || saved === 'preview') return saved;
+      } catch {
+        // ignore storage errors
+      }
+      return typeof window !== 'undefined' && window.innerWidth < 768 ? 'editor' : 'both';
+    });
+    const [svRatio, setSvRatio] = useState<number>(() => {
+      try {
+        const saved = Number(localStorage.getItem('stackedit_sv_ratio'));
+        if (Number.isFinite(saved) && saved >= 20 && saved <= 80) return saved;
+      } catch {
+        // ignore storage errors
+      }
+      return 50;
+    });
+    const [isResizingSv, setIsResizingSv] = useState(false);
+    const [svBarTop, setSvBarTop] = useState(40);
+
+    useEffect(() => {
+      setActiveMode(mode);
+    }, [mode]);
+
+    const updateSvLayout = useCallback((next: 'both' | 'editor' | 'preview') => {
+      setSvLayout(next);
+      try {
+        localStorage.setItem('stackedit_sv_layout', next);
+      } catch {
+        // ignore storage errors
+      }
+    }, []);
+
+    const updateSvRatio = useCallback((next: number) => {
+      const clamped = Math.min(80, Math.max(20, Math.round(next * 10) / 10));
+      setSvRatio(clamped);
+      try {
+        localStorage.setItem('stackedit_sv_ratio', String(clamped));
+      } catch {
+        // ignore storage errors
+      }
+    }, []);
+
+    const measureRef = useRef<() => void>(() => {});
+    const attachObserversRef = useRef<() => void>(() => {});
+
+    // Sync activeMode from Vditor's internal currentMode (safely) and measure toolbar offset
+    useEffect(() => {
+      const stageEl = stageRef.current;
+      const containerEl = containerRef.current;
+      if (!stageEl || !containerEl) return;
+
+      let modeObserver: MutationObserver | null = null;
+      let toolbarRo: ResizeObserver | null = null;
+
+      const measure = () => {
+        const current = vditorRef.current as
+          | { vditor?: { currentMode?: string } }
+          | null;
+        const vMode = current?.vditor?.currentMode;
+        if (vMode === 'sv' || vMode === 'ir' || vMode === 'wysiwyg') {
+          setActiveMode((prev) => (prev === vMode ? prev : vMode));
+        }
+
+        const contentEl = containerEl.querySelector('.vditor-content') as HTMLElement | null;
+        if (contentEl) {
+          const stageRect = stageEl.getBoundingClientRect();
+          const contentRect = contentEl.getBoundingClientRect();
+          const top = Math.max(0, Math.round(contentRect.top - stageRect.top));
+          setSvBarTop((prev) => (prev === top ? prev : top));
+        }
+      };
+
+      const attachObservers = () => {
+        modeObserver?.disconnect();
+        toolbarRo?.disconnect();
+
+        const svEl = containerEl.querySelector('.vditor-sv') as HTMLElement | null;
+        const irWrap = containerEl.querySelector('.vditor-ir') as HTMLElement | null;
+        const wyWrap = containerEl.querySelector('.vditor-wysiwyg') as HTMLElement | null;
+        if (svEl || irWrap || wyWrap) {
+          modeObserver = new MutationObserver(measure);
+          if (svEl) modeObserver.observe(svEl, { attributes: true, attributeFilter: ['style'] });
+          if (irWrap) modeObserver.observe(irWrap, { attributes: true, attributeFilter: ['style'] });
+          if (wyWrap) modeObserver.observe(wyWrap, { attributes: true, attributeFilter: ['style'] });
+        }
+
+        const toolbarEl = containerEl.querySelector('.vditor-toolbar') as HTMLElement | null;
+        if (toolbarEl) {
+          toolbarRo = new ResizeObserver(measure);
+          toolbarRo.observe(toolbarEl);
+        }
+      };
+
+      measureRef.current = measure;
+      attachObserversRef.current = attachObservers;
+
+      const handleContainerClick = () => {
+        window.setTimeout(measure, 40);
+        window.setTimeout(measure, 180);
+      };
+
+      containerEl.addEventListener('click', handleContainerClick, true);
+      const stageRo = new ResizeObserver(measure);
+      stageRo.observe(stageEl);
+      window.addEventListener('resize', measure);
+
+      const t1 = window.setTimeout(() => {
+        attachObservers();
+        measure();
+      }, 150);
+
+      return () => {
+        window.clearTimeout(t1);
+        containerEl.removeEventListener('click', handleContainerClick, true);
+        modeObserver?.disconnect();
+        toolbarRo?.disconnect();
+        stageRo.disconnect();
+        window.removeEventListener('resize', measure);
+      };
+    }, [docId, mode, theme, settings.codeTheme]);
+
+    const handleDividerPointerDown = (e: React.PointerEvent<HTMLElement>) => {
+      if (svLayout !== 'both') return;
+      const stageEl = stageRef.current;
+      if (!stageEl) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      const target = e.currentTarget;
+      const pointerId = e.pointerId;
+      try {
+        target.setPointerCapture(pointerId);
+      } catch {
+        // ignore if unsupported
+      }
+      setIsResizingSv(true);
+
+      const moveHandler = (ev: PointerEvent) => {
+        const rect = stageEl.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const pct = ((ev.clientX - rect.left) / rect.width) * 100;
+        updateSvRatio(pct);
+      };
+
+      const endHandler = () => {
+        setIsResizingSv(false);
+        try {
+          target.releasePointerCapture(pointerId);
+        } catch {
+          // ignore
+        }
+        window.removeEventListener('pointermove', moveHandler);
+        window.removeEventListener('pointerup', endHandler);
+        window.removeEventListener('pointercancel', endHandler);
+      };
+
+      window.addEventListener('pointermove', moveHandler);
+      window.addEventListener('pointerup', endHandler);
+      window.addEventListener('pointercancel', endHandler);
+    };
 
     // Parse headings from markdown content for the Outline / TOC
     const parseHeadings = (markdownText: string): TOCHeading[] => {
@@ -124,7 +299,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
       },
     }));
 
-    // Initialize or re-create Vditor safely under React StrictMode
+    // Initialize or re-create Vditor safely under React StrictMode using an isolated mount node per instance
     useEffect(() => {
       const targetEl = containerRef.current;
       if (!targetEl) return;
@@ -134,12 +309,16 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
       setInitError(null);
       targetEl.innerHTML = '';
 
+      const mountEl = document.createElement('div');
+      mountEl.className = 'w-full h-full';
+      targetEl.appendChild(mountEl);
+
       // Ensure Lute preserves spaces & metadata in fenced code block info before initUI()
       installGlobalLutePatchHook();
 
       let vditorInstance: Vditor | null = null;
       try {
-        vditorInstance = new Vditor(targetEl, {
+        vditorInstance = new Vditor(mountEl, {
           value: initialValue,
           mode: mode,
           theme: theme === 'dark' ? 'dark' : 'classic',
@@ -283,17 +462,26 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
             }
           },
           after() {
-            if (disposed) {
+            if (disposed || !mountEl.isConnected) {
               try {
-                vditorInstance?.destroy();
+                if (vditorInstance) {
+                  (vditorInstance as unknown as { isDestroyed?: boolean }).isDestroyed = true;
+                  const internal = (
+                    vditorInstance as unknown as {
+                      vditor?: { wysiwyg?: { unbindListener?: () => void } };
+                    }
+                  ).vditor;
+                  internal?.wysiwyg?.unbindListener?.();
+                }
               } catch {
                 // ignore
               }
+              mountEl.remove();
               return;
             }
             const internalLute = (
               vditorInstance as unknown as {
-                vditor?: { lute?: { __vditorCodeMetaPatched?: boolean } };
+                vditor?: { lute?: { __vditorCodeMetaPatched?: boolean }; currentMode?: string };
               }
             )?.vditor?.lute;
             const wasAlreadyPatched = Boolean(internalLute?.__vditorCodeMetaPatched);
@@ -311,6 +499,14 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
 
             isReadyRef.current = true;
             vditorRef.current = vditorInstance;
+            const currentVMode = (
+              vditorInstance as unknown as { vditor?: { currentMode?: string } }
+            )?.vditor?.currentMode;
+            if (currentVMode === 'sv' || currentVMode === 'ir' || currentVMode === 'wysiwyg') {
+              setActiveMode(currentVMode);
+            }
+            attachObserversRef.current();
+            measureRef.current();
             onHeadingsChange(parseHeadings(initialValue));
           },
         });
@@ -323,16 +519,30 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
         disposed = true;
         isReadyRef.current = false;
         if (vditorInstance) {
+          (vditorInstance as unknown as { isDestroyed?: boolean }).isDestroyed = true;
           try {
-            vditorInstance.destroy();
+            const internal = (
+              vditorInstance as unknown as {
+                vditor?: {
+                  wysiwyg?: { unbindListener?: () => void };
+                  options?: { after?: unknown };
+                };
+              }
+            ).vditor;
+            if (internal) {
+              internal.wysiwyg?.unbindListener?.();
+              if (internal.options) {
+                internal.options.after = undefined;
+              }
+            }
           } catch {
-            // Vditor may not have finished async lute init yet; clean DOM manually below
+            // Vditor may not have finished async lute init yet
           }
         }
-        vditorRef.current = null;
-        if (targetEl) {
-          targetEl.innerHTML = '';
+        if (vditorRef.current === vditorInstance) {
+          vditorRef.current = null;
         }
+        mountEl.remove();
       };
     }, [docId, mode, theme, settings.codeTheme]);
 
@@ -346,14 +556,22 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
     return (
       <div
         id="vditor-wrapper"
-        className={`w-full h-full flex flex-col bg-slate-900 theme-light:bg-white overflow-hidden ${fontClass}`}
-        style={{
-          fontSize: `${settings.fontSize}px`,
-          lineHeight: settings.lineHeight,
-        }}
+        data-sv-active={activeMode === 'sv' ? 'true' : 'false'}
+        data-sv-layout={svLayout}
+        className={`w-full h-full flex flex-col bg-slate-900 theme-light:bg-white overflow-hidden ${fontClass} ${
+          isResizingSv ? 'sv-resizing' : ''
+        }`}
+        style={
+          {
+            fontSize: `${settings.fontSize}px`,
+            lineHeight: settings.lineHeight,
+            '--sv-left-ratio': `${svRatio}%`,
+          } as React.CSSProperties
+        }
       >
         {/* Explicit relative container guarantees non-zero height for Vditor inside flex */}
         <div
+          ref={stageRef}
           className={`flex-1 min-h-0 relative w-full ${
             settings.fullWidth ? 'max-w-none' : 'max-w-4xl mx-auto'
           }`}
@@ -368,6 +586,112 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
             id="vditor-container"
             className="absolute inset-0 w-full h-full"
           />
+
+          {/* StackEdit-style Split-View middle bar (仅左 / 双栏 / 仅右 + 可拖动分界条) */}
+          {activeMode === 'sv' && (
+            <div
+              id="sv-middle-bar"
+              className={`sv-middle-bar ${
+                svLayout === 'both'
+                  ? 'sv-middle-bar--both'
+                  : svLayout === 'editor'
+                  ? 'sv-middle-bar--editor'
+                  : 'sv-middle-bar--preview'
+              }`}
+              style={{
+                top: `${svBarTop}px`,
+                ...(svLayout === 'both' ? { left: `${svRatio}%` } : {}),
+              }}
+              onPointerDown={svLayout === 'both' ? handleDividerPointerDown : undefined}
+              onDoubleClick={() => {
+                if (svLayout === 'both') updateSvRatio(50);
+              }}
+              title={svLayout === 'both' ? '左右拖动调整比例，双击重置为 50/50' : undefined}
+            >
+              {svLayout === 'both' && (
+                <div className="sv-middle-pill">
+                  <button
+                    type="button"
+                    className="sv-middle-btn"
+                    title="仅显示左侧编辑区"
+                    aria-label="仅显示左侧编辑区"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      updateSvLayout('editor');
+                    }}
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                  <div
+                    className="sv-middle-grip"
+                    title="拖动调整左右宽度，双击复位"
+                  >
+                    <GripVertical className="w-3.5 h-3.5" />
+                  </div>
+                  <button
+                    type="button"
+                    className="sv-middle-btn"
+                    title="仅显示右侧预览区"
+                    aria-label="仅显示右侧预览区"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      updateSvLayout('preview');
+                    }}
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {svLayout === 'editor' && (
+                <div className="sv-middle-docked-group">
+                  <button
+                    type="button"
+                    className="sv-middle-btn"
+                    title="仅右：切换到预览"
+                    aria-label="仅右：切换到预览"
+                    onClick={() => updateSvLayout('preview')}
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    className="sv-middle-btn"
+                    title="展开双栏分屏"
+                    aria-label="展开双栏分屏"
+                    onClick={() => updateSvLayout('both')}
+                  >
+                    <Columns2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {svLayout === 'preview' && (
+                <div className="sv-middle-docked-group">
+                  <button
+                    type="button"
+                    className="sv-middle-btn"
+                    title="仅左：返回编辑"
+                    aria-label="仅左：返回编辑"
+                    onClick={() => updateSvLayout('editor')}
+                  >
+                    <PenLine className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    className="sv-middle-btn"
+                    title="展开双栏分屏"
+                    aria-label="展开双栏分屏"
+                    onClick={() => updateSvLayout('both')}
+                  >
+                    <Columns2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     );
