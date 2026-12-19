@@ -1698,15 +1698,37 @@ export default function App() {
     setActiveDocId('doc-welcome');
   };
 
+  const restoreMainUiShell = useCallback((clearHighlight = true) => {
+    if (clearHighlight) {
+      editorRef.current?.clearJumpHighlight();
+    }
+    editorRef.current?.resetShellScroll();
+    if (typeof window !== 'undefined' && (window.scrollX !== 0 || window.scrollY !== 0)) {
+      window.scrollTo(0, 0);
+    }
+    const shell = document.getElementById('stackedit-app');
+    if (shell) {
+      if (shell.scrollTop !== 0) shell.scrollTop = 0;
+      if (shell.scrollLeft !== 0) shell.scrollLeft = 0;
+    }
+    const ws = document.getElementById('editor-workspace');
+    if (ws) {
+      if (ws.scrollTop !== 0) ws.scrollTop = 0;
+      if (ws.scrollLeft !== 0) ws.scrollLeft = 0;
+    }
+  }, []);
+
   const handleScrollToHeading = (heading: TOCHeading) => {
     if (editorRef.current) {
       editorRef.current.scrollToHeading(heading);
     }
+    restoreMainUiShell(false);
   };
 
   const handleJumpToDocHeading = (docId: string, heading: TOCHeading) => {
     if (docId === currentDoc?.id) {
       editorRef.current?.scrollToHeading(heading);
+      restoreMainUiShell(false);
     } else {
       pendingScrollHeadingRef.current = { docId, heading };
       setActiveDocId(docId);
@@ -1753,21 +1775,40 @@ export default function App() {
     [currentDoc, showImportToast]
   );
 
-  const handlePeekEditorFromAgent = useCallback((target: AgentPeekTarget) => {
-    setAgentPeekState({
-      label: target.label,
-      errorCount: target.errorCount ?? 0,
-    });
-    setIsAgentModalOpen(false);
-    if (target.line || target.snippet) {
-      window.setTimeout(() => {
-        editorRef.current?.scrollToLineOrSnippet({
-          line: target.line,
-          snippet: target.snippet,
-        });
-      }, 60);
-    }
-  }, []);
+  const handlePeekEditorFromAgent = useCallback(
+    (target: AgentPeekTarget) => {
+      setAgentPeekState({
+        label: target.label,
+        errorCount: target.errorCount ?? 0,
+      });
+      setIsAgentModalOpen(false);
+      restoreMainUiShell(false);
+      if (target.line || target.snippet) {
+        window.setTimeout(() => {
+          editorRef.current?.scrollToLineOrSnippet({
+            line: target.line,
+            snippet: target.snippet,
+          });
+          restoreMainUiShell(false);
+        }, 60);
+      }
+    },
+    [restoreMainUiShell]
+  );
+
+  // Closing the floating peek bar restores the main interface only (does NOT reopen Agent modal)
+  const handleDismissAgentPeek = useCallback(() => {
+    setAgentPeekState(null);
+    restoreMainUiShell(true);
+    window.requestAnimationFrame(() => restoreMainUiShell(false));
+  }, [restoreMainUiShell]);
+
+  // Clicking "返回 Agent" restores the main interface AND reopens the Agent modal
+  const handleReturnToAgent = useCallback(() => {
+    setAgentPeekState(null);
+    restoreMainUiShell(true);
+    setIsAgentModalOpen(true);
+  }, [restoreMainUiShell]);
 
   return (
     <div
@@ -1979,7 +2020,11 @@ export default function App() {
 
       <AgentReplaceModal
         isOpen={isAgentModalOpen}
-        onClose={() => setIsAgentModalOpen(false)}
+        onClose={() => {
+          setIsAgentModalOpen(false);
+          setAgentPeekState(null);
+          restoreMainUiShell(true);
+        }}
         onPeekEditor={handlePeekEditorFromAgent}
         currentDoc={currentDoc}
         onApplyContent={handleApplyAgentContent}
@@ -1996,18 +2041,16 @@ export default function App() {
           </span>
           <button
             type="button"
-            onClick={() => {
-              setAgentPeekState(null);
-              setIsAgentModalOpen(true);
-            }}
+            onClick={handleReturnToAgent}
             className="px-2.5 py-1 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-medium whitespace-nowrap shrink-0 transition-colors tabular-nums"
           >
             返回 Agent{agentPeekState.errorCount > 0 ? ` (${agentPeekState.errorCount})` : ''}
           </button>
           <button
             type="button"
-            onClick={() => setAgentPeekState(null)}
-            aria-label="收起返回条"
+            onClick={handleDismissAgentPeek}
+            aria-label="关闭返回条并还原主界面"
+            title="还原主界面"
             className="p-1 rounded-lg text-slate-400 hover:text-slate-100 theme-light:hover:text-slate-900 shrink-0"
           >
             ×

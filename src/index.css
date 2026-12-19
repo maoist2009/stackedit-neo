@@ -19,6 +19,16 @@
     --app-text-muted: #64748b;
     --app-accent: #0284c7;
   }
+
+  /* Keep the app shell pinned so jump/focus scrolling can never push header or sidebars off-screen */
+  html,
+  body,
+  #root,
+  #stackedit-app,
+  #editor-workspace {
+    overflow: hidden;
+    overflow: clip;
+  }
 }
 
 /* Custom modern scrollbars */
