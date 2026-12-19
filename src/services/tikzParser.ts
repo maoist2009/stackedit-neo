@@ -15,7 +15,7 @@ export function initTikzEngine(): void {
   if (initialized || typeof window === 'undefined') return;
   initialized = true;
   configureTikzJax({
-    pgfplotsDumpUrl: `${window.location.origin}/tikzjax/core-pgfplots.dump.gz`,
+    pgfplotsDumpUrl: `${window.location.origin}/tikzjax/core-pgfplots.dump`,
     heavyTimeoutMs: 120000,
     enableStandbyPrewarm: true,
     enableSyntaxPrecheck: true,

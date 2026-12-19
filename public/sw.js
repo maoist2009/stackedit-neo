@@ -32,7 +32,7 @@ function isDevOrApiRequest(url) {
 }
 
 function isAssetExpectingNonHtml(path) {
-  return /\.(js|mjs|css|woff2?|ttf|eot|svg|png|jpg|jpeg|webp|wasm|gz|json|webmanifest)$/i.test(
+  return /\.(js|mjs|css|woff2?|ttf|eot|svg|png|jpg|jpeg|webp|wasm|gz|dump|json|webmanifest)$/i.test(
     path
   );
 }

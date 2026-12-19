@@ -228,7 +228,7 @@ if __name__ == "__main__":
     updatedAt: Date.now() - 1000 * 60 * 15,
     content: `# TikZ & PGFPlots 客户端 WASM 渲染 🎨
 
-本编辑器已集成 **TikZJax WebAssembly** 引擎与预编译的 \`core-pgfplots.dump.gz\` 快照，支持在纯浏览器中离线编译 \`\`\`tikz\`\`\` 与 \`\`\`latex tikz\`\`\` 代码块为高清矢量 SVG（支持中文标签与便携式字体导出）。
+本编辑器已集成 **TikZJax WebAssembly** 引擎与预编译的 \`core-pgfplots.dump\` 快照，支持在纯浏览器中离线编译 \`\`\`tikz\`\`\` 与 \`\`\`latex tikz\`\`\` 代码块为高清矢量 SVG（支持中文标签与便携式字体导出）。
 
 ## 1. 基础几何与坐标系
 
