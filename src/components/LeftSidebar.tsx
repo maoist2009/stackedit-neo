@@ -47,6 +47,7 @@ interface LeftSidebarProps {
   onTrashDoc: (id: string) => void;
   onRestoreDoc: (id: string) => void;
   onPermanentDeleteDoc: (id: string) => void;
+  onEmptyTrash?: () => void;
   onImportFiles: (files: FileList) => void;
   onOpenMasterToc: (scopeId: string) => void;
   onDownloadFolderZip: (scopeId: string) => void;
@@ -84,6 +85,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onTrashDoc,
   onRestoreDoc,
   onPermanentDeleteDoc,
+  onEmptyTrash,
   onImportFiles,
   onOpenMasterToc,
   onDownloadFolderZip,
@@ -111,6 +113,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const [newSnapshotNote, setNewSnapshotNote] = useState('');
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
   const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
+  const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const longPressTimerRef = useRef<number | null>(null);
@@ -121,6 +124,10 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
   const activeDocs = useMemo(() => docs.filter((d) => !d.trashed), [docs]);
   const trashedDocs = useMemo(() => docs.filter((d) => d.trashed), [docs]);
+  const trashedPendingRemoteDeleteCount = useMemo(
+    () => trashedDocs.filter((d) => Boolean(d.githubSync)).length,
+    [trashedDocs]
+  );
   const starredDocs = useMemo(() => activeDocs.filter((d) => d.starred), [activeDocs]);
 
   const folderById = useMemo(() => {
@@ -624,13 +631,13 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     <>
       {/* Mobile Backdrop */}
       <div
-        className="fixed inset-0 bg-black/40 z-20 md:hidden backdrop-blur-[1px]"
+        className="absolute inset-0 bg-black/40 z-20 md:hidden backdrop-blur-[1px]"
         onClick={onClose}
       />
 
       <aside
         id="left-sidebar"
-        className="fixed md:relative top-14 md:top-0 left-0 bottom-0 z-20 w-72 md:w-64 bg-slate-950 theme-light:bg-slate-50 border-r border-slate-800/90 theme-light:border-slate-200 flex flex-col select-none h-[calc(100vh-3.5rem)] md:h-auto overflow-hidden shrink-0"
+        className="absolute md:relative inset-y-0 left-0 z-20 w-72 md:w-64 bg-slate-950 theme-light:bg-slate-50 border-r border-slate-800/90 theme-light:border-slate-200 flex flex-col select-none min-h-0 overflow-hidden shrink-0"
       >
         {/* Explorer View */}
         {activeView === 'files' && (
@@ -980,13 +987,43 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                         </button>
                       </div>
                     )}
+
+                    {/* Pinned Trash folder entry inside the tree */}
+                    <div className="mt-2 pt-1.5 border-t border-slate-800/60 theme-light:border-slate-200/80">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmEmptyTrash(false);
+                          setActiveView('trash');
+                        }}
+                        className="w-full h-8 px-3 flex items-center justify-between gap-2 text-xs text-slate-400 theme-light:text-slate-600 hover:text-slate-100 theme-light:hover:text-slate-900 hover:bg-slate-800/50 theme-light:hover:bg-slate-100 transition-colors"
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <Trash2 className="w-3.5 h-3.5 shrink-0 text-slate-500" />
+                          <span className="truncate">回收站</span>
+                        </span>
+                        <span className="flex items-center gap-1.5 shrink-0">
+                          {trashedPendingRemoteDeleteCount > 0 && (
+                            <span
+                              className="px-1 py-0.2 rounded bg-rose-500/15 text-rose-400 theme-light:text-rose-700 text-[10px]"
+                              title="有已同步文档移入回收站，下次 Commit 将同步从 Git 删除"
+                            >
+                              待删远程 {trashedPendingRemoteDeleteCount}
+                            </span>
+                          )}
+                          <span className="text-[11px] tabular-nums text-slate-500">
+                            {trashedDocs.length}
+                          </span>
+                        </span>
+                      </button>
+                    </div>
                   </div>
                 </>
               )}
             </div>
 
             {/* Clean StackEdit-style Bottom Explorer Footer */}
-            <div className="border-t border-slate-800/90 theme-light:border-slate-200 px-1.5 py-1 flex items-center justify-between gap-1 shrink-0 bg-slate-950 theme-light:bg-slate-50">
+            <div className="border-t border-slate-800/90 theme-light:border-slate-200 px-1.5 pt-1 pb-[max(0.25rem,env(safe-area-inset-bottom))] flex items-center justify-between gap-1 shrink-0 bg-slate-950 theme-light:bg-slate-50">
               <button
                 id="tab-snapshots"
                 type="button"
@@ -1073,7 +1110,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               </button>
             </form>
 
-            <div className="flex-1 overflow-y-auto divide-y divide-slate-800/70 theme-light:divide-slate-200">
+            <div className="flex-1 overflow-y-auto pb-[max(0.5rem,env(safe-area-inset-bottom))] divide-y divide-slate-800/70 theme-light:divide-slate-200">
               {snapshots.length === 0 ? (
                 <div className="text-center py-12 px-4 text-slate-500 text-xs">
                   当前文档暂无快照记录
@@ -1123,21 +1160,51 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             <div className="h-11 px-2 border-b border-slate-800/90 theme-light:border-slate-200 flex items-center justify-between gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => setActiveView('files')}
+                onClick={() => {
+                  setConfirmEmptyTrash(false);
+                  setActiveView('files');
+                }}
                 className="flex items-center gap-1 px-1.5 py-1 rounded text-xs text-slate-300 theme-light:text-slate-700 hover:bg-slate-800 theme-light:hover:bg-slate-200/70 transition-colors whitespace-nowrap"
               >
                 <ChevronLeft className="w-4 h-4" />
                 <span>返回文件</span>
               </button>
               <span className="text-[12px] font-semibold text-slate-200 theme-light:text-slate-800 whitespace-nowrap">
-                回收站
+                回收站 ({trashedDocs.length})
               </span>
-              <span className="text-[11px] tabular-nums text-slate-500 pr-1.5">
-                {trashedDocs.length}
-              </span>
+              {onEmptyTrash && trashedDocs.length > 0 ? (
+                confirmEmptyTrash ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmEmptyTrash(false);
+                      onEmptyTrash();
+                    }}
+                    className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium whitespace-nowrap"
+                  >
+                    确认清空
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmEmptyTrash(true)}
+                    className="px-2 py-1 rounded text-rose-400 theme-light:text-rose-600 hover:bg-rose-500/10 text-[11px] whitespace-nowrap"
+                  >
+                    清空
+                  </button>
+                )
+              ) : (
+                <span className="w-8" />
+              )}
             </div>
 
-            <div className="flex-1 overflow-y-auto divide-y divide-slate-800/70 theme-light:divide-slate-200">
+            {trashedPendingRemoteDeleteCount > 0 && (
+              <div className="px-3 py-2 bg-rose-500/10 border-b border-rose-500/25 text-[11px] text-rose-300 theme-light:text-rose-800 leading-relaxed shrink-0">
+                有 {trashedPendingRemoteDeleteCount} 篇已同步文档待从 Git 远程删除；执行「Commit 整棵树」后生效，点「恢复」可撤回删除。
+              </div>
+            )}
+
+            <div className="flex-1 overflow-y-auto pb-[max(0.5rem,env(safe-area-inset-bottom))] divide-y divide-slate-800/70 theme-light:divide-slate-200">
               {trashedDocs.length === 0 ? (
                 <div className="text-center py-12 px-4 text-slate-500 text-xs">
                   回收站为空
@@ -1146,11 +1213,23 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 trashedDocs.map((doc) => (
                   <div
                     key={doc.id}
-                    className="px-3 py-2.5 hover:bg-slate-900/60 theme-light:hover:bg-slate-100/80 transition-colors space-y-2"
+                    className="px-3 py-2.5 hover:bg-slate-900/60 theme-light:hover:bg-slate-100/80 transition-colors space-y-1.5"
                   >
-                    <div className="text-xs font-medium text-slate-200 theme-light:text-slate-800 truncate">
-                      {doc.title}
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-xs font-medium text-slate-200 theme-light:text-slate-800 truncate">
+                        {doc.title}
+                      </div>
+                      {doc.githubSync && (
+                        <span className="px-1.5 py-0.2 rounded bg-rose-500/15 text-rose-400 theme-light:text-rose-700 text-[10px] shrink-0">
+                          待删远程
+                        </span>
+                      )}
                     </div>
+                    {doc.githubSync && (
+                      <div className="text-[10px] font-mono text-slate-500 truncate">
+                        {doc.githubSync.path}
+                      </div>
+                    )}
                     <div className="flex items-center gap-3 text-[11px]">
                       <button
                         type="button"

@@ -110,6 +110,20 @@ export interface GitHubTreeFile {
   size: number;
 }
 
+export interface PendingRemoteDelete {
+  id: string;
+  title: string;
+  owner: string;
+  repo: string;
+  branch: string;
+  path: string;
+  lastSyncedSha: string;
+  lastSyncedContent: string;
+  provider?: GitProviderType;
+  apiBase?: string;
+  deletedAt: number;
+}
+
 export interface SyncConflictInfo {
   docId: string;
   docTitle: string;
@@ -122,7 +136,14 @@ export interface SyncConflictInfo {
   remoteContent: string;
   remoteSha: string;
   htmlUrl?: string;
-  reason?: 'diverged' | 'new_file_collision' | 'move_source_changed' | 'move_dest_collision';
+  reason?:
+    | 'diverged'
+    | 'new_file_collision'
+    | 'move_source_changed'
+    | 'move_dest_collision'
+    | 'remote_modified_local_deleted'
+    | 'remote_deleted_local_modified';
   oldPath?: string;
   oldSha?: string;
+  tombstoneId?: string;
 }

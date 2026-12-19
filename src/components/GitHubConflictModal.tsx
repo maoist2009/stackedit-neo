@@ -46,6 +46,8 @@ const REASON_LABELS: Record<NonNullable<SyncConflictInfo['reason']>, string> = {
   new_file_collision: '新建文档路径在远程仓库中已存在且内容不同',
   move_source_changed: '移动前的远程源文件已被其他端修改',
   move_dest_collision: '移动目标路径在远程仓库中已存在不同文件',
+  remote_modified_local_deleted: '本地已删除此文档，但远程仓库已发生更新',
+  remote_deleted_local_modified: '远程仓库已删除此文档，但本地仍有未推送修改',
 };
 
 export const GitHubConflictModal: React.FC<GitHubConflictModalProps> = ({
@@ -771,65 +773,111 @@ export const GitHubConflictModal: React.FC<GitHubConflictModalProps> = ({
               </button>
             )}
 
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() => void runAction(onKeepBothAsCopy)}
-              className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-slate-200 theme-light:text-slate-800 text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
-            >
-              <CopyPlus className="w-3.5 h-3.5 text-sky-400 theme-light:text-sky-600" />
-              <span>另存副本保留双方</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() => void runAction(onAcceptRemoteKeepLocalSnapshot)}
-              className="px-3 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-400 theme-light:text-emerald-700 text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
-            >
-              <ArrowDownToLine className="w-3.5 h-3.5" />
-              <span>采用远程版</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() => void runAction(onKeepLocalOverwriteRemote)}
-              className="px-3 py-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 theme-light:text-amber-800 text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
-            >
-              <ArrowUpFromLine className="w-3.5 h-3.5" />
-              <span>用本地覆盖远程</span>
-            </button>
-
-            {viewMode === 'manual' ? (
-              <button
-                type="button"
-                disabled={submitting || markers.total > 0}
-                onClick={() => void runAction(() => onApplyManualMerge(manualText))}
-                title={markers.total > 0 ? '请先清理所有冲突标记再提交' : undefined}
-                className="px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-45"
-              >
-                <Edit3 className="w-3.5 h-3.5" />
-                <span>
-                  {markers.total > 0 ? `请先清理 ${markers.total} 处标记` : '应用手改并 Commit'}
-                </span>
-              </button>
+            {conflict.reason === 'remote_modified_local_deleted' ? (
+              <>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void runAction(onAcceptRemoteKeepLocalSnapshot)}
+                  className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>保留远程并恢复文档</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void runAction(onKeepLocalOverwriteRemote)}
+                  className="px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  <ArrowUpFromLine className="w-3.5 h-3.5" />
+                  <span>确认删除远程文件</span>
+                </button>
+              </>
+            ) : conflict.reason === 'remote_deleted_local_modified' ? (
+              <>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void runAction(onAcceptRemoteKeepLocalSnapshot)}
+                  className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-rose-400 theme-light:text-rose-700 text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  <ArrowDownToLine className="w-3.5 h-3.5" />
+                  <span>接受远程删除（移入回收站）</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void runAction(onKeepLocalOverwriteRemote)}
+                  className="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  <ArrowUpFromLine className="w-3.5 h-3.5" />
+                  <span>保留本地并重建远程文件</span>
+                </button>
+              </>
             ) : (
-              <button
-                type="button"
-                disabled={submitting || !allHunksResolved}
-                onClick={() => void runAction(() => onApplyManualMerge(assembleHunksText()))}
-                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-45"
-              >
-                <GitMerge className="w-3.5 h-3.5" />
-                <span>
-                  {conflictHunks.length === 0
-                    ? '应用自动合并并 Commit'
-                    : allHunksResolved
-                      ? '应用逐块合并并 Commit'
-                      : `待裁决 (${resolvedCount}/${conflictHunks.length})`}
-                </span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void runAction(onKeepBothAsCopy)}
+                  className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-slate-200 theme-light:text-slate-800 text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  <CopyPlus className="w-3.5 h-3.5 text-sky-400 theme-light:text-sky-600" />
+                  <span>另存副本保留双方</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void runAction(onAcceptRemoteKeepLocalSnapshot)}
+                  className="px-3 py-2 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-400 theme-light:text-emerald-700 text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  <ArrowDownToLine className="w-3.5 h-3.5" />
+                  <span>采用远程版</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void runAction(onKeepLocalOverwriteRemote)}
+                  className="px-3 py-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 theme-light:text-amber-800 text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  <ArrowUpFromLine className="w-3.5 h-3.5" />
+                  <span>用本地覆盖远程</span>
+                </button>
+
+                {viewMode === 'manual' ? (
+                  <button
+                    type="button"
+                    disabled={submitting || markers.total > 0}
+                    onClick={() => void runAction(() => onApplyManualMerge(manualText))}
+                    title={markers.total > 0 ? '请先清理所有冲突标记再提交' : undefined}
+                    className="px-4 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-45"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    <span>
+                      {markers.total > 0 ? `请先清理 ${markers.total} 处标记` : '应用手改并 Commit'}
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={submitting || !allHunksResolved}
+                    onClick={() => void runAction(() => onApplyManualMerge(assembleHunksText()))}
+                    className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-45"
+                  >
+                    <GitMerge className="w-3.5 h-3.5" />
+                    <span>
+                      {conflictHunks.length === 0
+                        ? '应用自动合并并 Commit'
+                        : allHunksResolved
+                          ? '应用逐块合并并 Commit'
+                          : `待裁决 (${resolvedCount}/${conflictHunks.length})`}
+                    </span>
+                  </button>
+                )}
+              </>
             )}
           </div>
         </div>

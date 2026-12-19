@@ -108,7 +108,7 @@ export const Header: React.FC<HeaderProps> = ({
   return (
     <header
       id="app-header"
-      className="h-14 bg-slate-900/95 dark:bg-slate-900/95 theme-light:bg-white border-b border-slate-800 dark:border-slate-800 theme-light:border-slate-200 px-3 flex items-center justify-between select-none z-30 transition-colors shadow-sm"
+      className="min-h-14 pt-[env(safe-area-inset-top)] bg-slate-900/95 dark:bg-slate-900/95 theme-light:bg-white border-b border-slate-800 dark:border-slate-800 theme-light:border-slate-200 px-3 flex items-center justify-between select-none z-30 shrink-0 transition-colors shadow-sm"
     >
       {/* Left section: Sidebar toggle & Title */}
       <div className="flex items-center gap-2.5 min-w-0 flex-1">

@@ -7,6 +7,7 @@ import {
   GitHubUser,
   GitProviderType,
   GitSyncPreferences,
+  PendingRemoteDelete,
 } from '../types';
 
 const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
@@ -16,6 +17,50 @@ const AUTH_MODE_KEY = 'stackedit_github_auth_mode_v1';
 const PROVIDER_STORAGE_KEY = 'stackedit_git_provider_v1';
 const SERVER_URL_STORAGE_KEY = 'stackedit_git_server_url_v1';
 const SYNC_PREFS_STORAGE_KEY = 'stackedit_git_sync_prefs_v1';
+const PENDING_DELETES_STORAGE_KEY = 'stackedit_git_pending_deletes_v1';
+
+export function getPendingRemoteDeletes(): PendingRemoteDelete[] {
+  try {
+    const raw = localStorage.getItem(PENDING_DELETES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as PendingRemoteDelete[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function savePendingRemoteDeletes(list: PendingRemoteDelete[]): void {
+  try {
+    localStorage.setItem(PENDING_DELETES_STORAGE_KEY, JSON.stringify(list));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function addPendingRemoteDelete(item: Omit<PendingRemoteDelete, 'id' | 'deletedAt'>): PendingRemoteDelete[] {
+  const list = getPendingRemoteDeletes();
+  const key = `${item.owner}/${item.repo}::${item.branch}::${item.path}`.toLowerCase();
+  const filtered = list.filter(
+    (x) => `${x.owner}/${x.repo}::${x.branch}::${x.path}`.toLowerCase() !== key
+  );
+  const next: PendingRemoteDelete[] = [
+    {
+      ...item,
+      id: 'del-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
+      deletedAt: Date.now(),
+    },
+    ...filtered,
+  ];
+  savePendingRemoteDeletes(next);
+  return next;
+}
+
+export function removePendingRemoteDelete(id: string): PendingRemoteDelete[] {
+  const next = getPendingRemoteDeletes().filter((x) => x.id !== id);
+  savePendingRemoteDeletes(next);
+  return next;
+}
 
 export type GitHubAuthMode = 'oauth' | 'pat';
 
@@ -1277,6 +1322,8 @@ export interface PendingCommitDocItem {
   oldPath?: string;
   isUnbound: boolean;
   isPathMoved: boolean;
+  isDeleted?: boolean;
+  tombstoneId?: string;
 }
 
 function deduplicateTreePath(candidate: string, usedLower: Set<string>): string {
@@ -1456,7 +1503,89 @@ export function getPendingCommitDocs(
     }
   }
 
-  return [...fixedPending, ...movedPending, ...unboundPending];
+  // Pending remote deletions: trashed synced docs + permanent-delete tombstones
+  const deletedPending: PendingCommitDocItem[] = [];
+  const seenDeleteKeys = new Set<string>();
+
+  const trashedSyncedDocs = docs.filter(
+    (d) =>
+      d.trashed &&
+      d.githubSync &&
+      (!d.githubSync.apiBase || d.githubSync.apiBase === activeApiBase)
+  );
+  for (const doc of trashedSyncedDocs) {
+    const sync = doc.githubSync!;
+    const cleanPath = normalizeRepoFilePath(sync.path);
+    const delKey = `${sync.owner}/${sync.repo}::${sync.branch}::${cleanPath}`.toLowerCase();
+    // Skip if an active doc already occupies this exact path in the same repo/branch
+    const occupiedByActive = boundActive.some(
+      (a) =>
+        a.githubSync!.owner.toLowerCase() === sync.owner.toLowerCase() &&
+        a.githubSync!.repo.toLowerCase() === sync.repo.toLowerCase() &&
+        a.githubSync!.branch === sync.branch &&
+        normalizeRepoFilePath(a.githubSync!.path).toLowerCase() === cleanPath.toLowerCase()
+    );
+    if (occupiedByActive || seenDeleteKeys.has(delKey)) continue;
+    seenDeleteKeys.add(delKey);
+    deletedPending.push({
+      doc,
+      owner: sync.owner,
+      repo: sync.repo,
+      branch: sync.branch,
+      path: cleanPath,
+      isUnbound: false,
+      isPathMoved: false,
+      isDeleted: true,
+    });
+  }
+
+  const tombstones = getPendingRemoteDeletes().filter(
+    (t) => !t.apiBase || t.apiBase === activeApiBase
+  );
+  for (const t of tombstones) {
+    const cleanPath = normalizeRepoFilePath(t.path);
+    const delKey = `${t.owner}/${t.repo}::${t.branch}::${cleanPath}`.toLowerCase();
+    const occupiedByActive = boundActive.some(
+      (a) =>
+        a.githubSync!.owner.toLowerCase() === t.owner.toLowerCase() &&
+        a.githubSync!.repo.toLowerCase() === t.repo.toLowerCase() &&
+        a.githubSync!.branch === t.branch &&
+        normalizeRepoFilePath(a.githubSync!.path).toLowerCase() === cleanPath.toLowerCase()
+    );
+    if (occupiedByActive || seenDeleteKeys.has(delKey)) continue;
+    seenDeleteKeys.add(delKey);
+    deletedPending.push({
+      doc: {
+        id: `tombstone:${t.id}`,
+        title: t.title,
+        content: t.lastSyncedContent,
+        createdAt: t.deletedAt,
+        updatedAt: t.deletedAt,
+        trashed: true,
+        githubSync: {
+          owner: t.owner,
+          repo: t.repo,
+          branch: t.branch,
+          path: cleanPath,
+          lastSyncedSha: t.lastSyncedSha,
+          lastSyncedContent: t.lastSyncedContent,
+          lastSyncedAt: t.deletedAt,
+          provider: t.provider,
+          apiBase: t.apiBase,
+        },
+      },
+      owner: t.owner,
+      repo: t.repo,
+      branch: t.branch,
+      path: cleanPath,
+      isUnbound: false,
+      isPathMoved: false,
+      isDeleted: true,
+      tombstoneId: t.id,
+    });
+  }
+
+  return [...fixedPending, ...movedPending, ...unboundPending, ...deletedPending];
 }
 
 export interface WorkspaceTreeCommitConflict {
@@ -1468,13 +1597,28 @@ export interface WorkspaceTreeCommitConflict {
   remoteSha: string;
   remoteContent: string;
   htmlUrl?: string;
-  reason?: 'diverged' | 'new_file_collision' | 'move_source_changed' | 'move_dest_collision';
+  reason?:
+    | 'diverged'
+    | 'new_file_collision'
+    | 'move_source_changed'
+    | 'move_dest_collision'
+    | 'remote_modified_local_deleted'
+    | 'remote_deleted_local_modified';
   oldPath?: string;
   oldSha?: string;
+  tombstoneId?: string;
 }
 
 export interface WorkspaceTreeCommitResult {
   committed: Array<{ docId: string; githubSync: GitHubSyncMeta }>;
+  deleted: Array<{
+    docId?: string;
+    tombstoneId?: string;
+    owner: string;
+    repo: string;
+    branch: string;
+    path: string;
+  }>;
   conflicts: WorkspaceTreeCommitConflict[];
   errors: Array<{ docId?: string; docTitle?: string; path?: string; message: string }>;
   upToDateCount: number;
@@ -1515,6 +1659,7 @@ export async function commitWorkspaceTreeChanges(params: {
 
   const result: WorkspaceTreeCommitResult = {
     committed: [],
+    deleted: [],
     conflicts: [],
     errors: [],
     upToDateCount: 0,
@@ -1544,6 +1689,66 @@ export async function commitWorkspaceTreeChanges(params: {
     if (cfg.provider === 'gitea') {
       for (const item of items) {
         try {
+          if (item.isDeleted) {
+            const remoteDel = await fetchGitHubFile(params.token, owner, repo, item.path, branch);
+            if (!remoteDel) {
+              result.deleted.push({
+                docId: item.tombstoneId ? undefined : item.doc.id,
+                tombstoneId: item.tombstoneId,
+                owner,
+                repo,
+                branch,
+                path: item.path,
+              });
+              continue;
+            }
+            if (
+              item.doc.githubSync &&
+              remoteDel.sha !== item.doc.githubSync.lastSyncedSha &&
+              remoteDel.content !== item.doc.githubSync.lastSyncedContent
+            ) {
+              result.conflicts.push({
+                doc: item.doc,
+                owner,
+                repo,
+                branch,
+                path: item.path,
+                remoteSha: remoteDel.sha,
+                remoteContent: remoteDel.content,
+                htmlUrl: remoteDel.html_url,
+                reason: 'remote_modified_local_deleted',
+                tombstoneId: item.tombstoneId,
+              });
+              continue;
+            }
+            const delResp = await githubApiFetch(
+              params.token,
+              `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodeGitHubPath(item.path)}`,
+              {
+                method: 'DELETE',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  message: commitMsg,
+                  sha: remoteDel.sha,
+                  branch,
+                }),
+              }
+            );
+            if (!delResp.ok) {
+              const errData = await parseJsonSafe<{ message?: string }>(delResp);
+              throw new Error(errData?.message || `删除远程文件 ${item.path} 失败`);
+            }
+            result.deleted.push({
+              docId: item.tombstoneId ? undefined : item.doc.id,
+              tombstoneId: item.tombstoneId,
+              owner,
+              repo,
+              branch,
+              path: item.path,
+            });
+            continue;
+          }
+
           if (item.isPathMoved && item.oldPath) {
             const oldRemote = await fetchGitHubFile(
               params.token,
@@ -1946,6 +2151,11 @@ export async function commitWorkspaceTreeChanges(params: {
       content: string;
       customPath?: boolean;
     }> = [];
+    const preparedDeletes: Array<{
+      docId?: string;
+      tombstoneId?: string;
+      path: string;
+    }> = [];
     // Track which paths are genuinely moving out AND passed source checks so chain moves
     // can never silently overwrite a destination whose outgoing move was blocked by a conflict.
     const confirmedMoves: Array<{
@@ -1957,6 +2167,58 @@ export async function commitWorkspaceTreeChanges(params: {
 
     for (const item of items) {
       try {
+        if (item.isDeleted) {
+          const remoteEntry = entryByPath.get(item.path);
+          if (!remoteEntry?.sha) {
+            // Already deleted on remote -> cleanly clear pending state
+            result.deleted.push({
+              docId: item.tombstoneId ? undefined : item.doc.id,
+              tombstoneId: item.tombstoneId,
+              owner,
+              repo,
+              branch,
+              path: item.path,
+            });
+            continue;
+          }
+          if (
+            item.doc.githubSync &&
+            remoteEntry.sha !== item.doc.githubSync.lastSyncedSha
+          ) {
+            const remoteFile = await fetchGitHubFile(params.token, owner, repo, item.path, branch);
+            if (
+              remoteFile &&
+              remoteFile.content !== item.doc.githubSync.lastSyncedContent
+            ) {
+              result.conflicts.push({
+                doc: item.doc,
+                owner,
+                repo,
+                branch,
+                path: item.path,
+                remoteSha: remoteFile.sha,
+                remoteContent: remoteFile.content,
+                htmlUrl: remoteFile.html_url,
+                reason: 'remote_modified_local_deleted',
+                tombstoneId: item.tombstoneId,
+              });
+              continue;
+            }
+          }
+          treeUpdates.push({
+            path: item.path,
+            mode: remoteEntry.mode || '100644',
+            type: 'blob',
+            sha: null,
+          });
+          preparedDeletes.push({
+            docId: item.tombstoneId ? undefined : item.doc.id,
+            tombstoneId: item.tombstoneId,
+            path: item.path,
+          });
+          continue;
+        }
+
         const isCustom =
           Boolean(params.customPathByDocId?.[item.doc.id]) || Boolean(item.doc.githubSync?.customPath);
         if (item.isPathMoved && item.oldPath) {
@@ -2269,6 +2531,16 @@ export async function commitWorkspaceTreeChanges(params: {
             },
           });
         }
+        for (const pd of preparedDeletes) {
+          result.deleted.push({
+            docId: pd.docId,
+            tombstoneId: pd.tombstoneId,
+            owner,
+            repo,
+            branch,
+            path: pd.path,
+          });
+        }
       } catch (err) {
         result.errors.push({
           path: `${owner}/${repo}@${branch}`,
@@ -2295,6 +2567,11 @@ export interface WorkspaceTreePullResult {
     provider: GitProviderType;
     apiBase: string;
   }>;
+  deletedDocs: Array<{
+    docId: string;
+    title: string;
+    path: string;
+  }>;
   conflicts: Array<{
     doc: DocItem;
     owner: string;
@@ -2304,6 +2581,7 @@ export interface WorkspaceTreePullResult {
     remoteSha: string;
     remoteContent: string;
     htmlUrl?: string;
+    reason?: 'diverged' | 'remote_deleted_local_modified';
   }>;
   upToDateCount: number;
 }
@@ -2345,9 +2623,37 @@ export async function pullWorkspaceTreeFromGitHub(params: {
   const out: WorkspaceTreePullResult = {
     updatedDocs: [],
     importedDocs: [],
+    deletedDocs: [],
     conflicts: [],
     upToDateCount: 0,
   };
+
+  const remotePathSet = new Set(remoteFiles.map((rf) => normalizeRepoFilePath(rf.path).toLowerCase()));
+
+  // Detect files that were deleted remotely while still linked locally
+  for (const [lowerPath, localDoc] of boundByPath.entries()) {
+    if (remotePathSet.has(lowerPath)) continue;
+    const sync = localDoc.githubSync!;
+    const localDirty = localDoc.content !== sync.lastSyncedContent;
+    if (localDirty) {
+      out.conflicts.push({
+        doc: localDoc,
+        owner: params.owner,
+        repo: params.repo,
+        branch: params.branch,
+        path: normalizeRepoFilePath(sync.path),
+        remoteSha: '',
+        remoteContent: '',
+        reason: 'remote_deleted_local_modified',
+      });
+    } else {
+      out.deletedDocs.push({
+        docId: localDoc.id,
+        title: localDoc.title,
+        path: normalizeRepoFilePath(sync.path),
+      });
+    }
+  }
 
   for (const rf of remoteFiles) {
     const cleanPath = normalizeRepoFilePath(rf.path);

@@ -91,7 +91,13 @@ interface GitHubSyncModalProps {
     owner: string,
     repo: string,
     branch: string
-  ) => Promise<{ updated: number; imported: number; conflicts: number; upToDate: number }>;
+  ) => Promise<{
+    updated: number;
+    imported: number;
+    deleted?: number;
+    conflicts: number;
+    upToDate: number;
+  }>;
   onTokenChanged: (newToken: string | null) => Promise<void>;
   onLinkAndUpdateDoc: (docId: string, updates: Partial<DocItem>) => void;
   onImportRemoteDoc: (params: {
@@ -108,6 +114,8 @@ interface GitHubSyncModalProps {
   }) => void;
   onSyncDocNow: (doc: DocItem) => Promise<'synced' | 'conflict'>;
   onSyncAllLinked: () => Promise<{ synced: number; conflicts: number; errors: string[] }>;
+  pendingDeletesVersion?: number;
+  onDiscardPendingDelete?: (opts: { docId?: string; tombstoneId?: string; path: string }) => void;
 }
 
 export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
@@ -129,6 +137,8 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   onImportRemoteDoc,
   onSyncDocNow,
   onSyncAllLinked,
+  pendingDeletesVersion,
+  onDiscardPendingDelete,
 }) => {
   const [connecting, setConnecting] = useState(false);
   const [patInput, setPatInput] = useState('');
@@ -365,10 +375,16 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     scopeLabel: string,
     summary: WorkspaceTreeCommitResult
   ) => {
-    if (summary.errors.length > 0 && summary.committed.length > 0) {
+    const deletedCount = summary.deleted?.length || 0;
+    const doneParts: string[] = [];
+    if (summary.committed.length > 0) doneParts.push(`推送 ${summary.committed.length} 篇`);
+    if (deletedCount > 0) doneParts.push(`同步删除 ${deletedCount} 篇`);
+    const doneText = doneParts.join('、');
+
+    if (summary.errors.length > 0 && doneText) {
       setBanner({
         phase: 'partial_error',
-        headline: `${scopeLabel}：已成功 Commit ${summary.committed.length} 篇，但有 ${summary.errors.length} 篇失败`,
+        headline: `${scopeLabel}：已${doneText}，但有 ${summary.errors.length} 篇失败`,
         detail: summary.errors.map((e) => `${e.docTitle || e.path || ''}: ${e.message}`).join('；'),
       });
       return;
@@ -383,26 +399,30 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     if (summary.conflicts.length > 0) {
       setBanner({
         phase: 'partial_conflict',
-        headline:
-          summary.committed.length > 0
-            ? `${scopeLabel}：已提交 ${summary.committed.length} 篇，另有 ${summary.conflicts.length} 篇冲突待裁决`
-            : `${scopeLabel}检测到 ${summary.conflicts.length} 篇冲突`,
+        headline: doneText
+          ? `${scopeLabel}：已${doneText}，另有 ${summary.conflicts.length} 篇冲突待裁决`
+          : `${scopeLabel}检测到 ${summary.conflicts.length} 篇冲突`,
         detail: '请在顶层冲突裁决弹窗中逐块合并或确认保留版本。',
       });
       return;
     }
-    if (summary.committed.length === 0) {
+    if (!doneText) {
       setBanner({
         phase: 'up_to_date',
         headline: `${scopeLabel}：当前内容与远程仓库完全一致，无需重复 Commit。`,
       });
       return;
     }
+    const samplePaths = [
+      ...summary.committed.map((c) => c.githubSync.path),
+      ...(summary.deleted || []).map((d) => `删除 ${d.path}`),
+    ];
     setBanner({
       phase: 'success',
-      headline: `${scopeLabel}成功！已推送 ${summary.committed.length} 篇文档至远程仓库`,
-      detail: summary.committed.map((c) => c.githubSync.path).slice(0, 4).join('、') +
-        (summary.committed.length > 4 ? ` 等 ${summary.committed.length} 个文件` : ''),
+      headline: `${scopeLabel}成功！已${doneText}`,
+      detail:
+        samplePaths.slice(0, 4).join('、') +
+        (samplePaths.length > 4 ? ` 等 ${samplePaths.length} 个文件` : ''),
     });
   };
 
@@ -424,7 +444,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
 
   const initialSyncStats = useMemo(() => {
     if (!selectedRepoFull || !selectedBranch) {
-      return { linkedCount: 0, unpulledCount: 0, unboundLocalCount: 0 };
+      return { linkedCount: 0, unpulledCount: 0, remoteDeletedCount: 0, unboundLocalCount: 0 };
     }
     const targetLower = selectedRepoFull.toLowerCase();
     const activeDocs = docs.filter((d) => !d.trashed);
@@ -445,11 +465,18 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
         linkedPaths.add(d.githubSync.path.replace(/^\/+/, '').toLowerCase());
       }
     }
+    const remotePathSet = new Set(files.map((f) => f.path.replace(/^\/+/, '').toLowerCase()));
     const unpulledCount = files.filter(
       (f) => !linkedPaths.has(f.path.replace(/^\/+/, '').toLowerCase())
     ).length;
-    return { linkedCount, unpulledCount, unboundLocalCount };
-  }, [docs, files, selectedRepoFull, selectedBranch, providerConfig.apiBase]);
+    let remoteDeletedCount = 0;
+    if (!loadingTree && !treeError) {
+      for (const lp of linkedPaths) {
+        if (!remotePathSet.has(lp)) remoteDeletedCount++;
+      }
+    }
+    return { linkedCount, unpulledCount, remoteDeletedCount, unboundLocalCount };
+  }, [docs, files, loadingTree, treeError, selectedRepoFull, selectedBranch, providerConfig.apiBase]);
 
   if (!isOpen) return null;
 
@@ -668,15 +695,16 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     setBanner({ phase: 'idle' });
     try {
       const summary = await onPullWorkspaceTree(owner, repo, branchTarget);
+      const delText = summary.deleted && summary.deleted > 0 ? `，远程已删移入回收站 ${summary.deleted} 篇` : '';
       if (summary.conflicts > 0) {
         setBanner({
           phase: 'partial_conflict',
-          headline: `整棵树拉取完成（新导入 ${summary.imported} 篇，更新 ${summary.updated} 篇），发现 ${summary.conflicts} 篇冲突待裁决`,
+          headline: `整棵树拉取完成（新导入 ${summary.imported} 篇，更新 ${summary.updated} 篇${delText}），发现 ${summary.conflicts} 篇冲突待裁决`,
         });
       } else {
         setBanner({
           phase: 'success',
-          headline: `整棵树拉取完成：新导入 ${summary.imported} 篇，更新 ${summary.updated} 篇，一致 ${summary.upToDate} 篇`,
+          headline: `整棵树拉取完成：新导入 ${summary.imported} 篇，更新 ${summary.updated} 篇${delText}，一致 ${summary.upToDate} 篇`,
         });
       }
       refreshTreeBestEffort(repoTarget, branchTarget);
@@ -897,7 +925,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   };
 
   const pendingCommitDocs = connected
-    ? getPendingCommitDocs(docs, folders, syncPrefs, providerConfig.apiBase)
+    ? (void pendingDeletesVersion, getPendingCommitDocs(docs, folders, syncPrefs, providerConfig.apiBase))
     : [];
   const linkedDocsCount = docs.filter((d) => !d.trashed && d.githubSync).length;
   const filteredFiles = files.filter((f) =>
@@ -1426,6 +1454,33 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                   </div>
                 )}
 
+              {selectedRepoFull &&
+                !loadingTree &&
+                !treeError &&
+                initialSyncStats.remoteDeletedCount > 0 && (
+                  <div className="p-3.5 rounded-xl bg-amber-500/12 border border-amber-500/35 text-xs text-amber-200 theme-light:text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <div className="space-y-0.5">
+                        <div className="font-semibold">
+                          检测到远程仓库已删除 {initialSyncStats.remoteDeletedCount} 篇本地已绑定文档
+                        </div>
+                        <div className="text-[11px] opacity-85">
+                          点击「拉取远程树」可将未修改文档安全移入回收站；有本地修改的文档会弹出删除冲突供您决定。
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handlePullTreeNow}
+                      disabled={busyAction}
+                      className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 theme-light:text-amber-800 text-xs font-medium shrink-0 disabled:opacity-50"
+                    >
+                      拉取并同步删除
+                    </button>
+                  </div>
+                )}
+
               {/* 1. Whole-Tree Commit & Timed Policy Panel */}
               <div className="p-4 rounded-xl bg-slate-950/70 theme-light:bg-slate-50 border border-sky-500/30 space-y-3">
                 <div className="flex items-center justify-between flex-wrap gap-2">
@@ -1534,28 +1589,60 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                   </div>
 
                   {showPendingList && pendingCommitDocs.length > 0 && (
-                    <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
+                    <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
                       {pendingCommitDocs.map((item) => (
                         <div
-                          key={item.doc.id}
+                          key={item.tombstoneId ? `del:${item.tombstoneId}` : item.doc.id}
                           className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-slate-950/70 theme-light:bg-slate-50 text-[11px] font-mono"
                         >
-                          <span className="truncate text-slate-300 theme-light:text-slate-700">
+                          <span
+                            className={`truncate ${
+                              item.isDeleted
+                                ? 'line-through text-rose-400/90 theme-light:text-rose-700'
+                                : 'text-slate-300 theme-light:text-slate-700'
+                            }`}
+                          >
                             {item.isPathMoved && item.oldPath
                               ? `${item.oldPath} → ${item.path}`
                               : item.path}
                           </span>
-                          <span
-                            className={`shrink-0 px-1.5 py-0.2 rounded text-[10px] ${
-                              item.isPathMoved
-                                ? 'bg-indigo-500/15 text-indigo-400'
-                                : item.isUnbound
-                                  ? 'bg-sky-500/15 text-sky-400'
-                                  : 'bg-amber-500/15 text-amber-400'
-                            }`}
-                          >
-                            {item.isPathMoved ? '树迁移' : item.isUnbound ? '新增树路径' : '已修改'}
-                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {item.isDeleted && onDiscardPendingDelete && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onDiscardPendingDelete({
+                                    docId: item.tombstoneId ? undefined : item.doc.id,
+                                    tombstoneId: item.tombstoneId,
+                                    path: item.path,
+                                  })
+                                }
+                                title="撤回此删除（从回收站恢复或保留远程文件）"
+                                className="px-1.5 py-0.2 rounded bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-slate-300 theme-light:text-slate-700 text-[10px] font-sans"
+                              >
+                                撤回
+                              </button>
+                            )}
+                            <span
+                              className={`shrink-0 px-1.5 py-0.2 rounded text-[10px] font-sans ${
+                                item.isDeleted
+                                  ? 'bg-rose-500/15 text-rose-400 theme-light:text-rose-700'
+                                  : item.isPathMoved
+                                    ? 'bg-indigo-500/15 text-indigo-400'
+                                    : item.isUnbound
+                                      ? 'bg-sky-500/15 text-sky-400'
+                                      : 'bg-amber-500/15 text-amber-400'
+                              }`}
+                            >
+                              {item.isDeleted
+                                ? '待删除'
+                                : item.isPathMoved
+                                  ? '树迁移'
+                                  : item.isUnbound
+                                    ? '新增树路径'
+                                    : '已修改'}
+                            </span>
+                          </div>
                         </div>
                       ))}
                     </div>

@@ -23,6 +23,7 @@ import {
   parseWorkspaceBackupJson,
 } from './services/backupImportUtils';
 import {
+  addPendingRemoteDelete,
   clearGitHubToken,
   collectScopeDocIds,
   commitWorkspaceTreeChanges,
@@ -40,6 +41,7 @@ import {
   moveOrRenameGitHubFileAtomic,
   pullWorkspaceTreeFromGitHub,
   pushGitHubFile,
+  removePendingRemoteDelete,
   saveGitSyncPrefs,
   syncLinkedDocWithGitHub,
   WorkspaceTreeCommitResult,
@@ -99,6 +101,7 @@ export default function App() {
   const [syncPrefs, setSyncPrefs] = useState<GitSyncPreferences>(() => getSavedGitSyncPrefs());
   const [conflictQueue, setConflictQueue] = useState<SyncConflictInfo[]>([]);
   const activeConflict = conflictQueue[0] || null;
+  const [pendingDeletesVersion, setPendingDeletesVersion] = useState(0);
   const [importToast, setImportToast] = useState<{
     type: 'success' | 'error';
     message: string;
@@ -154,7 +157,7 @@ export default function App() {
   const pendingCommitDocs = useMemo(() => {
     if (!githubConnected) return [];
     return getPendingCommitDocs(docs, folders, syncPrefs);
-  }, [docs, folders, syncPrefs, githubConnected]);
+  }, [docs, folders, syncPrefs, githubConnected, pendingDeletesVersion]);
 
   // Load GitHub OAuth gatekeeper config & validate saved token directly against api.github.com
   const refreshGitHubAuth = useCallback(async (overrideToken?: string | null) => {
@@ -516,12 +519,78 @@ export default function App() {
     StorageService.saveDocs(updated);
   };
 
-  // Permanently delete doc
+  // Permanently delete doc (records a remote-delete tombstone if doc was synced to Git)
   const handlePermanentDeleteDoc = (id: string) => {
-    const updated = docs.filter((d) => d.id !== id);
+    const target = latestDocsRef.current.find((d) => d.id === id);
+    if (target?.githubSync) {
+      addPendingRemoteDelete({
+        title: target.title,
+        owner: target.githubSync.owner,
+        repo: target.githubSync.repo,
+        branch: target.githubSync.branch,
+        path: target.githubSync.path,
+        lastSyncedSha: target.githubSync.lastSyncedSha,
+        lastSyncedContent: target.githubSync.lastSyncedContent,
+        provider: target.githubSync.provider,
+        apiBase: target.githubSync.apiBase,
+      });
+      setPendingDeletesVersion((v) => v + 1);
+      showImportToast('success', `已移出回收站；「${target.githubSync.path}」已记为待删除，下次 Commit 将同步删除远程文件`);
+    }
+    const updated = latestDocsRef.current.filter((d) => d.id !== id);
     latestDocsRef.current = updated;
     setDocs(updated);
     StorageService.saveDocs(updated);
+  };
+
+  // Empty all trashed docs (preserving remote-delete tombstones for synced ones)
+  const handleEmptyTrash = () => {
+    const trashed = latestDocsRef.current.filter((d) => d.trashed);
+    if (trashed.length === 0) return;
+    let tombstoneAdded = 0;
+    for (const target of trashed) {
+      if (target.githubSync) {
+        addPendingRemoteDelete({
+          title: target.title,
+          owner: target.githubSync.owner,
+          repo: target.githubSync.repo,
+          branch: target.githubSync.branch,
+          path: target.githubSync.path,
+          lastSyncedSha: target.githubSync.lastSyncedSha,
+          lastSyncedContent: target.githubSync.lastSyncedContent,
+          provider: target.githubSync.provider,
+          apiBase: target.githubSync.apiBase,
+        });
+        tombstoneAdded++;
+      }
+    }
+    if (tombstoneAdded > 0) {
+      setPendingDeletesVersion((v) => v + 1);
+    }
+    const updated = latestDocsRef.current.filter((d) => !d.trashed);
+    latestDocsRef.current = updated;
+    setDocs(updated);
+    StorageService.saveDocs(updated);
+    showImportToast(
+      'success',
+      tombstoneAdded > 0
+        ? `已清空回收站（${tombstoneAdded} 篇远程同步文档将在下次 Commit 时从 Git 删除）`
+        : '已清空回收站'
+    );
+  };
+
+  // Undo a pending local deletion (restore from Trash or discard tombstone)
+  const handleDiscardPendingDelete = (opts: { docId?: string; tombstoneId?: string; path: string }) => {
+    if (opts.tombstoneId) {
+      removePendingRemoteDelete(opts.tombstoneId);
+      setPendingDeletesVersion((v) => v + 1);
+      showImportToast('success', `已撤回待删除记录：${opts.path}（可通过拉取远程树重新下载）`);
+      return;
+    }
+    if (opts.docId) {
+      handleRestoreDoc(opts.docId);
+      showImportToast('success', `已从回收站恢复文档并撤回待删除：${opts.path}`);
+    }
   };
 
   // Import markdown, text, or StackEdit/workspace JSON backup files
@@ -637,6 +706,37 @@ export default function App() {
         StorageService.saveDocs(updated);
         return updated;
       });
+    },
+    []
+  );
+
+  const applyCommittedDeletionsToState = useCallback(
+    (deleted: WorkspaceTreeCommitResult['deleted']) => {
+      if (!deleted || deleted.length === 0) return;
+      const docIdsToClearSync = new Set<string>();
+      let removedTombstone = false;
+      for (const del of deleted) {
+        if (del.tombstoneId) {
+          removePendingRemoteDelete(del.tombstoneId);
+          removedTombstone = true;
+        }
+        if (del.docId) {
+          docIdsToClearSync.add(del.docId);
+        }
+      }
+      if (removedTombstone) {
+        setPendingDeletesVersion((v) => v + 1);
+      }
+      if (docIdsToClearSync.size > 0) {
+        setDocs((prev) => {
+          const updated = prev.map((d) =>
+            docIdsToClearSync.has(d.id) ? { ...d, githubSync: undefined } : d
+          );
+          latestDocsRef.current = updated;
+          StorageService.saveDocs(updated);
+          return updated;
+        });
+      }
     },
     []
   );
@@ -906,10 +1006,32 @@ export default function App() {
           const localDirty = d.content !== meta.lastSyncedContent;
 
           if (!remote) {
-            // File not on remote yet or deleted remotely -> collect for atomic push
-            localDirtyDocIds.push(d.id);
             if (!localDirty) {
-              forceDocIds.push(d.id);
+              // Remote deleted file while local has no edits -> safely move to local Trash
+              handleUpdateDocFields(d.id, { trashed: true, githubSync: undefined });
+              if (activeDocIdRef.current === d.id) {
+                const nextActive = latestDocsRef.current.find((x) => !x.trashed && x.id !== d.id);
+                if (nextActive) setActiveDocId(nextActive.id);
+              }
+              synced++;
+            } else {
+              // Remote deleted file while local has unsynced edits -> raise delete conflict
+              conflicts++;
+              enqueueConflicts([
+                {
+                  docId: d.id,
+                  docTitle: d.title,
+                  owner: meta.owner,
+                  repo: meta.repo,
+                  branch: meta.branch,
+                  path: meta.path,
+                  baseContent: meta.lastSyncedContent,
+                  localContent: d.content,
+                  remoteContent: '',
+                  remoteSha: '',
+                  reason: 'remote_deleted_local_modified',
+                },
+              ]);
             }
             continue;
           }
@@ -1040,6 +1162,7 @@ export default function App() {
   const processCommitResult = useCallback(
     (label: string, res: WorkspaceTreeCommitResult, isAuto?: boolean) => {
       applyCommittedDocsToState(res.committed);
+      applyCommittedDeletionsToState(res.deleted);
 
       if (isAuto) {
         const nextPrefs = saveGitSyncPrefs({ lastAutoCommitAt: Date.now() });
@@ -1064,34 +1187,41 @@ export default function App() {
             reason: c.reason || 'diverged',
             oldPath: c.oldPath,
             oldSha: c.oldSha,
+            tombstoneId: c.tombstoneId,
           }))
         );
       }
 
+      const deletedCount = res.deleted?.length || 0;
+      const doneParts: string[] = [];
+      if (res.committed.length > 0) doneParts.push(`推送 ${res.committed.length} 篇`);
+      if (deletedCount > 0) doneParts.push(`同步删除 ${deletedCount} 篇`);
+      const doneSummary = doneParts.join('、');
+
       if (res.errors.length > 0) {
         showImportToast(
           'error',
-          res.committed.length > 0
-            ? `${label}：已提交 ${res.committed.length} 篇，${res.errors.length} 篇出错 (${res.errors[0].message})`
+          doneSummary
+            ? `${label}：已${doneSummary}，${res.errors.length} 篇出错 (${res.errors[0].message})`
             : `${label}失败：${res.errors[0].message}`
         );
       } else if (res.conflicts.length > 0) {
         showImportToast(
           'error',
-          res.committed.length > 0
-            ? `${label}：已提交 ${res.committed.length} 篇，另有 ${res.conflicts.length} 篇存在冲突待裁决`
+          doneSummary
+            ? `${label}：已${doneSummary}，另有 ${res.conflicts.length} 篇存在冲突待裁决`
             : `${label}检测到 ${res.conflicts.length} 篇远程冲突，请逐块解决`
         );
-      } else if (res.committed.length > 0) {
+      } else if (doneSummary) {
         showImportToast(
           'success',
-          `${isAuto ? '定时自动 ' : ''}${label}成功：已推送 ${res.committed.length} 篇文档`
+          `${isAuto ? '定时自动 ' : ''}${label}成功：已${doneSummary}`
         );
       } else {
         showImportToast('success', `${label}：内容均已与远程一致，无需重复 Commit`);
       }
     },
-    [applyCommittedDocsToState, enqueueConflicts, showImportToast]
+    [applyCommittedDocsToState, applyCommittedDeletionsToState, enqueueConflicts, showImportToast]
   );
 
   // Manual or Timed Whole-Tree Commit & Push
@@ -1166,7 +1296,7 @@ export default function App() {
       const scopeDocIds = collectScopeDocIds(scopeId, docsSnapshot, latestFoldersRef.current);
       if (scopeDocIds.length === 0) {
         showImportToast('error', '该目录下暂无可提交的 Markdown 文档');
-        return { committed: [], conflicts: [], errors: [], upToDateCount: 0 };
+        return { committed: [], deleted: [], conflicts: [], errors: [], upToDateCount: 0 };
       }
 
       setGithubSyncing(true);
@@ -1201,7 +1331,13 @@ export default function App() {
       owner: string,
       repo: string,
       branch: string
-    ): Promise<{ updated: number; imported: number; conflicts: number; upToDate: number }> => {
+    ): Promise<{
+      updated: number;
+      imported: number;
+      deleted: number;
+      conflicts: number;
+      upToDate: number;
+    }> => {
       const activeToken = githubTokenRef.current;
       if (!activeToken) {
         throw new Error('请先连接 Git 仓库后再拉取目录树');
@@ -1282,9 +1418,19 @@ export default function App() {
           StorageService.saveFolders(nextFolders);
         }
 
-        if (updatedById.size > 0 || newDocsToAdd.length > 0) {
+        const deletedById = new Set(res.deletedDocs.map((x) => x.docId));
+
+        if (updatedById.size > 0 || newDocsToAdd.length > 0 || deletedById.size > 0) {
           setDocs((prev) => {
             const mapped = prev.map((d) => {
+              if (deletedById.has(d.id)) {
+                return {
+                  ...d,
+                  trashed: true,
+                  githubSync: undefined,
+                  updatedAt: Date.now(),
+                };
+              }
               const upd = updatedById.get(d.id);
               if (!upd) return d;
               return {
@@ -1299,6 +1445,10 @@ export default function App() {
             StorageService.saveDocs(nextDocs);
             return nextDocs;
           });
+          if (activeDocIdRef.current && deletedById.has(activeDocIdRef.current)) {
+            const nextActive = latestDocsRef.current.find((d) => !d.trashed);
+            if (nextActive) setActiveDocId(nextActive.id);
+          }
           if (activeDocIdRef.current && updatedById.has(activeDocIdRef.current) && editorRef.current) {
             if (saveTimeoutRef.current) {
               clearTimeout(saveTimeoutRef.current);
@@ -1308,6 +1458,12 @@ export default function App() {
             editorRef.current.setValue(updatedById.get(activeDocIdRef.current)!.content);
           }
         }
+
+        const pullSummaryParts: string[] = [];
+        if (newDocsToAdd.length > 0) pullSummaryParts.push(`导入 ${newDocsToAdd.length}`);
+        if (updatedById.size > 0) pullSummaryParts.push(`更新 ${updatedById.size}`);
+        if (deletedById.size > 0) pullSummaryParts.push(`远程已删并移入回收站 ${deletedById.size}`);
+        const pullSummaryText = pullSummaryParts.length > 0 ? pullSummaryParts.join('，') : '无变更';
 
         if (res.conflicts.length > 0) {
           enqueueConflicts(
@@ -1323,23 +1479,24 @@ export default function App() {
               remoteContent: first.remoteContent,
               remoteSha: first.remoteSha,
               htmlUrl: first.htmlUrl,
-              reason: 'diverged',
+              reason: first.reason || 'diverged',
             }))
           );
           showImportToast(
             'error',
-            `拉取目录树完成（导入 ${newDocsToAdd.length}，更新 ${updatedById.size}），发现 ${res.conflicts.length} 个冲突待裁决`
+            `拉取目录树完成（${pullSummaryText}），发现 ${res.conflicts.length} 个冲突待裁决`
           );
         } else {
           showImportToast(
             'success',
-            `远程目录树已同步：导入 ${newDocsToAdd.length} 篇，更新 ${updatedById.size} 篇`
+            `远程目录树已同步：${pullSummaryText}`
           );
         }
 
         return {
           updated: updatedById.size,
           imported: newDocsToAdd.length,
+          deleted: deletedById.size,
           conflicts: res.conflicts.length,
           upToDate: res.upToDateCount,
         };
@@ -1387,6 +1544,77 @@ export default function App() {
   // Conflict resolution handlers (all auto-snapshot before overwriting & advance conflictQueue!)
   const handleKeepLocalOverwriteRemote = async () => {
     if (!activeConflict) return;
+
+    // Case A: Local deleted (trashed / tombstone), remote modified -> confirm remote deletion
+    if (activeConflict.reason === 'remote_modified_local_deleted') {
+      if (activeConflict.remoteContent) {
+        StorageService.addSnapshot({
+          docId: activeConflict.docId,
+          title: activeConflict.docTitle,
+          content: activeConflict.remoteContent,
+          note: 'GitHub 删除冲突备份（被删除的远程版本）',
+        });
+        setSnapshots(StorageService.getSnapshots());
+      }
+      if (!githubToken) throw new Error('请先连接 Git 仓库');
+      const ok = await deleteGitHubFileSafe({
+        token: githubToken,
+        owner: activeConflict.owner,
+        repo: activeConflict.repo,
+        branch: activeConflict.branch,
+        path: activeConflict.path,
+        sha: activeConflict.remoteSha,
+        message: `Confirm delete ${activeConflict.path} (resolve conflict)`,
+      });
+      if (!ok) {
+        throw new Error('远程文件删除失败（可能又发生了并发更新或无写入权限），请重新同步确认');
+      }
+      if (activeConflict.tombstoneId) {
+        removePendingRemoteDelete(activeConflict.tombstoneId);
+        setPendingDeletesVersion((v) => v + 1);
+      } else {
+        handleUpdateDocFields(activeConflict.docId, { githubSync: undefined });
+      }
+      showImportToast('success', `已确认删除远程文件：${activeConflict.path}`);
+      shiftConflict();
+      return;
+    }
+
+    // Case B: Remote deleted, local modified -> re-create file on remote with local content
+    if (activeConflict.reason === 'remote_deleted_local_modified') {
+      const res = await pushGitHubFile({
+        token: githubToken || '',
+        owner: activeConflict.owner,
+        repo: activeConflict.repo,
+        branch: activeConflict.branch,
+        path: activeConflict.path,
+        content: activeConflict.localContent,
+        message: `Restore locally modified ${activeConflict.path}`,
+      });
+      if (res.status === 'conflict') {
+        throw new Error('远程同名文件已重新出现，请重新同步查看最新差异');
+      }
+      const existingMeta = latestDocsRef.current.find((d) => d.id === activeConflict.docId)?.githubSync;
+      handleUpdateDocFields(activeConflict.docId, {
+        githubSync: {
+          owner: activeConflict.owner,
+          repo: activeConflict.repo,
+          branch: activeConflict.branch,
+          path: activeConflict.path,
+          lastSyncedSha: res.sha,
+          lastSyncedContent: activeConflict.localContent,
+          lastSyncedAt: Date.now(),
+          htmlUrl: res.html_url ?? activeConflict.htmlUrl,
+          provider: existingMeta?.provider,
+          apiBase: existingMeta?.apiBase,
+          customPath: existingMeta?.customPath,
+        },
+      });
+      showImportToast('success', `已保留本地修改并重新 Commit：${activeConflict.path}`);
+      shiftConflict();
+      return;
+    }
+
     StorageService.addSnapshot({
       docId: activeConflict.docId,
       title: activeConflict.docTitle,
@@ -1464,6 +1692,70 @@ export default function App() {
 
   const handleAcceptRemoteKeepLocalSnapshot = async () => {
     if (!activeConflict) return;
+
+    // Case A: Remote deleted, local modified -> backup local & move to Trash
+    if (activeConflict.reason === 'remote_deleted_local_modified') {
+      StorageService.addSnapshot({
+        docId: activeConflict.docId,
+        title: activeConflict.docTitle,
+        content: activeConflict.localContent,
+        note: '远程删除冲突备份（本地未推送修改）',
+      });
+      setSnapshots(StorageService.getSnapshots());
+      handleUpdateDocFields(activeConflict.docId, {
+        trashed: true,
+        githubSync: undefined,
+      });
+      if (activeDocIdRef.current === activeConflict.docId) {
+        const nextActive = latestDocsRef.current.find((d) => !d.trashed && d.id !== activeConflict.docId);
+        if (nextActive) setActiveDocId(nextActive.id);
+      }
+      showImportToast('success', `已接受远程删除并移入回收站（已备份本地快照）：${activeConflict.path}`);
+      shiftConflict();
+      return;
+    }
+
+    // Case B: Local deleted (trashed / tombstone), remote modified -> keep remote & restore locally
+    if (activeConflict.reason === 'remote_modified_local_deleted') {
+      if (activeConflict.tombstoneId) {
+        removePendingRemoteDelete(activeConflict.tombstoneId);
+        setPendingDeletesVersion((v) => v + 1);
+        const fileName = activeConflict.path.split('/').pop() || activeConflict.path;
+        handleImportRemoteGitHubDoc({
+          title: fileName.replace(/\.(md|markdown|txt)$/i, '') || activeConflict.docTitle,
+          content: activeConflict.remoteContent,
+          owner: activeConflict.owner,
+          repo: activeConflict.repo,
+          branch: activeConflict.branch,
+          path: activeConflict.path,
+          sha: activeConflict.remoteSha,
+          htmlUrl: activeConflict.htmlUrl,
+        });
+      } else {
+        const existingMeta = latestDocsRef.current.find((d) => d.id === activeConflict.docId)?.githubSync;
+        handleUpdateDocFields(activeConflict.docId, {
+          trashed: false,
+          content: activeConflict.remoteContent,
+          githubSync: {
+            owner: activeConflict.owner,
+            repo: activeConflict.repo,
+            branch: activeConflict.branch,
+            path: activeConflict.path,
+            lastSyncedSha: activeConflict.remoteSha,
+            lastSyncedContent: activeConflict.remoteContent,
+            lastSyncedAt: Date.now(),
+            htmlUrl: activeConflict.htmlUrl,
+            provider: existingMeta?.provider,
+            apiBase: existingMeta?.apiBase,
+            customPath: existingMeta?.customPath,
+          },
+        });
+      }
+      showImportToast('success', `已保留远程版本并恢复文档：${activeConflict.path}`);
+      shiftConflict();
+      return;
+    }
+
     StorageService.addSnapshot({
       docId: activeConflict.docId,
       title: activeConflict.docTitle,
@@ -1987,7 +2279,7 @@ export default function App() {
   return (
     <div
       id="stackedit-app"
-      className="h-screen w-screen flex flex-col overflow-hidden bg-slate-900 theme-light:bg-white text-slate-100 theme-light:text-slate-900 font-sans"
+      className="h-full h-dvh w-full flex flex-col overflow-hidden bg-slate-900 theme-light:bg-white text-slate-100 theme-light:text-slate-900 font-sans"
     >
       {/* Top Header */}
       <Header
@@ -2045,6 +2337,7 @@ export default function App() {
           onTrashDoc={handleTrashDoc}
           onRestoreDoc={handleRestoreDoc}
           onPermanentDeleteDoc={handlePermanentDeleteDoc}
+          onEmptyTrash={handleEmptyTrash}
           onImportFiles={handleImportFiles}
           onOpenMasterToc={(scopeId) => setMasterTocScopeId(scopeId)}
           onDownloadFolderZip={(scopeId) => void handleDownloadFolderZip(scopeId)}
@@ -2165,6 +2458,8 @@ export default function App() {
         onImportRemoteDoc={handleImportRemoteGitHubDoc}
         onSyncDocNow={handleSyncDocNow}
         onSyncAllLinked={handleSyncAllLinked}
+        pendingDeletesVersion={pendingDeletesVersion}
+        onDiscardPendingDelete={handleDiscardPendingDelete}
       />
 
       <GitHubConflictModal

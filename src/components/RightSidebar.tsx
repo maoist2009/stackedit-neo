@@ -362,13 +362,13 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
     <>
       {/* Mobile Backdrop */}
       <div
-        className="fixed inset-0 bg-black/40 z-20 md:hidden backdrop-blur-[1px]"
+        className="absolute inset-0 bg-black/40 z-20 md:hidden backdrop-blur-[1px]"
         onClick={onClose}
       />
 
       <aside
         id="right-sidebar"
-        className="fixed md:relative top-14 md:top-0 right-0 bottom-0 z-20 w-76 md:w-[300px] bg-slate-950 theme-light:bg-slate-50 border-l border-slate-800/90 theme-light:border-slate-200 flex flex-col select-none h-[calc(100vh-3.5rem)] md:h-auto overflow-hidden shrink-0"
+        className="absolute md:relative inset-y-0 right-0 z-20 w-76 md:w-[300px] bg-slate-950 theme-light:bg-slate-50 border-l border-slate-800/90 theme-light:border-slate-200 flex flex-col select-none min-h-0 overflow-hidden shrink-0"
       >
         {/* Top Bar: either clean 2-tab switch (Outline | Menu) or Sub-panel Back Header */}
         <div className="h-11 px-2 border-b border-slate-800/90 theme-light:border-slate-200 flex items-center justify-between gap-2 shrink-0">
