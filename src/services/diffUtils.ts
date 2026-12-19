@@ -25,9 +25,13 @@ export interface ThreeWayMergeResult {
  * Deterministic Myers/LCS line diff for conflict inspection.
  * Caps DP matrix size for huge files to stay instantaneous in browser.
  */
+export function normalizeDiffText(text: string): string {
+  return text.replace(/\r\n?/g, '\n');
+}
+
 export function computeLineDiff(localText: string, remoteText: string): DiffLine[] {
-  const a = localText.split('\n');
-  const b = remoteText.split('\n');
+  const a = normalizeDiffText(localText).split('\n');
+  const b = normalizeDiffText(remoteText).split('\n');
 
   if (a.length * b.length > 250_000) {
     // Fast prefix/suffix fallback for very large documents
@@ -180,7 +184,11 @@ export function threeWayMergeMarkdown(
   localText: string,
   remoteText: string
 ): ThreeWayMergeResult {
-  if (localText === remoteText) {
+  const normBase = normalizeDiffText(baseText);
+  const normLocal = normalizeDiffText(localText);
+  const normRemote = normalizeDiffText(remoteText);
+
+  if (normLocal === normRemote) {
     return {
       hasConflicts: false,
       conflictCount: 0,
@@ -188,21 +196,21 @@ export function threeWayMergeMarkdown(
         {
           id: 'hunk-1',
           type: 'clean',
-          text: localText,
-          localText,
-          remoteText,
+          text: normLocal,
+          localText: normLocal,
+          remoteText: normRemote,
         },
       ],
-      mergedDraft: localText,
+      mergedDraft: normLocal,
     };
   }
 
   const hunks: MergeHunk[] = [];
   const idCounter = { n: 0 };
 
-  if (!baseText) {
+  if (!normBase) {
     // 2-way chunk split using line diff so matching lines remain clean context
-    const diff = computeLineDiff(localText, remoteText);
+    const diff = computeLineDiff(normLocal, normRemote);
     let localBuf: string[] = [];
     let remoteBuf: string[] = [];
     let equalBuf: string[] = [];
@@ -240,9 +248,9 @@ export function threeWayMergeMarkdown(
     flushConflict();
     flushEqual();
   } else {
-    const baseLines = baseText.split('\n');
-    const localLines = localText.split('\n');
-    const remoteLines = remoteText.split('\n');
+    const baseLines = normBase.split('\n');
+    const localLines = normLocal.split('\n');
+    const remoteLines = normRemote.split('\n');
 
     const baseToLocal = lcsMapBaseIndices(baseLines, localLines);
     const baseToRemote = lcsMapBaseIndices(baseLines, remoteLines);
@@ -328,4 +336,80 @@ export function buildConflictMarkerDraft(
   baseText = ''
 ): string {
   return threeWayMergeMarkdown(baseText, localText, remoteText).mergedDraft;
+}
+
+export type CollapsedDiffEntry =
+  | { kind: 'line'; line: DiffLine; index: number }
+  | { kind: 'fold'; skippedCount: number; startIndex: number };
+
+/**
+ * Collapses long unchanged stretches while keeping `contextLines` around every change.
+ */
+export function collapseDiffLines(
+  diffLines: DiffLine[],
+  contextLines = 3
+): CollapsedDiffEntry[] {
+  const n = diffLines.length;
+  if (n === 0) return [];
+  const keep = new Array<boolean>(n).fill(false);
+  let hasAnyChange = false;
+  for (let i = 0; i < n; i++) {
+    if (diffLines[i].type !== 'equal') {
+      hasAnyChange = true;
+      const from = Math.max(0, i - contextLines);
+      const to = Math.min(n - 1, i + contextLines);
+      for (let k = from; k <= to; k++) keep[k] = true;
+    }
+  }
+  if (!hasAnyChange) return [];
+
+  const entries: CollapsedDiffEntry[] = [];
+  let i = 0;
+  while (i < n) {
+    if (keep[i]) {
+      entries.push({ kind: 'line', line: diffLines[i], index: i });
+      i++;
+    } else {
+      const start = i;
+      while (i < n && !keep[i]) i++;
+      const skipped = i - start;
+      if (skipped === 1) {
+        entries.push({ kind: 'line', line: diffLines[start], index: start });
+      } else {
+        entries.push({ kind: 'fold', skippedCount: skipped, startIndex: start });
+      }
+    }
+  }
+  return entries;
+}
+
+/**
+ * Counts remaining Git conflict markers (`<<<<<<<`, `>>>>>>>`, `|||||||`, and `=======` when markers exist).
+ */
+export function countConflictMarkers(text: string): {
+  total: number;
+  startCount: number;
+  endCount: number;
+  baseCount: number;
+  sepCount: number;
+} {
+  const lines = normalizeDiffText(text).split('\n');
+  let startCount = 0;
+  let endCount = 0;
+  let baseCount = 0;
+  let sepCount = 0;
+  for (const line of lines) {
+    if (/^<{7}(\s|$)/.test(line)) startCount++;
+    else if (/^>{7}(\s|$)/.test(line)) endCount++;
+    else if (/^\|{7}(\s|$)/.test(line)) baseCount++;
+    else if (/^={7}$/.test(line)) sepCount++;
+  }
+  const hasBoundary = startCount > 0 || endCount > 0 || baseCount > 0;
+  return {
+    total: startCount + endCount + baseCount + (hasBoundary ? sepCount : 0),
+    startCount,
+    endCount,
+    baseCount,
+    sepCount: hasBoundary ? sepCount : 0,
+  };
 }

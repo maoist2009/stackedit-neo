@@ -8,7 +8,6 @@ import {
   ChevronRight,
   Copy,
   Download,
-  FilePlus,
   GitCommitHorizontal,
   X,
 } from 'lucide-react';
@@ -36,11 +35,6 @@ interface MasterTocModalProps {
   onCommitFolderScope?: (scopeId: string, message?: string) => Promise<WorkspaceTreeCommitResult>;
   onSelectDoc: (id: string) => void;
   onJumpToDocHeading: (docId: string, heading: TOCHeading) => void;
-  onGenerateMasterTocDoc: (
-    folderId: string | 'all',
-    scopeTitle: string,
-    markdown: string
-  ) => void;
   onDownloadScopeZip: (scopeId: string) => void;
 }
 
@@ -57,7 +51,6 @@ export const MasterTocModal: React.FC<MasterTocModalProps> = ({
   onCommitFolderScope,
   onSelectDoc,
   onJumpToDocHeading,
-  onGenerateMasterTocDoc,
   onDownloadScopeZip,
 }) => {
   const [selectedScopeId, setSelectedScopeId] = useState<string>(initialScopeId || 'all');
@@ -180,16 +173,6 @@ export const MasterTocModal: React.FC<MasterTocModalProps> = ({
     await navigator.clipboard.writeText(md);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
-  };
-
-  const handleCreateOrUpdateDoc = () => {
-    const md = generateMasterTocMarkdown({
-      scopeTitle: scopeInfo.title,
-      docs: scopeInfo.docs,
-      maxHeadingLevel: maxTocDepth,
-    });
-    onGenerateMasterTocDoc(selectedScopeId, scopeInfo.title, md);
-    onClose();
   };
 
   const handleFolderAddAndCommit = async () => {
@@ -334,14 +317,6 @@ export const MasterTocModal: React.FC<MasterTocModalProps> = ({
           >
             <Download className="w-3.5 h-3.5" />
             <span>下载当前目录 (.zip)</span>
-          </button>
-
-          <button
-            onClick={handleCreateOrUpdateDoc}
-            className="px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
-          >
-            <FilePlus className="w-3.5 h-3.5" />
-            <span>生成/更新总目录文档</span>
           </button>
         </div>
 

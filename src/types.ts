@@ -85,6 +85,7 @@ export interface TOCHeading {
   text: string;
   level: number;
   line?: number;
+  wordCount?: number;
 }
 
 export interface GitHubUser {

@@ -23,6 +23,11 @@ import {
   ChevronLeft,
   Github,
   Smartphone,
+  History,
+  RefreshCw,
+  Camera,
+  GitCommitHorizontal,
+  Loader2,
 } from 'lucide-react';
 import {
   DocItem,
@@ -30,6 +35,7 @@ import {
   EditorSettings,
   FolderItem,
   GitHubUser,
+  SnapshotItem,
   TOCHeading,
 } from '../types';
 import {
@@ -40,7 +46,13 @@ import {
   copyToClipboard,
 } from '../services/exportUtils';
 import { BackupImportMode, BackupImportSummary } from '../services/backupImportUtils';
+import {
+  fetchGitFileAtCommit,
+  fetchGitFileCommits,
+  GitFileCommitItem,
+} from '../services/githubSync';
 import { StorageService } from '../services/storage';
+import { HistoryViewerTarget } from './GitHistoryDiffModal';
 
 interface RightSidebarProps {
   isOpen: boolean;
@@ -60,11 +72,15 @@ interface RightSidebarProps {
   isPwaInstallable?: boolean;
   onInstallPwa?: () => void;
   githubConnected?: boolean;
+  githubToken?: string | null;
   githubUser?: GitHubUser | null;
   onOpenGitHubSync?: () => void;
+  snapshots?: SnapshotItem[];
+  onQuickSaveSnapshot?: () => void;
+  onOpenHistoryViewer?: (target: HistoryViewerTarget) => void;
 }
 
-type TopTab = 'outline' | 'menu';
+type TopTab = 'outline' | 'history' | 'menu';
 type MenuSubPanel =
   | null
   | 'export'
@@ -101,8 +117,12 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   isPwaInstallable,
   onInstallPwa,
   githubConnected,
+  githubToken,
   githubUser,
   onOpenGitHubSync,
+  snapshots = [],
+  onQuickSaveSnapshot,
+  onOpenHistoryViewer,
 }) => {
   const [topTab, setTopTab] = useState<TopTab>('outline');
   const [subPanel, setSubPanel] = useState<MenuSubPanel>(null);
@@ -115,7 +135,152 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
     detail?: string;
   } | null>(null);
 
+  // Git commit history state for current linked document
+  const [gitCommits, setGitCommits] = useState<GitFileCommitItem[]>([]);
+  const [commitsLoading, setCommitsLoading] = useState(false);
+  const [commitsError, setCommitsError] = useState<string | null>(null);
+  const [commitsPage, setCommitsPage] = useState(1);
+  const [commitsHasMore, setCommitsHasMore] = useState(false);
+  const [loadingCommitSha, setLoadingCommitSha] = useState<string | null>(null);
+  const [loadedHistoryKey, setLoadedHistoryKey] = useState<string>('');
+
   const storageUsage = StorageService.getStorageUsage();
+
+  const linkedMeta = currentDoc?.githubSync || null;
+  const historyKey = linkedMeta
+    ? `${linkedMeta.provider || 'github'}:${linkedMeta.apiBase || ''}:${linkedMeta.owner}/${linkedMeta.repo}@${linkedMeta.branch}:${linkedMeta.path}`
+    : '';
+
+  const loadGitCommits = React.useCallback(
+    async (page = 1, append = false) => {
+      if (!linkedMeta || !githubToken) return;
+      setCommitsLoading(true);
+      setCommitsError(null);
+      try {
+        const list = await fetchGitFileCommits({
+          token: githubToken,
+          owner: linkedMeta.owner,
+          repo: linkedMeta.repo,
+          branch: linkedMeta.branch,
+          path: linkedMeta.path,
+          perPage: 20,
+          page,
+          overrideConfig: {
+            provider: linkedMeta.provider,
+            apiBase: linkedMeta.apiBase,
+          },
+        });
+        setGitCommits((prev) => (append ? [...prev, ...list] : list));
+        setCommitsPage(page);
+        setCommitsHasMore(list.length === 20);
+        setLoadedHistoryKey(historyKey);
+      } catch (err) {
+        setCommitsError(err instanceof Error ? err.message : '加载 Git 提交历史失败');
+      } finally {
+        setCommitsLoading(false);
+      }
+    },
+    [linkedMeta, githubToken, historyKey]
+  );
+
+  React.useEffect(() => {
+    if (!isOpen || topTab !== 'history') return;
+    if (!linkedMeta || !githubToken) {
+      setGitCommits([]);
+      setCommitsError(null);
+      setCommitsHasMore(false);
+      setLoadedHistoryKey('');
+      return;
+    }
+    if (loadedHistoryKey !== historyKey) {
+      void loadGitCommits(1, false);
+    }
+  }, [isOpen, topTab, linkedMeta, githubToken, loadedHistoryKey, historyKey, loadGitCommits]);
+
+  const formatCommitDate = (iso: string | number) => {
+    const ts = typeof iso === 'number' ? iso : Date.parse(iso);
+    if (Number.isNaN(ts)) return String(iso || '');
+    const d = new Date(ts);
+    const diffMin = Math.floor((Date.now() - ts) / 60000);
+    if (diffMin < 1) return '刚刚';
+    if (diffMin < 60) return `${diffMin} 分钟前`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr} 小时前`;
+    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(
+      d.getMinutes()
+    ).padStart(2, '0')}`;
+  };
+
+  const handleInspectCommit = async (commit: GitFileCommitItem, idx: number) => {
+    if (!linkedMeta || !githubToken || !currentDoc || !onOpenHistoryViewer) return;
+    setLoadingCommitSha(commit.sha);
+    setCommitsError(null);
+    try {
+      const file = await fetchGitFileAtCommit({
+        token: githubToken,
+        owner: linkedMeta.owner,
+        repo: linkedMeta.repo,
+        path: linkedMeta.path,
+        commitSha: commit.sha,
+        overrideConfig: {
+          provider: linkedMeta.provider,
+          apiBase: linkedMeta.apiBase,
+        },
+      });
+      if (!file) {
+        throw new Error('该提交下未找到此文件路径（可能曾重命名或删除）');
+      }
+      const prevCommit = gitCommits[idx + 1];
+      let prevContent: string | undefined;
+      if (prevCommit) {
+        try {
+          const prevFile = await fetchGitFileAtCommit({
+            token: githubToken,
+            owner: linkedMeta.owner,
+            repo: linkedMeta.repo,
+            path: linkedMeta.path,
+            commitSha: prevCommit.sha,
+            overrideConfig: {
+              provider: linkedMeta.provider,
+              apiBase: linkedMeta.apiBase,
+            },
+          });
+          prevContent = prevFile?.content;
+        } catch {
+          prevContent = undefined;
+        }
+      }
+      onOpenHistoryViewer({
+        kind: 'git',
+        title: commit.message.split('\n')[0] || '(无提交说明)',
+        subtitle: `${linkedMeta.owner}/${linkedMeta.repo}:${linkedMeta.path}`,
+        shortSha: commit.shortSha,
+        author: commit.authorName,
+        dateLabel: formatCommitDate(commit.date),
+        htmlUrl: commit.htmlUrl,
+        content: file.content,
+        prevContent,
+        prevLabel: prevCommit ? `上一提交 ${prevCommit.shortSha}` : undefined,
+        currentContent: currentDoc.content,
+      });
+    } catch (err) {
+      setCommitsError(err instanceof Error ? err.message : '读取历史版本失败');
+    } finally {
+      setLoadingCommitSha(null);
+    }
+  };
+
+  const handleInspectSnapshot = (snap: SnapshotItem) => {
+    if (!currentDoc || !onOpenHistoryViewer) return;
+    onOpenHistoryViewer({
+      kind: 'snapshot',
+      title: snap.note || '本地历史快照',
+      subtitle: snap.title,
+      dateLabel: formatCommitDate(snap.timestamp),
+      content: snap.content,
+      currentContent: currentDoc.content,
+    });
+  };
 
   const handleCopy = async (type: 'md' | 'html' | 'text') => {
     if (!currentDoc) return;
@@ -203,7 +368,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
 
       <aside
         id="right-sidebar"
-        className="fixed md:relative top-14 md:top-0 right-0 bottom-0 z-20 w-72 md:w-[276px] bg-slate-950 theme-light:bg-slate-50 border-l border-slate-800/90 theme-light:border-slate-200 flex flex-col select-none h-[calc(100vh-3.5rem)] md:h-auto overflow-hidden shrink-0"
+        className="fixed md:relative top-14 md:top-0 right-0 bottom-0 z-20 w-76 md:w-[300px] bg-slate-950 theme-light:bg-slate-50 border-l border-slate-800/90 theme-light:border-slate-200 flex flex-col select-none h-[calc(100vh-3.5rem)] md:h-auto overflow-hidden shrink-0"
       >
         {/* Top Bar: either clean 2-tab switch (Outline | Menu) or Sub-panel Back Header */}
         <div className="h-11 px-2 border-b border-slate-800/90 theme-light:border-slate-200 flex items-center justify-between gap-2 shrink-0">
@@ -239,7 +404,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
                     setTopTab('outline');
                     setSubPanel(null);
                   }}
-                  className={`flex-1 h-7 rounded-[5px] text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                  className={`flex-1 h-7 rounded-[5px] text-xs font-medium flex items-center justify-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
                     topTab === 'outline'
                       ? 'bg-slate-800 theme-light:bg-white text-slate-100 theme-light:text-slate-900 shadow-xs'
                       : 'text-slate-400 theme-light:text-slate-600 hover:text-slate-200 theme-light:hover:text-slate-900'
@@ -249,10 +414,26 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
                   <span>大纲</span>
                 </button>
                 <button
+                  id="right-tab-history"
+                  type="button"
+                  onClick={() => {
+                    setTopTab('history');
+                    setSubPanel(null);
+                  }}
+                  className={`flex-1 h-7 rounded-[5px] text-xs font-medium flex items-center justify-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
+                    topTab === 'history'
+                      ? 'bg-slate-800 theme-light:bg-white text-slate-100 theme-light:text-slate-900 shadow-xs'
+                      : 'text-slate-400 theme-light:text-slate-600 hover:text-slate-200 theme-light:hover:text-slate-900'
+                  }`}
+                >
+                  <History className="w-3.5 h-3.5" />
+                  <span>历史</span>
+                </button>
+                <button
                   id="right-tab-menu"
                   type="button"
                   onClick={() => setTopTab('menu')}
-                  className={`flex-1 h-7 rounded-[5px] text-xs font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                  className={`flex-1 h-7 rounded-[5px] text-xs font-medium flex items-center justify-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
                     topTab === 'menu'
                       ? 'bg-slate-800 theme-light:bg-white text-slate-100 theme-light:text-slate-900 shadow-xs'
                       : 'text-slate-400 theme-light:text-slate-600 hover:text-slate-200 theme-light:hover:text-slate-900'
@@ -286,7 +467,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
                     {currentDoc.title}
                   </span>
                   <span className="text-[11px] tabular-nums text-slate-500 shrink-0">
-                    {headings.length} 节
+                    {headings.length} 节 · {stats.words.toLocaleString()} 字
                   </span>
                 </div>
               )}
@@ -303,21 +484,23 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
               ) : (
                 <nav aria-label="文档大纲" className="space-y-0.5 py-1">
                   {headings.map((heading, index) => {
-                    const indentPx = 12 + (heading.level - 1) * 14;
+                    const indentPx = 12 + (heading.level - 1) * 12;
                     const isMajor = heading.level <= 2;
+                    const wc = heading.wordCount ?? 0;
                     return (
                       <button
                         key={`${heading.id}-${index}`}
                         type="button"
                         onClick={() => onScrollToHeading(heading)}
                         style={{ paddingLeft: `${indentPx}px` }}
+                        title={`${heading.text} · 约 ${wc.toLocaleString()} 字（含子节）`}
                         className="w-full text-left pr-3 py-1.5 hover:bg-slate-800/60 theme-light:hover:bg-slate-200/60 transition-colors flex items-baseline gap-2 group"
                       >
                         <span className="text-[10px] font-mono tabular-nums text-slate-500 group-hover:text-sky-400 theme-light:group-hover:text-sky-600 shrink-0">
                           H{heading.level}
                         </span>
                         <span
-                          className={`text-[13px] leading-snug truncate transition-colors ${
+                          className={`flex-1 min-w-0 text-[13px] leading-snug truncate transition-colors ${
                             isMajor
                               ? 'font-medium text-slate-200 theme-light:text-slate-800 group-hover:text-sky-300 theme-light:group-hover:text-sky-700'
                               : 'text-slate-400 theme-light:text-slate-600 group-hover:text-slate-100 theme-light:group-hover:text-slate-900'
@@ -325,11 +508,186 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
                         >
                           {heading.text}
                         </span>
+                        <span className="text-[10px] font-mono tabular-nums text-slate-500/80 group-hover:text-slate-300 theme-light:group-hover:text-slate-700 shrink-0">
+                          {wc.toLocaleString()}
+                        </span>
                       </button>
                     );
                   })}
                 </nav>
               )}
+            </div>
+          )}
+
+          {/* HISTORY TAB (Git commits + Local snapshots) */}
+          {topTab === 'history' && (
+            <div className="py-2 space-y-4">
+              {/* Git Remote History */}
+              <section className="space-y-1">
+                <div className="px-3.5 pb-1.5 border-b border-slate-800/70 theme-light:border-slate-200/80 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-semibold text-slate-300 theme-light:text-slate-700">
+                      Git 提交历史
+                    </div>
+                    {linkedMeta && (
+                      <div className="text-[10px] font-mono text-slate-500 truncate">
+                        {linkedMeta.path} ({linkedMeta.branch})
+                      </div>
+                    )}
+                  </div>
+                  {linkedMeta && githubToken && (
+                    <button
+                      type="button"
+                      onClick={() => void loadGitCommits(1, false)}
+                      disabled={commitsLoading}
+                      title="刷新提交历史"
+                      className="p-1 rounded text-slate-400 hover:text-slate-100 theme-light:hover:text-slate-900 hover:bg-slate-800 theme-light:hover:bg-slate-200 disabled:opacity-40 shrink-0"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${commitsLoading ? 'animate-spin' : ''}`} />
+                    </button>
+                  )}
+                </div>
+
+                {!linkedMeta ? (
+                  <div className="px-4 py-5 text-center space-y-2">
+                    <p className="text-[11px] text-slate-500 leading-relaxed">
+                      当前文档尚未绑定 Git 仓库，仅显示下方本地快照。
+                    </p>
+                    {onOpenGitHubSync && (
+                      <button
+                        type="button"
+                        onClick={onOpenGitHubSync}
+                        className="px-3 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-slate-200 theme-light:text-slate-800 text-[11px] font-medium transition-colors"
+                      >
+                        去绑定 Git 仓库
+                      </button>
+                    )}
+                  </div>
+                ) : !githubToken ? (
+                  <div className="px-4 py-5 text-center space-y-2">
+                    <p className="text-[11px] text-slate-500 leading-relaxed">
+                      需要连接 Git 令牌后才能读取远端提交记录。
+                    </p>
+                    {onOpenGitHubSync && (
+                      <button
+                        type="button"
+                        onClick={onOpenGitHubSync}
+                        className="px-3 py-1.5 rounded-md bg-sky-500 hover:bg-sky-600 text-white text-[11px] font-medium transition-colors"
+                      >
+                        连接仓库
+                      </button>
+                    )}
+                  </div>
+                ) : commitsError ? (
+                  <div className="mx-3 mt-2 p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-400 theme-light:text-rose-700 leading-relaxed">
+                    {commitsError}
+                  </div>
+                ) : commitsLoading && gitCommits.length === 0 ? (
+                  <div className="py-8 flex items-center justify-center gap-2 text-xs text-slate-500">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>正在加载提交历史…</span>
+                  </div>
+                ) : gitCommits.length === 0 ? (
+                  <div className="px-4 py-6 text-center text-[11px] text-slate-500">
+                    此路径暂无远端提交记录
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-800/60 theme-light:divide-slate-200/80">
+                    {gitCommits.map((commit, idx) => {
+                      const isOpening = loadingCommitSha === commit.sha;
+                      const firstLine = commit.message.split('\n')[0] || '(无提交说明)';
+                      return (
+                        <button
+                          key={commit.sha}
+                          type="button"
+                          onClick={() => void handleInspectCommit(commit, idx)}
+                          disabled={loadingCommitSha !== null}
+                          className="w-full px-3.5 py-2.5 text-left hover:bg-slate-800/60 theme-light:hover:bg-slate-200/60 transition-colors disabled:opacity-60 space-y-1"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="text-xs font-medium text-slate-200 theme-light:text-slate-800 leading-snug line-clamp-2 flex-1 min-w-0">
+                              {firstLine}
+                            </span>
+                            {isOpening ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400 shrink-0 mt-0.5" />
+                            ) : (
+                              <GitCommitHorizontal className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500 flex items-center gap-1.5 flex-wrap tabular-nums">
+                            <span className="font-mono text-sky-400/90 theme-light:text-sky-700">
+                              {commit.shortSha}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="truncate max-w-28">{commit.authorName}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{formatCommitDate(commit.date)}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+
+                    {commitsHasMore && (
+                      <div className="px-3.5 py-2">
+                        <button
+                          type="button"
+                          onClick={() => void loadGitCommits(commitsPage + 1, true)}
+                          disabled={commitsLoading}
+                          className="w-full py-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 theme-light:bg-slate-200/80 theme-light:hover:bg-slate-300 text-[11px] text-slate-300 theme-light:text-slate-700 transition-colors disabled:opacity-50"
+                        >
+                          {commitsLoading ? '加载中…' : '加载更早提交'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
+
+              <div className="h-px bg-slate-800/80 theme-light:bg-slate-200" />
+
+              {/* Local Snapshots */}
+              <section className="space-y-1">
+                <div className="px-3.5 pb-1.5 flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-300 theme-light:text-slate-700 tabular-nums">
+                    本地快照 ({snapshots.length})
+                  </span>
+                  {onQuickSaveSnapshot && (
+                    <button
+                      type="button"
+                      onClick={onQuickSaveSnapshot}
+                      title="立即存一份本地快照 (Ctrl+S)"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-slate-300 theme-light:text-slate-700 hover:bg-slate-800 theme-light:hover:bg-slate-200 transition-colors"
+                    >
+                      <Camera className="w-3 h-3 text-amber-400 theme-light:text-amber-600" />
+                      <span>存快照</span>
+                    </button>
+                  )}
+                </div>
+
+                {snapshots.length === 0 ? (
+                  <div className="px-4 py-4 text-center text-[11px] text-slate-500">
+                    暂无本地快照（Ctrl+S 或冲突/还原前会自动备份）
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-800/60 theme-light:divide-slate-200/80">
+                    {snapshots.slice(0, 20).map((snap) => (
+                      <button
+                        key={snap.id}
+                        type="button"
+                        onClick={() => handleInspectSnapshot(snap)}
+                        className="w-full px-3.5 py-2 text-left hover:bg-slate-800/60 theme-light:hover:bg-slate-200/60 transition-colors space-y-0.5"
+                      >
+                        <div className="text-xs text-slate-200 theme-light:text-slate-800 truncate">
+                          {snap.note || '手动保存的版本快照'}
+                        </div>
+                        <div className="text-[11px] text-slate-500 tabular-nums">
+                          {formatCommitDate(snap.timestamp)} · {snap.content.length.toLocaleString()} 字
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </section>
             </div>
           )}
 

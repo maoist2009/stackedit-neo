@@ -16,7 +16,6 @@ import {
   Bookmark,
   Share2,
   FolderOpen,
-  Camera,
   Layers,
   Github,
   Wand2,
@@ -35,7 +34,6 @@ interface HeaderProps {
   theme: AppTheme;
   onToggleTheme: () => void;
   isSaving: boolean;
-  onQuickSaveSnapshot: () => void;
   onOpenSearch: () => void;
   onQuickExport: () => void;
   isPwaInstallable?: boolean;
@@ -60,7 +58,6 @@ export const Header: React.FC<HeaderProps> = ({
   theme,
   onToggleTheme,
   isSaving,
-  onQuickSaveSnapshot,
   onOpenSearch,
   onQuickExport,
   isPwaInstallable,
@@ -226,17 +223,6 @@ export const Header: React.FC<HeaderProps> = ({
           <kbd className="hidden xl:inline text-[10px] bg-slate-800 theme-light:bg-slate-200 px-1 py-0.5 rounded border border-slate-700 theme-light:border-slate-300">
             ⌘K
           </kbd>
-        </button>
-
-        {/* Save Snapshot Button */}
-        <button
-          id="btn-header-snapshot"
-          onClick={onQuickSaveSnapshot}
-          title="保存当前快照版本 (Ctrl+S)"
-          className="p-1.5 sm:px-2 sm:py-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 theme-light:text-slate-600 theme-light:hover:bg-slate-100 text-xs font-medium flex items-center gap-1 transition-colors"
-        >
-          <Camera className="w-4 h-4 text-amber-400" />
-          <span className="hidden xl:inline">存快照</span>
         </button>
 
         {/* Quick Export .md */}

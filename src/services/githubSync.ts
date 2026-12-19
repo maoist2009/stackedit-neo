@@ -436,13 +436,16 @@ export async function fetchGitHubFile(
   owner: string,
   repo: string,
   filePath: string,
-  ref?: string
+  ref?: string,
+  overrideConfig?: Partial<Pick<GitProviderConfig, 'provider' | 'apiBase'>>
 ): Promise<{ path: string; sha: string; content: string; html_url?: string } | null> {
   const encoded = encodeGitHubPath(filePath);
   const query = ref ? `?ref=${encodeURIComponent(ref)}` : '';
   const resp = await githubApiFetch(
     token,
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encoded}${query}`
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encoded}${query}`,
+    undefined,
+    overrideConfig
   );
   if (resp.status === 404) return null;
   const data = await parseJsonSafe<{
@@ -464,7 +467,9 @@ export async function fetchGitHubFile(
     // GitHub Contents API omits content for files > 1MB (encoding: "none")
     const blobResp = await githubApiFetch(
       token,
-      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs/${data.sha}`
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs/${data.sha}`,
+      undefined,
+      overrideConfig
     );
     const blobData = await parseJsonSafe<{
       content?: string;
@@ -487,6 +492,131 @@ export async function fetchGitHubFile(
     content: decoded,
     html_url: data.html_url,
   };
+}
+
+export interface GitFileCommitItem {
+  sha: string;
+  shortSha: string;
+  message: string;
+  authorName: string;
+  authorEmail?: string;
+  date: string;
+  htmlUrl?: string;
+}
+
+const historicalFileCache = new Map<
+  string,
+  { path: string; sha: string; content: string; html_url?: string }
+>();
+
+/**
+ * Fetches commit history for a specific file path on a branch (works for GitHub & Gitea).
+ */
+export async function fetchGitFileCommits(params: {
+  token: string;
+  owner: string;
+  repo: string;
+  branch: string;
+  path: string;
+  perPage?: number;
+  page?: number;
+  overrideConfig?: Partial<Pick<GitProviderConfig, 'provider' | 'apiBase'>>;
+}): Promise<GitFileCommitItem[]> {
+  const saved = getSavedGitProviderConfig();
+  const provider = params.overrideConfig?.provider || saved.provider;
+  const perPage = params.perPage ?? 30;
+  const page = params.page ?? 1;
+  const qs = new URLSearchParams();
+  qs.set('path', params.path);
+  qs.set('sha', params.branch);
+  qs.set('page', String(page));
+  if (provider === 'gitea') {
+    qs.set('limit', String(perPage));
+  } else {
+    qs.set('per_page', String(perPage));
+  }
+
+  const resp = await githubApiFetch(
+    params.token,
+    `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/commits?${qs.toString()}`,
+    undefined,
+    params.overrideConfig
+  );
+  if (resp.status === 404 || resp.status === 409) {
+    // 409 on GitHub indicates an empty repository
+    return [];
+  }
+  const data = await parseJsonSafe<unknown>(resp);
+  if (!resp.ok) {
+    const msg =
+      data && typeof data === 'object' && 'message' in data
+        ? String((data as { message?: unknown }).message || '')
+        : '';
+    throw new Error(msg || `获取提交历史失败 (HTTP ${resp.status})`);
+  }
+  if (!Array.isArray(data)) return [];
+
+  return data
+    .map((entry): GitFileCommitItem | null => {
+      if (!entry || typeof entry !== 'object') return null;
+      const obj = entry as Record<string, unknown>;
+      const sha = String(obj['sha'] || '');
+      if (!sha) return null;
+      const commitObj = (obj['commit'] as Record<string, unknown> | undefined) || {};
+      const authorObj =
+        (commitObj['author'] as Record<string, unknown> | undefined) ||
+        (obj['author'] as Record<string, unknown> | undefined) ||
+        {};
+      const message = String(commitObj['message'] || obj['message'] || '(无提交说明)').trim();
+      const authorName = String(
+        authorObj['name'] || authorObj['login'] || authorObj['username'] || '未知作者'
+      );
+      const authorEmail = authorObj['email'] ? String(authorObj['email']) : undefined;
+      const date = String(authorObj['date'] || obj['created'] || '');
+      const htmlUrl = obj['html_url'] ? String(obj['html_url']) : undefined;
+      return {
+        sha,
+        shortSha: sha.slice(0, 7),
+        message,
+        authorName,
+        authorEmail,
+        date,
+        htmlUrl,
+      };
+    })
+    .filter((item): item is GitFileCommitItem => item !== null);
+}
+
+/**
+ * Fetches immutable file content at a specific commit SHA with in-memory caching.
+ */
+export async function fetchGitFileAtCommit(params: {
+  token: string;
+  owner: string;
+  repo: string;
+  path: string;
+  commitSha: string;
+  overrideConfig?: Partial<Pick<GitProviderConfig, 'provider' | 'apiBase'>>;
+}): Promise<{ path: string; sha: string; content: string; html_url?: string } | null> {
+  const saved = getSavedGitProviderConfig();
+  const provider = params.overrideConfig?.provider || saved.provider;
+  const apiBase = (params.overrideConfig?.apiBase || saved.apiBase).replace(/\/+$/, '');
+  const cacheKey = `${provider}:${apiBase}:${params.owner}/${params.repo}@${params.commitSha}:${params.path}`;
+  const cached = historicalFileCache.get(cacheKey);
+  if (cached) return cached;
+
+  const file = await fetchGitHubFile(
+    params.token,
+    params.owner,
+    params.repo,
+    params.path,
+    params.commitSha,
+    params.overrideConfig
+  );
+  if (file) {
+    historicalFileCache.set(cacheKey, file);
+  }
+  return file;
 }
 
 export type PushGitHubResult =

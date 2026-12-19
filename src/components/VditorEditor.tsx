@@ -232,7 +232,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
       window.addEventListener('pointercancel', endHandler);
     };
 
-    // Parse headings from markdown content for the Outline / TOC
+    // Parse headings from markdown content for the Outline / TOC (with inclusive subtree word counts)
     const parseHeadings = (markdownText: string): TOCHeading[] => {
       const lines = markdownText.split('\n');
       const results: TOCHeading[] = [];
@@ -256,6 +256,32 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
           });
         }
       });
+
+      const countWords = (text: string): number => {
+        if (!text) return 0;
+        const cjk = (text.match(/[\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
+        const latin = (
+          text
+            .replace(/[\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af]/g, ' ')
+            .match(/[a-zA-Z0-9_\u00C0-\u00FF'-]+/g) || []
+        ).length;
+        return cjk + latin;
+      };
+
+      // Inclusive subtree word count per section (from heading line + 1 until next heading with level <= current)
+      for (let i = 0; i < results.length; i++) {
+        const cur = results[i];
+        const startLine = (cur.line ?? 0) + 1;
+        let endLine = lines.length;
+        for (let j = i + 1; j < results.length; j++) {
+          if (results[j].level <= cur.level) {
+            endLine = results[j].line ?? lines.length;
+            break;
+          }
+        }
+        const sectionBody = lines.slice(startLine, endLine).join('\n');
+        cur.wordCount = countWords(sectionBody);
+      }
       return results;
     };
 
@@ -296,7 +322,6 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
           window.scrollTo(0, 0);
         }
         const root = containerRef.current;
-        const paneClasses = ['vditor-sv', 'vditor-preview', 'vditor-ir', 'vditor-wysiwyg'];
         const shellSelectors = [
           '#stackedit-app',
           '#editor-workspace',
@@ -312,7 +337,10 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
         });
         let cur: HTMLElement | null = root;
         while (cur) {
-          const isEditorPane = paneClasses.some((cls) => cur!.classList.contains(cls));
+          const isEditorPane =
+            cur.classList.contains('vditor-sv') ||
+            cur.classList.contains('vditor-preview') ||
+            cur.classList.contains('vditor-reset');
           if (!isEditorPane) {
             els.add(cur);
           }
@@ -331,14 +359,35 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
         const isVisible = (el: HTMLElement | null) =>
           Boolean(el && window.getComputedStyle(el).display !== 'none' && el.clientHeight > 0);
 
+        const findScrollPane = (el: HTMLElement, fallbackPane: HTMLElement): HTMLElement => {
+          let cur: HTMLElement | null = el.parentElement;
+          while (cur && cur !== root) {
+            if (
+              cur.classList.contains('vditor-reset') ||
+              cur.classList.contains('vditor-preview') ||
+              cur.classList.contains('vditor-sv')
+            ) {
+              if (cur.scrollHeight > cur.clientHeight + 2) return cur;
+            }
+            const cs = window.getComputedStyle(cur);
+            if (
+              (cs.overflowY === 'auto' || cs.overflowY === 'scroll' || cs.overflowY === 'overlay') &&
+              cur.scrollHeight > cur.clientHeight + 2
+            ) {
+              return cur;
+            }
+            cur = cur.parentElement;
+          }
+          return fallbackPane;
+        };
+
         const scrollRectIntoPane = (
           pane: HTMLElement,
           rect: DOMRect,
           align: 'start' | 'center'
         ) => {
-          if (pane.scrollHeight <= pane.clientHeight) return;
           const paneRect = pane.getBoundingClientRect();
-          const offset = align === 'start' ? 16 : pane.clientHeight * 0.35;
+          const offset = align === 'start' ? 18 : pane.clientHeight * 0.35;
           const nextTop = pane.scrollTop + (rect.top - paneRect.top) - offset;
           pane.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' });
         };
@@ -367,13 +416,57 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
           });
         };
 
+        const normalizeText = (raw: string): string =>
+          raw
+            .replace(/^#{1,6}\s+/, '')
+            .replace(/[*_~`\\]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .toLowerCase();
+
+        const getHeadingCleanText = (el: HTMLElement): string => {
+          // Clone to strip hidden/expanded IR markdown markers before comparing
+          const clone = el.cloneNode(true) as HTMLElement;
+          clone
+            .querySelectorAll('.vditor-ir__marker, .vditor-wysiwyg__marker')
+            .forEach((m) => m.remove());
+          return normalizeText(clone.textContent || el.innerText || '');
+        };
+
+        // Determine occurrence index among same-level headings with identical normalized text
+        const targetNorm = normalizeText(heading.text);
+        let occurrence = 0;
+        try {
+          if (heading.line !== undefined && vditorRef.current && isReadyRef.current) {
+            const mdLines = vditorRef.current.getValue().split('\n');
+            let inCode = false;
+            for (let i = 0; i < Math.min(heading.line, mdLines.length); i++) {
+              if (/^\s{0,3}(`{3,}|~{3,})/.test(mdLines[i])) {
+                inCode = !inCode;
+                continue;
+              }
+              if (inCode) continue;
+              const m = mdLines[i].match(/^(#{1,6})\s+(.+)$/);
+              if (m && m[1].length === heading.level && normalizeText(m[2]) === targetNorm) {
+                occurrence++;
+              }
+            }
+          }
+        } catch {
+          occurrence = 0;
+        }
+
         const matchHeadingInPane = (pane: HTMLElement): HTMLElement | null => {
-          const targetLower = heading.text.trim().toLowerCase();
-          const headingElements = pane.querySelectorAll(`h${heading.level}`);
-          for (let i = 0; i < headingElements.length; i++) {
-            const el = headingElements[i] as HTMLElement;
-            const txt = el.innerText.trim().toLowerCase();
-            if (txt && (txt.includes(targetLower) || targetLower.includes(txt))) {
+          const headingElements = Array.from(pane.querySelectorAll(`h${heading.level}`)) as HTMLElement[];
+          const exactMatches = headingElements.filter(
+            (el) => getHeadingCleanText(el) === targetNorm
+          );
+          if (exactMatches.length > 0) {
+            return exactMatches[Math.min(occurrence, exactMatches.length - 1)];
+          }
+          for (const el of headingElements) {
+            const txt = getHeadingCleanText(el);
+            if (txt && targetNorm && (txt.includes(targetNorm) || targetNorm.includes(txt))) {
               return el;
             }
           }
@@ -396,7 +489,9 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
                   range.setStart(node, i);
                   range.setEnd(node, end);
                   const rect = range.getBoundingClientRect();
-                  scrollRectIntoPane(svPane, rect, 'start');
+                  if (svPane.scrollHeight > svPane.clientHeight + 2) {
+                    scrollRectIntoPane(svPane, rect, 'start');
+                  }
                   flashElement(node.parentElement);
                   return;
                 } catch {
@@ -410,7 +505,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
             const val = vditorRef.current && isReadyRef.current ? vditorRef.current.getValue() : '';
             const totalLines = Math.max(1, val.split('\n').length);
             const ratio = Math.min(1, Math.max(0, (oneBasedLine - 1) / Math.max(1, totalLines - 1)));
-            if (svPane.scrollHeight > svPane.clientHeight) {
+            if (svPane.scrollHeight > svPane.clientHeight + 2) {
               svPane.scrollTo({
                 top: Math.max(0, ratio * (svPane.scrollHeight - svPane.clientHeight)),
                 behavior: 'smooth',
@@ -423,14 +518,17 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
 
         const svEl = root.querySelector('.vditor-sv') as HTMLElement | null;
         const previewEl = root.querySelector('.vditor-preview') as HTMLElement | null;
-        const irEl = root.querySelector('.vditor-ir') as HTMLElement | null;
-        const wyEl = root.querySelector('.vditor-wysiwyg') as HTMLElement | null;
+        const irResetEl = root.querySelector('.vditor-ir > pre.vditor-reset') as HTMLElement | null;
+        const wyResetEl = root.querySelector('.vditor-wysiwyg > pre.vditor-reset') as HTMLElement | null;
+        const irEl = irResetEl || (root.querySelector('.vditor-ir') as HTMLElement | null);
+        const wyEl = wyResetEl || (root.querySelector('.vditor-wysiwyg') as HTMLElement | null);
 
-        // Scroll strictly inside visible Vditor panes — NEVER call native scrollIntoView()
+        // Scroll strictly inside actual scrollable Vditor panes — NEVER call native scrollIntoView()
         if (isVisible(previewEl)) {
           const hit = matchHeadingInPane(previewEl!);
           if (hit) {
-            scrollRectIntoPane(previewEl!, hit.getBoundingClientRect(), 'start');
+            const pane = findScrollPane(hit, previewEl!);
+            scrollRectIntoPane(pane, hit.getBoundingClientRect(), 'start');
             flashElement(hit);
           }
         }
@@ -441,14 +539,16 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
         if (isVisible(irEl)) {
           const hit = matchHeadingInPane(irEl!);
           if (hit) {
-            scrollRectIntoPane(irEl!, hit.getBoundingClientRect(), 'start');
+            const pane = findScrollPane(hit, irEl!);
+            scrollRectIntoPane(pane, hit.getBoundingClientRect(), 'start');
             flashElement(hit);
           }
         }
         if (isVisible(wyEl)) {
           const hit = matchHeadingInPane(wyEl!);
           if (hit) {
-            scrollRectIntoPane(wyEl!, hit.getBoundingClientRect(), 'start');
+            const pane = findScrollPane(hit, wyEl!);
+            scrollRectIntoPane(pane, hit.getBoundingClientRect(), 'start');
             flashElement(hit);
           }
         }
@@ -484,6 +584,28 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
           });
         };
 
+        const findScrollPane = (el: HTMLElement | null, fallback: HTMLElement): HTMLElement => {
+          let cur: HTMLElement | null = el;
+          while (cur && cur !== root) {
+            if (
+              cur.classList.contains('vditor-reset') ||
+              cur.classList.contains('vditor-preview') ||
+              cur.classList.contains('vditor-sv')
+            ) {
+              if (cur.scrollHeight > cur.clientHeight + 2) return cur;
+            }
+            const cs = window.getComputedStyle(cur);
+            if (
+              (cs.overflowY === 'auto' || cs.overflowY === 'scroll' || cs.overflowY === 'overlay') &&
+              cur.scrollHeight > cur.clientHeight + 2
+            ) {
+              return cur;
+            }
+            cur = cur.parentElement;
+          }
+          return fallback;
+        };
+
         const rawSnippet = (target.snippet || '').trim();
         const candidateNeedles: string[] = [];
         if (rawSnippet) {
@@ -512,13 +634,15 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
 
         const svEl = root.querySelector('.vditor-sv') as HTMLElement | null;
         const previewEl = root.querySelector('.vditor-preview') as HTMLElement | null;
-        const irEl = root.querySelector('.vditor-ir') as HTMLElement | null;
-        const wyEl = root.querySelector('.vditor-wysiwyg') as HTMLElement | null;
+        const irResetEl = root.querySelector('.vditor-ir > pre.vditor-reset') as HTMLElement | null;
+        const wyResetEl = root.querySelector('.vditor-wysiwyg > pre.vditor-reset') as HTMLElement | null;
+        const irEl = irResetEl || (root.querySelector('.vditor-ir') as HTMLElement | null);
+        const wyEl = wyResetEl || (root.querySelector('.vditor-wysiwyg') as HTMLElement | null);
 
         const isVisible = (el: HTMLElement | null) =>
           Boolean(el && window.getComputedStyle(el).display !== 'none' && el.clientHeight > 0);
 
-        // Helper: find text match inside a root element via TreeWalker and scroll ONLY that pane
+        // Helper: find text match inside a root element via TreeWalker and scroll ONLY its real scroll pane
         const selectTextInRoot = (
           scope: HTMLElement,
           needles: string[],
@@ -540,6 +664,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
                 const blockEl =
                   (parent?.closest('p,h1,h2,h3,h4,h5,h6,li,blockquote,pre,tr,div[data-block]') as HTMLElement | null) ||
                   parent;
+                const scrollPane = findScrollPane(blockEl || parent, scope);
                 try {
                   const range = document.createRange();
                   range.setStart(node, idx);
@@ -552,19 +677,23 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
                     }
                   }
                   const rect = range.getBoundingClientRect();
-                  const scopeRect = scope.getBoundingClientRect();
-                  if (scope.scrollHeight > scope.clientHeight) {
+                  const scopeRect = scrollPane.getBoundingClientRect();
+                  if (scrollPane.scrollHeight > scrollPane.clientHeight + 2) {
                     const nextTop =
-                      scope.scrollTop + (rect.top - scopeRect.top) - scope.clientHeight * 0.35;
-                    scope.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' });
+                      scrollPane.scrollTop +
+                      (rect.top - scopeRect.top) -
+                      scrollPane.clientHeight * 0.35;
+                    scrollPane.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' });
                   }
                 } catch {
-                  if (blockEl && scope.scrollHeight > scope.clientHeight) {
+                  if (blockEl && scrollPane.scrollHeight > scrollPane.clientHeight + 2) {
                     const blockRect = blockEl.getBoundingClientRect();
-                    const scopeRect = scope.getBoundingClientRect();
+                    const scopeRect = scrollPane.getBoundingClientRect();
                     const nextTop =
-                      scope.scrollTop + (blockRect.top - scopeRect.top) - scope.clientHeight * 0.35;
-                    scope.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' });
+                      scrollPane.scrollTop +
+                      (blockRect.top - scopeRect.top) -
+                      scrollPane.clientHeight * 0.35;
+                    scrollPane.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' });
                   }
                 }
                 flashElement(blockEl);
@@ -581,6 +710,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
           updateSelection = true
         ) => {
           if (!scope || !lineNum || lineNum < 1) return;
+          const scrollPane = findScrollPane(scope, scope);
           const ratio = Math.min(1, Math.max(0, (lineNum - 1) / Math.max(1, totalLines - 1)));
           if (scope.classList.contains('vditor-sv')) {
             const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
@@ -605,7 +735,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
                     }
                     const rect = range.getBoundingClientRect();
                     const scopeRect = scope.getBoundingClientRect();
-                    if (scope.scrollHeight > scope.clientHeight) {
+                    if (scope.scrollHeight > scope.clientHeight + 2) {
                       scope.scrollTo({
                         top: Math.max(
                           0,
@@ -624,9 +754,9 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
               }
             }
           }
-          if (scope.scrollHeight > scope.clientHeight) {
-            scope.scrollTo({
-              top: Math.max(0, ratio * (scope.scrollHeight - scope.clientHeight)),
+          if (scrollPane.scrollHeight > scrollPane.clientHeight + 2) {
+            scrollPane.scrollTo({
+              top: Math.max(0, ratio * (scrollPane.scrollHeight - scrollPane.clientHeight)),
               behavior: 'smooth',
             });
           }

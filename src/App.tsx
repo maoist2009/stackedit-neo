@@ -54,6 +54,7 @@ import { GitHubConflictModal } from './components/GitHubConflictModal';
 import { MasterTocModal } from './components/MasterTocModal';
 import { MoveCopyDocModal, MoveCopyMode } from './components/MoveCopyDocModal';
 import { AgentPeekTarget, AgentReplaceModal } from './components/AgentReplaceModal';
+import { GitHistoryDiffModal, HistoryViewerTarget } from './components/GitHistoryDiffModal';
 
 export default function App() {
   // Persistence state
@@ -86,6 +87,7 @@ export default function App() {
     mode: MoveCopyMode;
     docId: string;
   } | null>(null);
+  const [historyViewerTarget, setHistoryViewerTarget] = useState<HistoryViewerTarget | null>(null);
 
   // GitHub Auth & Sync state (Option A: token stored locally, direct api.github.com)
   const [githubToken, setGithubToken] = useState<string | null>(() => getSavedGitHubToken());
@@ -307,46 +309,6 @@ export default function App() {
     setDocs(updated);
     StorageService.saveDocs(updated);
     setActiveDocId(newDoc.id);
-  };
-
-  // Generate or update Notebook Master TOC document
-  const handleGenerateMasterTocDoc = (
-    folderId: string | 'all',
-    scopeTitle: string,
-    markdown: string
-  ) => {
-    const targetFolderId = folderId !== 'all' && folderId !== 'unfiled' ? folderId : undefined;
-    const docTitle = `📚 总目录 - ${scopeTitle}`;
-    const existing = docs.find(
-      (d) => !d.trashed && d.title === docTitle && d.folderId === targetFolderId
-    );
-
-    if (existing) {
-      const updated = docs.map((d) =>
-        d.id === existing.id ? { ...d, content: markdown, updatedAt: Date.now() } : d
-      );
-      latestDocsRef.current = updated;
-      setDocs(updated);
-      StorageService.saveDocs(updated);
-      setActiveDocId(existing.id);
-      if (currentDoc?.id === existing.id && editorRef.current) {
-        editorRef.current.setValue(markdown);
-      }
-    } else {
-      const tocDoc: DocItem = {
-        id: 'doc-toc-' + Date.now(),
-        title: docTitle,
-        content: markdown,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        folderId: targetFolderId,
-      };
-      const updated = [tocDoc, ...docs];
-      latestDocsRef.current = updated;
-      setDocs(updated);
-      StorageService.saveDocs(updated);
-      setActiveDocId(tocDoc.id);
-    }
   };
 
   // Create new folder (optionally nested under parentId)
@@ -1671,16 +1633,64 @@ export default function App() {
 
   const handleRestoreSnapshot = (snapshot: SnapshotItem) => {
     if (!currentDoc) return;
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+    setIsSaving(false);
     if (editorRef.current) {
       editorRef.current.setValue(snapshot.content);
     }
-    const updated = docs.map((d) =>
-      d.id === currentDoc.id
-        ? { ...d, content: snapshot.content, updatedAt: Date.now() }
-        : d
+    setDocs((prev) => {
+      const updated = prev.map((d) =>
+        d.id === currentDoc.id
+          ? { ...d, content: snapshot.content, updatedAt: Date.now() }
+          : d
+      );
+      latestDocsRef.current = updated;
+      StorageService.saveDocs(updated);
+      return updated;
+    });
+  };
+
+  // Safe restore from Git history or local snapshot:
+  // Always auto-backs up current local content, and preserves the latest githubSync.lastSyncedSha
+  // so restoring produces a normal pending Commit (never force-pushes or rewrites Git history).
+  const handleRestoreHistoryVersion = (content: string, note: string) => {
+    if (!currentDoc) return;
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+    setIsSaving(false);
+
+    StorageService.addSnapshot({
+      docId: currentDoc.id,
+      title: currentDoc.title,
+      content: currentDoc.content,
+      note: '还原历史版本前自动备份',
+    });
+    setSnapshots(StorageService.getSnapshots());
+
+    if (editorRef.current) {
+      editorRef.current.setValue(content);
+    }
+    setDocs((prev) => {
+      const updated = prev.map((d) =>
+        d.id === currentDoc.id
+          ? { ...d, content, updatedAt: Date.now() }
+          : d
+      );
+      latestDocsRef.current = updated;
+      StorageService.saveDocs(updated);
+      return updated;
+    });
+    showImportToast(
+      'success',
+      currentDoc.githubSync
+        ? `${note}（已保留最新 SHA，请按正常流程 Commit）`
+        : `${note}（已自动备份原内容）`
     );
-    setDocs(updated);
-    StorageService.saveDocs(updated);
   };
 
   const handleDeleteSnapshot = (id: string) => {
@@ -1830,7 +1840,6 @@ export default function App() {
           setSettings((s) => ({ ...s, theme: s.theme === 'dark' ? 'light' : 'dark' }))
         }
         isSaving={isSaving}
-        onQuickSaveSnapshot={handleQuickSaveSnapshot}
         onOpenSearch={() => setIsSearchModalOpen(true)}
         onOpenAgentReplace={() => {
           setAgentPeekState(null);
@@ -1937,8 +1946,12 @@ export default function App() {
           isPwaInstallable={!isPwaInstalled && isPwaInstallable}
           onInstallPwa={() => void installPwa()}
           githubConnected={githubConnected}
+          githubToken={githubToken}
           githubUser={githubUser}
           onOpenGitHubSync={() => setIsGitHubModalOpen(true)}
+          snapshots={snapshots.filter((s) => s.docId === currentDoc?.id)}
+          onQuickSaveSnapshot={handleQuickSaveSnapshot}
+          onOpenHistoryViewer={(target) => setHistoryViewerTarget(target)}
         />
       </div>
 
@@ -2014,8 +2027,13 @@ export default function App() {
         onCommitFolderScope={handleCommitFolderScope}
         onSelectDoc={(id) => setActiveDocId(id)}
         onJumpToDocHeading={handleJumpToDocHeading}
-        onGenerateMasterTocDoc={handleGenerateMasterTocDoc}
         onDownloadScopeZip={(scopeId) => void handleDownloadFolderZip(scopeId)}
+      />
+
+      <GitHistoryDiffModal
+        target={historyViewerTarget}
+        onClose={() => setHistoryViewerTarget(null)}
+        onRestoreVersion={handleRestoreHistoryVersion}
       />
 
       <AgentReplaceModal
