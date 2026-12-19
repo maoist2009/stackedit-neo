@@ -1,0 +1,207 @@
+import { DocItem, DocumentStats, FolderItem } from '../types';
+
+export function calculateDocumentStats(content: string): DocumentStats {
+  if (!content) {
+    return {
+      chars: 0,
+      charsNoSpaces: 0,
+      words: 0,
+      lines: 1,
+      paragraphs: 0,
+      readingTimeMinutes: 0,
+      headings: 0,
+    };
+  }
+
+  const chars = content.length;
+  const charsNoSpaces = content.replace(/\s/g, '').length;
+
+  // Words count calculation (supporting both CJK and Latin words)
+  const cjkChars = (content.match(/[\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af]/g) || []).length;
+  const nonCjkWords = (content.replace(/[\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af]/g, ' ').match(/[a-zA-Z0-9_\u00C0-\u00FF'-]+/g) || []).length;
+  const words = cjkChars + nonCjkWords;
+
+  const lines = content.split('\n').length;
+  const paragraphs = content.split(/\n\s*\n/).filter((p) => p.trim().length > 0).length;
+  const headings = (content.match(/^#{1,6}\s+.+$/gm) || []).length;
+
+  // Reading time estimate (average 300 words/cjk per minute)
+  const readingTimeMinutes = Math.max(1, Math.ceil(words / 280));
+
+  return {
+    chars,
+    charsNoSpaces,
+    words,
+    lines,
+    paragraphs,
+    readingTimeMinutes,
+    headings,
+  };
+}
+
+export function downloadFile(filename: string, content: string, mimeType: string) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+export function exportAsMarkdown(doc: DocItem) {
+  const safeTitle = doc.title.replace(/[\\/:*?"<>|]/g, '_').trim() || 'Untitled';
+  downloadFile(`${safeTitle}.md`, doc.content, 'text/markdown;charset=utf-8');
+}
+
+export function exportAsHtml(doc: DocItem, renderedHtml: string, title: string) {
+  const safeTitle = (title || doc.title || 'StackEdit Document').replace(/[\\/:*?"<>|]/g, '_').trim();
+  
+  const fullHtml = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${escapeHtml(safeTitle)}</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/vditor@3.11.3/dist/index.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" />
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      line-height: 1.6;
+      color: #24292e;
+      background-color: #ffffff;
+      padding: 40px 20px;
+      margin: 0;
+    }
+    .markdown-body {
+      box-sizing: border-box;
+      min-width: 200px;
+      max-width: 900px;
+      margin: 0 auto;
+      padding: 45px;
+      border: 1px solid #e1e4e8;
+      border-radius: 8px;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.05);
+    }
+    @media (max-width: 767px) {
+      .markdown-body {
+        padding: 20px;
+        border: none;
+        box-shadow: none;
+      }
+      body {
+        padding: 10px;
+      }
+    }
+    @media print {
+      body {
+        padding: 0;
+      }
+      .markdown-body {
+        border: none;
+        box-shadow: none;
+        max-width: 100%;
+        padding: 0;
+      }
+    }
+  </style>
+</head>
+<body>
+  <article class="markdown-body vditor-reset">
+    ${renderedHtml || '<h1>' + escapeHtml(safeTitle) + '</h1>'}
+  </article>
+</body>
+</html>`;
+
+  downloadFile(`${safeTitle}.html`, fullHtml, 'text/html;charset=utf-8');
+}
+
+export function printDocument(renderedHtml: string, title: string) {
+  const printWindow = window.open('', '_blank');
+  if (!printWindow) return;
+
+  printWindow.document.write(`<!DOCTYPE html>
+<html>
+<head>
+  <title>${escapeHtml(title)}</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/vditor@3.11.3/dist/index.css" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css" />
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+      padding: 20px;
+      color: #111827;
+      background: #ffffff;
+    }
+    .vditor-reset {
+      max-width: 800px;
+      margin: 0 auto;
+    }
+    @page {
+      margin: 20mm;
+    }
+  </style>
+</head>
+<body>
+  <div class="vditor-reset">
+    ${renderedHtml}
+  </div>
+  <script>
+    window.onload = function() {
+      setTimeout(function() {
+        window.print();
+        window.close();
+      }, 500);
+    };
+  </script>
+</body>
+</html>`);
+  printWindow.document.close();
+}
+
+export function exportWorkspaceBackup(docs: DocItem[], folders: FolderItem[]) {
+  const data = {
+    appName: 'StackEdit MD Editor',
+    exportedAt: new Date().toISOString(),
+    version: '2.0',
+    docs,
+    folders,
+  };
+  const jsonStr = JSON.stringify(data, null, 2);
+  const dateStr = new Date().toISOString().slice(0, 10);
+  downloadFile(`stackedit_workspace_backup_${dateStr}.json`, jsonStr, 'application/json;charset=utf-8');
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+    const textArea = document.createElement('textarea');
+    textArea.value = text;
+    textArea.style.position = 'fixed';
+    textArea.style.opacity = '0';
+    document.body.appendChild(textArea);
+    textArea.focus();
+    textArea.select();
+    const successful = document.execCommand('copy');
+    document.body.removeChild(textArea);
+    return successful;
+  } catch (err) {
+    console.error('Failed to copy text: ', err);
+    return false;
+  }
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}

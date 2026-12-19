@@ -1,0 +1,6 @@
+{
+  "name": "StackEdit MD Editor",
+  "description": "A high-performance PWA Markdown editor inspired by StackEdit with left/right sidebars, document workspaces, and advanced Vditor engine.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
