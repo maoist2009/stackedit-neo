@@ -1,6 +1,19 @@
 export type EditorMode = 'wysiwyg' | 'ir' | 'sv';
 export type AppTheme = 'dark' | 'light';
 
+export type GitProviderType = 'github' | 'ghe' | 'gitea';
+
+export type GitCommitMode = 'manual' | 'interval';
+
+export interface GitSyncPreferences {
+  defaultRepoFull: string;
+  defaultBranch: string;
+  commitMode: GitCommitMode;
+  autoCommitMinutes: number;
+  autoBindTree: boolean;
+  lastAutoCommitAt?: number;
+}
+
 export interface GitHubSyncMeta {
   owner: string;
   repo: string;
@@ -10,6 +23,9 @@ export interface GitHubSyncMeta {
   lastSyncedContent: string;
   lastSyncedAt: number;
   htmlUrl?: string;
+  provider?: GitProviderType;
+  apiBase?: string;
+  customPath?: boolean;
 }
 
 export interface DocItem {

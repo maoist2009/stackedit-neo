@@ -54,10 +54,9 @@ function deriveMovedGitHubPath(
   const cleanSegments = targetFolderPathSegments
     .map((seg) =>
       seg
-        .replace(/[\u{1F300}-\u{1FAFF}]/gu, '')
-        .replace(/[\\/:*?"<>|]/g, '-')
+        .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-')
+        .replace(/\.+$/g, '')
         .trim()
-        .replace(/\s+/g, '-')
     )
     .filter(Boolean);
   return cleanSegments.length > 0 ? `${cleanSegments.join('/')}/${filename}` : filename;
@@ -88,7 +87,7 @@ export const MoveCopyDocModal: React.FC<MoveCopyDocModalProps> = ({
     setNewTitle(mode === 'copy' ? `${doc.title} (副本)` : doc.title);
 
     if (doc.githubSync) {
-      setSyncGitHub(false);
+      setSyncGitHub(Boolean(githubConnected));
       setGitHubPath(
         mode === 'copy'
           ? deriveSiblingGitHubPath(doc.githubSync.path, '-copy')
@@ -98,7 +97,7 @@ export const MoveCopyDocModal: React.FC<MoveCopyDocModalProps> = ({
       setSyncGitHub(false);
       setGitHubPath('');
     }
-  }, [isOpen, doc, mode]);
+  }, [isOpen, doc, mode, githubConnected]);
 
   const orderedTreeFolders = useMemo(() => {
     const byId = new Map(folders.map((f) => [f.id, f]));
@@ -146,8 +145,12 @@ export const MoveCopyDocModal: React.FC<MoveCopyDocModalProps> = ({
       setNewTitle(sameFolder ? `${doc.title} (副本)` : doc.title);
     }
     if (doc.githubSync && mode === 'move') {
-      const targetEntry = orderedTreeFolders.find((item) => item.folder.id === folderId);
-      setGitHubPath(deriveMovedGitHubPath(doc.githubSync.path, targetEntry?.pathSegments));
+      if (folderId === (doc.folderId || '')) {
+        setGitHubPath(doc.githubSync.path);
+      } else {
+        const targetEntry = orderedTreeFolders.find((item) => item.folder.id === folderId);
+        setGitHubPath(deriveMovedGitHubPath(doc.githubSync.path, targetEntry?.pathSegments));
+      }
     }
   };
 
@@ -169,11 +172,17 @@ export const MoveCopyDocModal: React.FC<MoveCopyDocModalProps> = ({
     setSubmitting(true);
     try {
       if (isMove) {
+        const normalizedTargetGitPath = gitHubPath.trim().replace(/^\/+/, '');
+        const shouldMoveGit =
+          hasGitHub &&
+          syncGitHub &&
+          Boolean(normalizedTargetGitPath) &&
+          normalizedTargetGitPath !== doc.githubSync?.path;
         await onConfirmMove({
           docId: doc.id,
           targetFolderId: normalizedFolderId,
-          syncGitHubMove: hasGitHub && syncGitHub,
-          newGitHubPath: gitHubPath.trim(),
+          syncGitHubMove: shouldMoveGit,
+          newGitHubPath: normalizedTargetGitPath,
         });
       } else {
         await onConfirmCopy({

@@ -19,6 +19,7 @@ import {
   Camera,
   Layers,
   Github,
+  Wand2,
 } from 'lucide-react';
 import { DocItem, EditorMode, AppTheme } from '../types';
 
@@ -41,7 +42,10 @@ interface HeaderProps {
   onInstallPwa?: () => void;
   githubConnected?: boolean;
   githubSyncing?: boolean;
+  pendingCommitCount?: number;
+  commitMode?: 'manual' | 'interval';
   onOpenGitHubSync?: () => void;
+  onOpenAgentReplace?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -63,7 +67,10 @@ export const Header: React.FC<HeaderProps> = ({
   onInstallPwa,
   githubConnected,
   githubSyncing,
+  pendingCommitCount = 0,
+  commitMode = 'manual',
   onOpenGitHubSync,
+  onOpenAgentReplace,
 }) => {
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [tempTitle, setTempTitle] = useState('');
@@ -243,33 +250,48 @@ export const Header: React.FC<HeaderProps> = ({
           <span className="hidden md:inline">导出</span>
         </button>
 
-        {/* GitHub Sync Button */}
+        {/* Agent Replace Workbench */}
+        {onOpenAgentReplace && (
+          <button
+            id="btn-header-agent-replace"
+            onClick={onOpenAgentReplace}
+            title="打开 Agent 精准替换工作台 (FIND/REPLACE/SEARCH)"
+            className="p-1.5 sm:px-2.5 sm:py-1.5 rounded-lg text-slate-400 hover:text-violet-300 hover:bg-violet-500/15 theme-light:text-slate-600 theme-light:hover:text-violet-700 theme-light:hover:bg-violet-50 text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Wand2 className="w-4 h-4 text-violet-400 theme-light:text-violet-600" />
+            <span className="hidden md:inline">Agent替换</span>
+          </button>
+        )}
+
+        {/* Git Sync / Commit Button */}
         {onOpenGitHubSync && (
           <button
             id="btn-header-github-sync"
             onClick={onOpenGitHubSync}
             title={
-              currentDoc?.githubSync
-                ? `GitHub 同步 (${currentDoc.githubSync.owner}/${currentDoc.githubSync.repo})`
-                : '连接 GitHub 仓库双向同步'
+              githubConnected
+                ? `Git 仓库同步（${commitMode === 'interval' ? '定时自动 Commit' : '手动 Commit'} · ${pendingCommitCount} 篇待提交）`
+                : '连接 Git 仓库（支持 Private 与自建仓库）'
             }
-            className={`p-1.5 sm:px-2.5 sm:py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors border ${
-              currentDoc?.githubSync
-                ? currentDoc.content === currentDoc.githubSync.lastSyncedContent
-                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400 hover:bg-emerald-500/20'
-                  : 'bg-amber-500/15 border-amber-500/40 text-amber-400 hover:bg-amber-500/25'
-                : githubConnected
-                ? 'bg-slate-800 border-slate-700 text-sky-400 hover:bg-slate-700'
-                : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800 theme-light:text-slate-600 theme-light:hover:bg-slate-100'
+            className={`p-1.5 sm:px-2.5 sm:py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors border whitespace-nowrap shrink-0 ${
+              githubConnected && pendingCommitCount > 0
+                ? 'bg-amber-500/15 border-amber-500/40 text-amber-400 theme-light:text-amber-700 hover:bg-amber-500/25'
+                : currentDoc?.githubSync
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400 theme-light:text-emerald-700 hover:bg-emerald-500/20'
+                  : githubConnected
+                    ? 'bg-slate-800 border-slate-700 text-sky-400 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:border-slate-300 theme-light:text-sky-700'
+                    : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800 theme-light:text-slate-600 theme-light:hover:bg-slate-100'
             }`}
           >
             <Github className={`w-4 h-4 ${githubSyncing ? 'animate-pulse' : ''}`} />
             <span className="hidden md:inline">
-              {currentDoc?.githubSync
-                ? currentDoc.content === currentDoc.githubSync.lastSyncedContent
+              {githubConnected && pendingCommitCount > 0
+                ? `Commit (${pendingCommitCount})`
+                : currentDoc?.githubSync
                   ? '已同步'
-                  : '待同步'
-                : 'GitHub'}
+                  : githubConnected
+                    ? 'Git已连'
+                    : 'Git同步'}
             </span>
           </button>
         )}

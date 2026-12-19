@@ -23,6 +23,7 @@ import {
   Github,
   ChevronsDownUp,
   ChevronsUpDown,
+  Download,
 } from 'lucide-react';
 import { DocItem, FolderItem, SnapshotItem } from '../types';
 
@@ -47,6 +48,7 @@ interface LeftSidebarProps {
   onPermanentDeleteDoc: (id: string) => void;
   onImportFiles: (files: FileList) => void;
   onOpenMasterToc: (scopeId: string) => void;
+  onDownloadFolderZip: (scopeId: string) => void;
   snapshots: SnapshotItem[];
   onRestoreSnapshot: (snapshot: SnapshotItem) => void;
   onDeleteSnapshot: (id: string) => void;
@@ -82,6 +84,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onPermanentDeleteDoc,
   onImportFiles,
   onOpenMasterToc,
+  onDownloadFolderZip,
   snapshots,
   onRestoreSnapshot,
   onDeleteSnapshot,
@@ -244,7 +247,13 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   // Dismiss context menu on outside click / Escape
   useEffect(() => {
     if (!contextMenu) return;
-    const close = () => setContextMenu(null);
+    const close = () => {
+      if (suppressNextClickRef.current) {
+        suppressNextClickRef.current = false;
+        return;
+      }
+      setContextMenu(null);
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setContextMenu(null);
     };
@@ -270,7 +279,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       return;
     }
     const maxX = typeof window !== 'undefined' ? window.innerWidth - 210 : next.x;
-    const maxY = typeof window !== 'undefined' ? window.innerHeight - 260 : next.y;
+    const maxY = typeof window !== 'undefined' ? window.innerHeight - 280 : next.y;
     setContextMenu({
       ...next,
       x: Math.max(8, Math.min(next.x, maxX)),
@@ -287,6 +296,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     if (target.closest('button, input, form, label')) return;
 
     clearLongPress();
+    suppressNextClickRef.current = false;
     const x = e.clientX;
     const y = e.clientY;
     longPressStartRef.current = { x, y };
@@ -295,7 +305,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       openClampedContextMenu(buildMenu(x, y));
       window.setTimeout(() => {
         suppressNextClickRef.current = false;
-      }, 300);
+      }, 2000);
     }, 420);
   };
 
@@ -306,8 +316,12 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     if (dx > 8 || dy > 8) clearLongPress();
   };
 
-  const toggleFolder = (folderId: string) => {
-    if (suppressNextClickRef.current) return;
+  const toggleFolder = (folderId: string, e?: React.MouseEvent) => {
+    if (suppressNextClickRef.current) {
+      e?.stopPropagation();
+      suppressNextClickRef.current = false;
+      return;
+    }
     setOpenFolders((prev) => ({ ...prev, [folderId]: !prev[folderId] }));
   };
 
@@ -409,7 +423,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         onDrop={(e) => handleDropToFolder(e, folder.id)}
       >
         <div
-          onClick={() => toggleFolder(folder.id)}
+          onClick={(e) => toggleFolder(folder.id, e)}
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -431,7 +445,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           onPointerMove={checkLongPressMove}
           onPointerUp={clearLongPress}
           onPointerCancel={clearLongPress}
-          style={{ paddingLeft: `${indentPx}px` }}
+          style={{ paddingLeft: `${indentPx}px`, WebkitTouchCallout: 'none' }}
           className={`group flex items-center justify-between pr-2 h-8 cursor-pointer text-[13px] transition-colors ${
             isDragOver
               ? 'bg-sky-500/15 text-sky-400 theme-light:text-sky-700'
@@ -556,8 +570,13 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 isActive={doc.id === activeDocId}
                 isEditing={editingDocId === doc.id}
                 onCancelEdit={() => setEditingDocId(null)}
-                onSelect={() => {
-                  if (!suppressNextClickRef.current) onSelectDoc(doc.id);
+                onSelect={(e) => {
+                  if (suppressNextClickRef.current) {
+                    e.stopPropagation();
+                    suppressNextClickRef.current = false;
+                    return;
+                  }
+                  onSelectDoc(doc.id);
                 }}
                 onRename={(title) => {
                   onRenameDoc(doc.id, title);
@@ -764,8 +783,13 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                       isActive={doc.id === activeDocId}
                       isEditing={editingDocId === doc.id}
                       onCancelEdit={() => setEditingDocId(null)}
-                      onSelect={() => {
-                        if (!suppressNextClickRef.current) onSelectDoc(doc.id);
+                      onSelect={(e) => {
+                        if (suppressNextClickRef.current) {
+                          e.stopPropagation();
+                          suppressNextClickRef.current = false;
+                          return;
+                        }
+                        onSelectDoc(doc.id);
                       }}
                       onRename={(title) => {
                         onRenameDoc(doc.id, title);
@@ -817,8 +841,13 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                             isActive={doc.id === activeDocId}
                             isEditing={editingDocId === doc.id}
                             onCancelEdit={() => setEditingDocId(null)}
-                            onSelect={() => {
-                              if (!suppressNextClickRef.current) onSelectDoc(doc.id);
+                            onSelect={(e) => {
+                              if (suppressNextClickRef.current) {
+                                e.stopPropagation();
+                                suppressNextClickRef.current = false;
+                                return;
+                              }
+                              onSelectDoc(doc.id);
                             }}
                             onRename={(title) => {
                               onRenameDoc(doc.id, title);
@@ -859,6 +888,12 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   >
                     {folders.length > 0 && (
                       <div
+                        onClick={(e) => {
+                          if (suppressNextClickRef.current) {
+                            e.stopPropagation();
+                            suppressNextClickRef.current = false;
+                          }
+                        }}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
@@ -870,6 +905,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                         onPointerMove={checkLongPressMove}
                         onPointerUp={clearLongPress}
                         onPointerCancel={clearLongPress}
+                        style={{ WebkitTouchCallout: 'none' }}
                         className="group h-7 px-3 flex items-center justify-between text-[11px] font-medium text-slate-500 mt-1"
                       >
                         <span>根目录</span>
@@ -905,8 +941,13 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                         isActive={doc.id === activeDocId}
                         isEditing={editingDocId === doc.id}
                         onCancelEdit={() => setEditingDocId(null)}
-                        onSelect={() => {
-                          if (!suppressNextClickRef.current) onSelectDoc(doc.id);
+                        onSelect={(e) => {
+                          if (suppressNextClickRef.current) {
+                            e.stopPropagation();
+                            suppressNextClickRef.current = false;
+                            return;
+                          }
+                          onSelectDoc(doc.id);
                         }}
                         onRename={(title) => {
                           onRenameDoc(doc.id, title);
@@ -1159,6 +1200,17 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  onDownloadFolderZip(contextFolder.id);
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-slate-800 theme-light:hover:bg-slate-100 flex items-center gap-2"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-400 theme-light:text-emerald-600" />
+                <span>打包下载目录 (.zip)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
                   onCreateDoc(contextFolder.id);
                   setOpenFolders((prev) => ({ ...prev, [contextFolder.id]: true }));
                   setContextMenu(null);
@@ -1246,6 +1298,17 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 <FilePlus className="w-3.5 h-3.5 text-slate-400" />
                 <span>在根目录新建文档</span>
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onDownloadFolderZip('all');
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-slate-800 theme-light:hover:bg-slate-100 flex items-center gap-2"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-400 theme-light:text-emerald-600" />
+                <span>打包下载全部 MD (.zip)</span>
+              </button>
             </>
           )}
 
@@ -1324,7 +1387,7 @@ interface DocRowProps {
   isActive: boolean;
   isEditing: boolean;
   onCancelEdit: () => void;
-  onSelect: () => void;
+  onSelect: (e: React.MouseEvent) => void;
   onRename: (newTitle: string) => void;
   onOpenMenu: (x: number, y: number) => void;
   onPointerDown: (e: React.PointerEvent) => void;
@@ -1376,7 +1439,7 @@ const DocRow: React.FC<DocRowProps> = ({
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
-      style={{ paddingLeft: `${indentPx}px` }}
+      style={{ paddingLeft: `${indentPx}px`, WebkitTouchCallout: 'none' }}
       className={`group flex items-center justify-between pr-2 h-8 text-[13px] cursor-pointer transition-colors ${
         isActive
           ? 'bg-sky-500/15 text-sky-300 theme-light:bg-sky-100/90 theme-light:text-sky-800 font-medium'

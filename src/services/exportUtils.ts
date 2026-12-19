@@ -1,3 +1,4 @@
+import JSZip from 'jszip';
 import { DocItem, DocumentStats, FolderItem } from '../types';
 
 export function calculateDocumentStats(content: string): DocumentStats {
@@ -173,6 +174,120 @@ export function exportWorkspaceBackup(docs: DocItem[], folders: FolderItem[]) {
   const jsonStr = JSON.stringify(data, null, 2);
   const dateStr = new Date().toISOString().slice(0, 10);
   downloadFile(`stackedit_workspace_backup_${dateStr}.json`, jsonStr, 'application/json;charset=utf-8');
+}
+
+function sanitizeZipSegment(name: string, fallback: string): string {
+  const cleaned = name
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+    .replace(/\.+$/g, '')
+    .trim();
+  return cleaned || fallback;
+}
+
+function triggerBlobDownload(filename: string, blob: Blob) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Recursively collects Markdown documents under a folder (or workspace scope)
+ * and packages them into a structured .zip file.
+ */
+export async function exportFolderAsZip(
+  scopeId: string | 'all' | 'unfiled',
+  docs: DocItem[],
+  folders: FolderItem[]
+): Promise<{ fileCount: number; filename: string }> {
+  const folderById = new Map(folders.map((f) => [f.id, f]));
+  const activeDocs = docs.filter((d) => !d.trashed);
+
+  let targetDocs: DocItem[] = [];
+  let rootZipName = 'workspace-markdown';
+  let baseFolderId: string | undefined;
+
+  if (scopeId === 'all') {
+    targetDocs = activeDocs;
+    rootZipName = `workspace_md_${new Date().toISOString().slice(0, 10)}`;
+  } else if (scopeId === 'unfiled') {
+    targetDocs = activeDocs.filter((d) => !d.folderId || !folderById.has(d.folderId));
+    rootZipName = `根目录_md_${new Date().toISOString().slice(0, 10)}`;
+  } else {
+    const rootFolder = folderById.get(scopeId);
+    if (!rootFolder) {
+      throw new Error('找不到目标目录');
+    }
+    baseFolderId = rootFolder.id;
+    rootZipName = sanitizeZipSegment(rootFolder.name, 'folder');
+
+    const includedFolderIds = new Set<string>([rootFolder.id]);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const f of folders) {
+        if (f.parentId && includedFolderIds.has(f.parentId) && !includedFolderIds.has(f.id)) {
+          includedFolderIds.add(f.id);
+          added = true;
+        }
+      }
+    }
+    targetDocs = activeDocs.filter((d) => d.folderId && includedFolderIds.has(d.folderId));
+  }
+
+  if (targetDocs.length === 0) {
+    return { fileCount: 0, filename: '' };
+  }
+
+  const getRelativeFolderSegments = (folderId?: string): string[] => {
+    if (!folderId || !folderById.has(folderId)) return [];
+    const segments: string[] = [];
+    const seen = new Set<string>();
+    let currId: string | undefined = folderId;
+    while (currId && !seen.has(currId)) {
+      seen.add(currId);
+      const folder = folderById.get(currId);
+      if (!folder) break;
+      segments.unshift(sanitizeZipSegment(folder.name, 'folder'));
+      if (baseFolderId && folder.id === baseFolderId) {
+        break;
+      }
+      currId = folder.parentId;
+    }
+    return segments;
+  };
+
+  const zip = new JSZip();
+  const usedPaths = new Set<string>();
+
+  for (const doc of targetDocs) {
+    const dirSegments = getRelativeFolderSegments(doc.folderId);
+    const dirPrefix = dirSegments.length > 0 ? `${dirSegments.join('/')}/` : '';
+    const rawBase = sanitizeZipSegment(doc.title, 'untitled').replace(/\.md$/i, '');
+
+    let candidatePath = `${dirPrefix}${rawBase}.md`;
+    let suffix = 2;
+    while (usedPaths.has(candidatePath.toLowerCase())) {
+      candidatePath = `${dirPrefix}${rawBase} (${suffix}).md`;
+      suffix++;
+    }
+    usedPaths.add(candidatePath.toLowerCase());
+    zip.file(candidatePath, doc.content ?? '');
+  }
+
+  const blob = await zip.generateAsync({
+    type: 'blob',
+    compression: 'DEFLATE',
+    compressionOptions: { level: 6 },
+  });
+  const zipFilename = `${rootZipName}.zip`;
+  triggerBlobDownload(zipFilename, blob);
+
+  return { fileCount: targetDocs.length, filename: zipFilename };
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {

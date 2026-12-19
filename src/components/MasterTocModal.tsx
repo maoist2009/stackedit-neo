@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Download,
   FilePlus,
   X,
 } from 'lucide-react';
@@ -28,6 +29,7 @@ interface MasterTocModalProps {
     scopeTitle: string,
     markdown: string
   ) => void;
+  onDownloadScopeZip: (scopeId: string) => void;
 }
 
 export const MasterTocModal: React.FC<MasterTocModalProps> = ({
@@ -40,6 +42,7 @@ export const MasterTocModal: React.FC<MasterTocModalProps> = ({
   onSelectDoc,
   onJumpToDocHeading,
   onGenerateMasterTocDoc,
+  onDownloadScopeZip,
 }) => {
   const [selectedScopeId, setSelectedScopeId] = useState<string>(initialScopeId || 'all');
   const [maxTocDepth, setMaxTocDepth] = useState<number>(4);
@@ -229,6 +232,17 @@ export const MasterTocModal: React.FC<MasterTocModalProps> = ({
               <Copy className="w-3.5 h-3.5" />
             )}
             <span>{copied ? '已复制 Markdown' : '复制 Markdown'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onDownloadScopeZip(selectedScopeId)}
+            disabled={scopeInfo.docs.length === 0}
+            title="将当前选中目录及子目录下的 Markdown 打包为 ZIP 下载"
+            className="px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-400 theme-light:text-emerald-700 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-40"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>下载当前目录 (.zip)</span>
           </button>
 
           <button
