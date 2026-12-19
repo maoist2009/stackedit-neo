@@ -456,7 +456,7 @@ export async function fetchGitHubTree(
 ): Promise<GitHubTreeFile[]> {
   const resp = await githubApiFetch(
     token,
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1&t=${Date.now()}`
   );
   const data = await parseJsonSafe<{
     tree?: Array<{ path: string; type: string; sha: string; size?: number }>;
@@ -490,7 +490,10 @@ export async function fetchGitHubFile(
   overrideConfig?: Partial<Pick<GitProviderConfig, 'provider' | 'apiBase'>>
 ): Promise<{ path: string; sha: string; content: string; html_url?: string } | null> {
   const encoded = encodeGitHubPath(filePath);
-  const query = ref ? `?ref=${encodeURIComponent(ref)}` : '';
+  const queryParams = new URLSearchParams();
+  if (ref) queryParams.set('ref', ref);
+  queryParams.set('t', String(Date.now()));
+  const query = `?${queryParams.toString()}`;
   const resp = await githubApiFetch(
     token,
     `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encoded}${query}`,
@@ -945,7 +948,7 @@ async function getBranchHeadAndTree(
   const encodedBranch = encodeGitHubPath(branch);
   const refResp = await githubApiFetch(
     token,
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/ref/heads/${encodedBranch}`
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/ref/heads/${encodedBranch}?t=${Date.now()}`
   );
   const refData = (await refResp.json()) as { object?: { sha?: string }; message?: string };
   if (!refResp.ok || !refData.object?.sha) {

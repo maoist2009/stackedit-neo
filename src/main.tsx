@@ -7,7 +7,11 @@ import './index.css';
 if ('caches' in window) {
   caches.keys().then((keys) => {
     keys.forEach((key) => {
-      if (key.startsWith('stackedit-vditor-') || key === 'stackedit-pwa-v3') {
+      if (
+        key.startsWith('stackedit-vditor-') ||
+        key === 'stackedit-pwa-v3' ||
+        key === 'stackedit-pwa-v4'
+      ) {
         caches.delete(key);
       }
     });

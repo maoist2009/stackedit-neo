@@ -1,5 +1,5 @@
 // StackEdit Markdown Editor - Progressive Web App Service Worker
-const CACHE_VERSION = 'stackedit-pwa-v4';
+const CACHE_VERSION = 'stackedit-pwa-v5';
 const PRECACHE_ASSETS = [
   '/',
   '/index.html',
@@ -85,8 +85,14 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
 
-  // Never intercept Vite dev modules, API endpoints, or OAuth callbacks
-  if (url.origin === self.location.origin && isDevOrApiRequest(url)) {
+  // Never intercept cross-origin requests (e.g. GitHub / Gitea APIs),
+  // authenticated requests, or explicit no-store requests
+  if (
+    url.origin !== self.location.origin ||
+    request.cache === 'no-store' ||
+    request.headers.has('Authorization') ||
+    isDevOrApiRequest(url)
+  ) {
     return;
   }
 
