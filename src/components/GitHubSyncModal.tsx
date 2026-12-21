@@ -90,7 +90,8 @@ interface GitHubSyncModalProps {
   onPullWorkspaceTree: (
     owner: string,
     repo: string,
-    branch: string
+    branch: string,
+    strategy?: 'merge' | 'overwrite_local'
   ) => Promise<{
     updated: number;
     imported: number;
@@ -158,6 +159,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   const [targetPath, setTargetPath] = useState('');
 
   const [treeCommitMessage, setTreeCommitMessage] = useState('');
+  const [initialPullStrategy, setInitialPullStrategy] = useState<'merge' | 'overwrite_local'>('merge');
   const [showPendingList, setShowPendingList] = useState(true);
   const [loadingRepos, setLoadingRepos] = useState(false);
   const [loadingTree, setLoadingTree] = useState(false);
@@ -685,7 +687,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     }
   };
 
-  const handlePullTreeNow = async () => {
+  const handlePullTreeNow = async (strategy: 'merge' | 'overwrite_local' = 'merge') => {
     const repoTarget = selectedRepoFull || syncPrefs.defaultRepoFull;
     const branchTarget = selectedBranch || syncPrefs.defaultBranch || 'main';
     if (!token || !repoTarget) return;
@@ -694,8 +696,13 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     setBusyAction(true);
     setBanner({ phase: 'idle' });
     try {
-      const summary = await onPullWorkspaceTree(owner, repo, branchTarget);
-      const delText = summary.deleted && summary.deleted > 0 ? `，远程已删移入回收站 ${summary.deleted} 篇` : '';
+      const summary = await onPullWorkspaceTree(owner, repo, branchTarget, strategy);
+      const delText =
+        summary.deleted && summary.deleted > 0
+          ? strategy === 'overwrite_local'
+            ? `，旧本地文档移入回收站 ${summary.deleted} 篇`
+            : `，远程已删移入回收站 ${summary.deleted} 篇`
+          : '';
       if (summary.conflicts > 0) {
         setBanner({
           phase: 'partial_conflict',
@@ -704,7 +711,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
       } else {
         setBanner({
           phase: 'success',
-          headline: `整棵树拉取完成：新导入 ${summary.imported} 篇，更新 ${summary.updated} 篇${delText}，一致 ${summary.upToDate} 篇`,
+          headline: `${strategy === 'overwrite_local' ? '已用远程覆盖本地' : '整棵树拉取完成'}：新导入 ${summary.imported} 篇，更新 ${summary.updated} 篇${delText}，一致 ${summary.upToDate} 篇`,
         });
       }
       refreshTreeBestEffort(repoTarget, branchTarget);
@@ -1426,31 +1433,75 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                 !repoIsEmpty &&
                 initialSyncStats.unpulledCount > 0 &&
                 initialSyncStats.linkedCount === 0 && (
-                  <div className="p-4 rounded-xl bg-indigo-500/12 border border-indigo-500/40 text-xs text-indigo-200 theme-light:text-indigo-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="p-4 rounded-xl bg-indigo-500/12 border border-indigo-500/40 text-xs text-indigo-200 theme-light:text-indigo-900 space-y-3">
                     <div className="flex items-start gap-2.5 min-w-0">
                       <ArrowDownToLine className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
                       <div className="space-y-0.5 min-w-0">
                         <div className="font-semibold">
-                          首次打开此仓库：远程已有 {initialSyncStats.unpulledCount} 篇 Markdown 文档尚未拉取
+                          首次连接此仓库：远程已有 {initialSyncStats.unpulledCount} 篇 Markdown 文档尚未拉取
                         </div>
                         <div className="text-[11px] opacity-85">
-                          建议先将远程目录树完整拉取到本地并建立 SHA 绑定，避免本地未绑定文档
-                          {initialSyncStats.unboundLocalCount > 0
-                            ? `（${initialSyncStats.unboundLocalCount} 篇）`
-                            : ''}
-                          误推或发生路径冲突。
+                          请选择初始同步方式（当前本地有 {initialSyncStats.unboundLocalCount} 篇未绑定文档）：
                         </div>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={handlePullTreeNow}
-                      disabled={busyAction}
-                      className="px-3.5 py-2 rounded-lg bg-indigo-500 hover:bg-indigo-600 text-white text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50"
-                    >
-                      <ArrowDownToLine className="w-3.5 h-3.5" />
-                      <span>立即拉取远程树 ({initialSyncStats.unpulledCount})</span>
-                    </button>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setInitialPullStrategy('merge')}
+                        className={`p-2.5 rounded-lg border text-left transition-colors ${
+                          initialPullStrategy === 'merge'
+                            ? 'bg-indigo-500/20 border-indigo-400 text-indigo-100 theme-light:text-indigo-950'
+                            : 'bg-slate-950/50 theme-light:bg-white border-slate-700/80 theme-light:border-slate-300 text-slate-300 theme-light:text-slate-700 hover:border-slate-600'
+                        }`}
+                      >
+                        <div className="font-semibold text-[12px]">合并（推荐）</div>
+                        <div className="text-[11px] opacity-80 mt-0.5 leading-snug">
+                          保留本地现有文档，同时拉取远程全部文档并建立绑定
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setInitialPullStrategy('overwrite_local')}
+                        className={`p-2.5 rounded-lg border text-left transition-colors ${
+                          initialPullStrategy === 'overwrite_local'
+                            ? 'bg-amber-500/20 border-amber-400 text-amber-100 theme-light:text-amber-950'
+                            : 'bg-slate-950/50 theme-light:bg-white border-slate-700/80 theme-light:border-slate-300 text-slate-300 theme-light:text-slate-700 hover:border-slate-600'
+                        }`}
+                      >
+                        <div className="font-semibold text-[12px]">远程覆盖本地</div>
+                        <div className="text-[11px] opacity-80 mt-0.5 leading-snug">
+                          以远程仓库为准；旧本地文档会自动备份快照并移入回收站
+                        </div>
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-0.5">
+                      <span className="text-[11px] opacity-80">
+                        {initialPullStrategy === 'overwrite_local'
+                          ? '注意：现有未匹配文档将移入回收站（可随时恢复），不会直接永久删除。'
+                          : '拉取后可直接与远程对比；如需把本地草稿推到远程，再点下方 Commit 即可。'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handlePullTreeNow(initialPullStrategy)}
+                        disabled={busyAction}
+                        className={`px-3.5 py-2 rounded-lg text-white text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50 ${
+                          initialPullStrategy === 'overwrite_local'
+                            ? 'bg-amber-600 hover:bg-amber-500'
+                            : 'bg-indigo-500 hover:bg-indigo-600'
+                        }`}
+                      >
+                        <ArrowDownToLine className="w-3.5 h-3.5" />
+                        <span>
+                          {initialPullStrategy === 'overwrite_local'
+                            ? `用远程覆盖本地 (${initialSyncStats.unpulledCount})`
+                            : `立即合并拉取 (${initialSyncStats.unpulledCount})`}
+                        </span>
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -1472,7 +1523,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={handlePullTreeNow}
+                      onClick={() => void handlePullTreeNow('merge')}
                       disabled={busyAction}
                       className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 theme-light:text-amber-800 text-xs font-medium shrink-0 disabled:opacity-50"
                     >
@@ -1658,7 +1709,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                     />
                     <button
                       type="button"
-                      onClick={handlePullTreeNow}
+                      onClick={() => void handlePullTreeNow('merge')}
                       disabled={busyAction || !(selectedRepoFull || syncPrefs.defaultRepoFull)}
                       title="将选定仓库分支下的整棵 Markdown 目录树拉取到本地对应目录"
                       className="px-3 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/40 text-indigo-300 theme-light:text-indigo-700 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"

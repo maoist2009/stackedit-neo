@@ -42,8 +42,10 @@ import {
   pullWorkspaceTreeFromGitHub,
   pushGitHubFile,
   removePendingRemoteDelete,
+  removePendingRemoteDeletesForRepo,
   saveGitSyncPrefs,
   syncLinkedDocWithGitHub,
+  WorkspacePullStrategy,
   WorkspaceTreeCommitResult,
 } from './services/githubSync';
 import { usePWAInstall } from './hooks/usePWAInstall';
@@ -1330,7 +1332,8 @@ export default function App() {
     async (
       owner: string,
       repo: string,
-      branch: string
+      branch: string,
+      strategy: WorkspacePullStrategy = 'merge'
     ): Promise<{
       updated: number;
       imported: number;
@@ -1351,6 +1354,7 @@ export default function App() {
           repo,
           branch,
           docs: docsSnapshot,
+          strategy,
         });
 
         const nextFolders = [...latestFoldersRef.current];
@@ -1420,6 +1424,38 @@ export default function App() {
 
         const deletedById = new Set(res.deletedDocs.map((x) => x.docId));
 
+        // Backup local docs before overwriting or moving them to Trash under overwrite_local mode
+        if (strategy === 'overwrite_local') {
+          let snapshotsAdded = false;
+          for (const d of docsSnapshot) {
+            if (d.trashed || !d.content.trim()) continue;
+            if (deletedById.has(d.id) || updatedById.has(d.id)) {
+              StorageService.addSnapshot({
+                docId: d.id,
+                title: d.title,
+                content: d.content,
+                note: `初始/拉取覆盖远程前备份 (${owner}/${repo}@${branch})`,
+              });
+              snapshotsAdded = true;
+            }
+          }
+          if (snapshotsAdded) {
+            setSnapshots(StorageService.getSnapshots());
+          }
+          removePendingRemoteDeletesForRepo(owner, repo, branch);
+          setPendingDeletesVersion((v) => v + 1);
+          setConflictQueue((prev) =>
+            prev.filter(
+              (c) =>
+                !(
+                  c.owner.toLowerCase() === owner.toLowerCase() &&
+                  c.repo.toLowerCase() === repo.toLowerCase() &&
+                  c.branch === branch
+                )
+            )
+          );
+        }
+
         if (updatedById.size > 0 || newDocsToAdd.length > 0 || deletedById.size > 0) {
           setDocs((prev) => {
             const mapped = prev.map((d) => {
@@ -1462,7 +1498,13 @@ export default function App() {
         const pullSummaryParts: string[] = [];
         if (newDocsToAdd.length > 0) pullSummaryParts.push(`导入 ${newDocsToAdd.length}`);
         if (updatedById.size > 0) pullSummaryParts.push(`更新 ${updatedById.size}`);
-        if (deletedById.size > 0) pullSummaryParts.push(`远程已删并移入回收站 ${deletedById.size}`);
+        if (deletedById.size > 0) {
+          pullSummaryParts.push(
+            strategy === 'overwrite_local'
+              ? `旧本地文档移入回收站 ${deletedById.size}`
+              : `远程已删并移入回收站 ${deletedById.size}`
+          );
+        }
         const pullSummaryText = pullSummaryParts.length > 0 ? pullSummaryParts.join('，') : '无变更';
 
         if (res.conflicts.length > 0) {
@@ -1489,7 +1531,9 @@ export default function App() {
         } else {
           showImportToast(
             'success',
-            `远程目录树已同步：${pullSummaryText}`
+            strategy === 'overwrite_local'
+              ? `已用远程覆盖本地：${pullSummaryText}`
+              : `远程目录树已同步：${pullSummaryText}`
           );
         }
 

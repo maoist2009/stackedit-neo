@@ -824,6 +824,186 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
       // Ensure Lute preserves spaces & metadata in fenced code block info before initUI()
       installGlobalLutePatchHook();
 
+      const flashAnchorTarget = (el: HTMLElement | null) => {
+        if (!el) return;
+        el.classList.remove('agent-jump-highlight');
+        void el.offsetWidth;
+        el.classList.add('agent-jump-highlight');
+        window.setTimeout(() => el.classList.remove('agent-jump-highlight'), 1900);
+      };
+
+      const findAnchorScrollPane = (el: HTMLElement, scope: HTMLElement): HTMLElement => {
+        let cur: HTMLElement | null = el.parentElement;
+        while (cur && cur !== mountEl) {
+          if (
+            cur.classList.contains('vditor-reset') ||
+            cur.classList.contains('vditor-preview') ||
+            cur.classList.contains('vditor-sv')
+          ) {
+            if (cur.scrollHeight > cur.clientHeight + 2) return cur;
+          }
+          const cs = window.getComputedStyle(cur);
+          if (
+            (cs.overflowY === 'auto' || cs.overflowY === 'scroll' || cs.overflowY === 'overlay') &&
+            cur.scrollHeight > cur.clientHeight + 2
+          ) {
+            return cur;
+          }
+          cur = cur.parentElement;
+        }
+        return scope;
+      };
+
+      const slugifyHeading = (raw: string): string =>
+        raw
+          .replace(/^#{1,6}\s+/, '')
+          .replace(/[*_~`\\]/g, '')
+          .trim()
+          .toLowerCase()
+          .replace(/[^\p{L}\p{N}\s-]/gu, '')
+          .replace(/\s+/g, '-');
+
+      const jumpToInDocAnchor = (rawHash: string, scope: HTMLElement): boolean => {
+        let targetId = rawHash.replace(/^#/, '');
+        try {
+          targetId = decodeURIComponent(targetId);
+        } catch {
+          // keep raw targetId
+        }
+        if (!targetId) return false;
+
+        const searchRoots: HTMLElement[] = [scope];
+        const previewPane = mountEl.querySelector('.vditor-preview') as HTMLElement | null;
+        if (previewPane && previewPane !== scope) searchRoots.push(previewPane);
+
+        const escapeCss = (val: string) =>
+          typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+            ? CSS.escape(val)
+            : val.replace(/["\\]/g, '\\$&');
+
+        let hit: HTMLElement | null = null;
+        let hitRoot: HTMLElement = scope;
+
+        for (const sr of searchRoots) {
+          const esc = escapeCss(targetId);
+          // 1. Exact id or name match (covers #footnotes-def-N, #footnotes-ref-N, #heading-id)
+          hit = sr.querySelector(`#${esc}, a[name="${esc}"]`) as HTMLElement | null;
+          if (hit) {
+            hitRoot = sr;
+            break;
+          }
+          // 2. Footnote label/def fallback in IR/WYSIWYG mode
+          const fnDefMatch = /^footnotes-def-(.+)$/i.exec(targetId);
+          if (fnDefMatch) {
+            const label = fnDefMatch[1];
+            const defs = Array.from(
+              sr.querySelectorAll('[data-type="footnotes-def"], .footnotes-block li')
+            ) as HTMLElement[];
+            const idx = Number(label) - 1;
+            hit =
+              (sr.querySelector(`[data-footnotes-label="${escapeCss(label)}"]`) as HTMLElement | null) ||
+              (Number.isInteger(idx) && idx >= 0 && defs[idx] ? defs[idx] : null);
+            if (hit) {
+              hitRoot = sr;
+              break;
+            }
+          }
+          const fnRefMatch = /^footnotes-ref-(.+)$/i.exec(targetId);
+          if (fnRefMatch) {
+            const label = fnRefMatch[1];
+            const refs = Array.from(
+              sr.querySelectorAll('sup[data-type="footnotes-ref"], sup.footnotes-ref')
+            ) as HTMLElement[];
+            const idx = Number(label) - 1;
+            hit =
+              (sr.querySelector(
+                `sup[data-type="footnotes-ref"][data-footnotes-label="${escapeCss(label)}"]`
+              ) as HTMLElement | null) ||
+              (Number.isInteger(idx) && idx >= 0 && refs[idx] ? refs[idx] : null);
+            if (hit) {
+              hitRoot = sr;
+              break;
+            }
+          }
+          // 3. Heading slug fallback
+          const targetSlug = slugifyHeading(targetId);
+          if (targetSlug) {
+            const headings = Array.from(sr.querySelectorAll('h1,h2,h3,h4,h5,h6')) as HTMLElement[];
+            hit =
+              headings.find((h) => {
+                const clone = h.cloneNode(true) as HTMLElement;
+                clone
+                  .querySelectorAll('.vditor-ir__marker, .vditor-wysiwyg__marker')
+                  .forEach((m) => m.remove());
+                return slugifyHeading(clone.textContent || '') === targetSlug;
+              }) || null;
+            if (hit) {
+              hitRoot = sr;
+              break;
+            }
+          }
+        }
+
+        if (!hit) return false;
+        const pane = findAnchorScrollPane(hit, hitRoot);
+        const targetRect = hit.getBoundingClientRect();
+        const paneRect = pane.getBoundingClientRect();
+        const nextTop = pane.scrollTop + (targetRect.top - paneRect.top) - Math.min(80, pane.clientHeight * 0.2);
+        pane.scrollTo({ top: Math.max(0, nextTop), behavior: 'smooth' });
+        const highlightEl =
+          (hit.closest('li, sup, h1, h2, h3, h4, h5, h6, p') as HTMLElement | null) || hit;
+        flashAnchorTarget(highlightEl);
+        return true;
+      };
+
+      const handleInDocClick = (e: MouseEvent) => {
+        const target = e.target as HTMLElement | null;
+        if (!target) return;
+        const anchor = target.closest('a') as HTMLAnchorElement | null;
+        if (!anchor || !mountEl.contains(anchor)) return;
+
+        const rawHref = (anchor.getAttribute('href') || '').trim();
+        if (!rawHref) return;
+
+        let hashPart = '';
+        if (rawHref.startsWith('#')) {
+          hashPart = rawHref.slice(1);
+        } else {
+          try {
+            const resolved = new URL(rawHref, window.location.href);
+            if (
+              resolved.origin === window.location.origin &&
+              resolved.pathname === window.location.pathname &&
+              resolved.hash
+            ) {
+              hashPart = resolved.hash.slice(1);
+            }
+          } catch {
+            // ignore invalid URL
+          }
+        }
+
+        if (hashPart) {
+          e.preventDefault();
+          e.stopPropagation();
+          anchor.removeAttribute('target');
+          const scope =
+            (anchor.closest('.vditor-preview, .vditor-ir, .vditor-wysiwyg, .vditor-sv') as HTMLElement | null) ||
+            mountEl;
+          jumpToInDocAnchor(hashPart, scope);
+          return;
+        }
+
+        // In read-only preview pane, open external links safely in a new tab
+        if (anchor.closest('.vditor-preview') && /^(https?:|mailto:|tel:)/i.test(rawHref)) {
+          e.preventDefault();
+          e.stopPropagation();
+          window.open(rawHref, '_blank', 'noopener,noreferrer');
+        }
+      };
+
+      mountEl.addEventListener('click', handleInDocClick, true);
+
       let vditorInstance: Vditor | null = null;
       try {
         vditorInstance = new Vditor(mountEl, {
@@ -939,6 +1119,43 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
               path: window.location.origin + '/vditor/dist/css/content-theme',
             },
           },
+          link: {
+            isOpen: false,
+            click: (el: Element) => {
+              const rawHref = (
+                el.getAttribute('href') ||
+                el.textContent ||
+                ''
+              ).trim();
+              if (!rawHref) return;
+              const isHashLink =
+                rawHref.startsWith('#') ||
+                (rawHref.includes('#') &&
+                  (() => {
+                    try {
+                      const u = new URL(rawHref, window.location.href);
+                      return (
+                        u.origin === window.location.origin &&
+                        u.pathname === window.location.pathname &&
+                        Boolean(u.hash)
+                      );
+                    } catch {
+                      return false;
+                    }
+                  })());
+              if (isHashLink) {
+                const hashPart = rawHref.slice(rawHref.indexOf('#') + 1);
+                const scope =
+                  (el.closest('.vditor-preview, .vditor-ir, .vditor-wysiwyg, .vditor-sv') as HTMLElement | null) ||
+                  mountEl;
+                jumpToInDocAnchor(hashPart, scope);
+                return;
+              }
+              if (/^(https?:|mailto:|tel:)/i.test(rawHref)) {
+                window.open(rawHref, '_blank', 'noopener,noreferrer');
+              }
+            },
+          },
           counter: {
             enable: false,
           },
@@ -1026,6 +1243,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
       return () => {
         disposed = true;
         isReadyRef.current = false;
+        mountEl.removeEventListener('click', handleInDocClick, true);
         if (vditorInstance) {
           (vditorInstance as unknown as { isDestroyed?: boolean }).isDestroyed = true;
           try {

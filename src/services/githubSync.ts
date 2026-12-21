@@ -62,6 +62,25 @@ export function removePendingRemoteDelete(id: string): PendingRemoteDelete[] {
   return next;
 }
 
+export function removePendingRemoteDeletesForRepo(
+  owner: string,
+  repo: string,
+  branch: string
+): PendingRemoteDelete[] {
+  const ownerLower = owner.toLowerCase();
+  const repoLower = repo.toLowerCase();
+  const next = getPendingRemoteDeletes().filter(
+    (x) =>
+      !(
+        x.owner.toLowerCase() === ownerLower &&
+        x.repo.toLowerCase() === repoLower &&
+        x.branch === branch
+      )
+  );
+  savePendingRemoteDeletes(next);
+  return next;
+}
+
 export type GitHubAuthMode = 'oauth' | 'pat';
 
 export interface GitProviderConfig {
@@ -2589,11 +2608,12 @@ export interface WorkspaceTreePullResult {
   upToDateCount: number;
 }
 
+export type WorkspacePullStrategy = 'merge' | 'overwrite_local';
+
 /**
  * Pulls the full remote Markdown tree for a repo/branch into the workspace:
- * - Updates existing bound docs if remote advanced & local has no unsynced edits
- * - Surfaces conflicts if both remote and local changed
- * - Imports remote-only files with their folder paths preserved
+ * - strategy = 'merge' (default): keeps local-only docs, updates clean bound docs, raises conflicts if both modified
+ * - strategy = 'overwrite_local': treats remote as source of truth, overwrites matching bound docs, moves unmatched local docs to Trash
  */
 export async function pullWorkspaceTreeFromGitHub(params: {
   token: string;
@@ -2601,7 +2621,9 @@ export async function pullWorkspaceTreeFromGitHub(params: {
   repo: string;
   branch: string;
   docs: DocItem[];
+  strategy?: WorkspacePullStrategy;
 }): Promise<WorkspaceTreePullResult> {
+  const strategy: WorkspacePullStrategy = params.strategy || 'merge';
   const cfg = getSavedGitProviderConfig();
   const remoteFiles = await fetchGitHubTree(
     params.token,
@@ -2611,6 +2633,7 @@ export async function pullWorkspaceTreeFromGitHub(params: {
   );
 
   const boundByPath = new Map<string, DocItem>();
+  const matchedLocalDocIds = new Set<string>();
   for (const d of params.docs) {
     if (d.trashed || !d.githubSync) continue;
     if (d.githubSync.apiBase && d.githubSync.apiBase !== cfg.apiBase) continue;
@@ -2638,7 +2661,13 @@ export async function pullWorkspaceTreeFromGitHub(params: {
     if (remotePathSet.has(lowerPath)) continue;
     const sync = localDoc.githubSync!;
     const localDirty = localDoc.content !== sync.lastSyncedContent;
-    if (localDirty) {
+    if (strategy === 'overwrite_local' || !localDirty) {
+      out.deletedDocs.push({
+        docId: localDoc.id,
+        title: localDoc.title,
+        path: normalizeRepoFilePath(sync.path),
+      });
+    } else {
       out.conflicts.push({
         doc: localDoc,
         owner: params.owner,
@@ -2649,12 +2678,6 @@ export async function pullWorkspaceTreeFromGitHub(params: {
         remoteContent: '',
         reason: 'remote_deleted_local_modified',
       });
-    } else {
-      out.deletedDocs.push({
-        docId: localDoc.id,
-        title: localDoc.title,
-        path: normalizeRepoFilePath(sync.path),
-      });
     }
   }
 
@@ -2663,7 +2686,10 @@ export async function pullWorkspaceTreeFromGitHub(params: {
     const localDoc = boundByPath.get(cleanPath.toLowerCase());
 
     if (localDoc && localDoc.githubSync) {
-      if (rf.sha === localDoc.githubSync.lastSyncedSha) {
+      matchedLocalDocIds.add(localDoc.id);
+      const localDirty = localDoc.content !== localDoc.githubSync.lastSyncedContent;
+
+      if (rf.sha === localDoc.githubSync.lastSyncedSha && !(strategy === 'overwrite_local' && localDirty)) {
         out.upToDateCount++;
         continue;
       }
@@ -2677,8 +2703,7 @@ export async function pullWorkspaceTreeFromGitHub(params: {
       );
       if (!fetched) continue;
 
-      const localDirty = localDoc.content !== localDoc.githubSync.lastSyncedContent;
-      if (localDirty && localDoc.content !== fetched.content) {
+      if (strategy === 'merge' && localDirty && localDoc.content !== fetched.content) {
         out.conflicts.push({
           doc: localDoc,
           owner: params.owner,
@@ -2728,6 +2753,19 @@ export async function pullWorkspaceTreeFromGitHub(params: {
       provider: cfg.provider,
       apiBase: cfg.apiBase,
     });
+  }
+
+  // In overwrite_local mode, move any remaining local-only active docs to Trash (caller snapshots first)
+  if (strategy === 'overwrite_local') {
+    const alreadyQueued = new Set(out.deletedDocs.map((d) => d.docId));
+    for (const d of params.docs) {
+      if (d.trashed || matchedLocalDocIds.has(d.id) || alreadyQueued.has(d.id)) continue;
+      out.deletedDocs.push({
+        docId: d.id,
+        title: d.title,
+        path: d.githubSync?.path || d.title,
+      });
+    }
   }
 
   return out;
