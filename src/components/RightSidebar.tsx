@@ -144,7 +144,12 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   const [loadingCommitSha, setLoadingCommitSha] = useState<string | null>(null);
   const [loadedHistoryKey, setLoadedHistoryKey] = useState<string>('');
 
-  const storageUsage = StorageService.getStorageUsage();
+  const storageUsage = React.useMemo(() => {
+    if (!isOpen || topTab !== 'menu' || (subPanel !== null && subPanel !== 'storage')) {
+      return { usedKb: 0, percent: 0 };
+    }
+    return StorageService.getStorageUsage();
+  }, [isOpen, topTab, subPanel, docs.length, snapshots.length]);
 
   const linkedMeta = currentDoc?.githubSync || null;
   const historyKey = linkedMeta

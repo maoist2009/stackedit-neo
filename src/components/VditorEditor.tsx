@@ -24,6 +24,7 @@ import {
   patchVditorHintAndBehavior,
   renderTikzCustom,
 } from '../services/vditorCodeMetaPatch';
+import { patchVditorPreviewPerformance } from '../services/vditorPreviewPerfPatch';
 import {
   buildSvPreviewAnchorMap,
   captureScrollAnchor,
@@ -55,7 +56,8 @@ interface VditorEditorProps {
   onCursorChange?: (line: number, col: number) => void;
 }
 
-export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
+export const VditorEditor = React.memo(
+  forwardRef<VditorEditorRef, VditorEditorProps>(
   (
     {
       initialValue,
@@ -886,6 +888,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
       let lastPvDims = '';
       let scrollSyncRaf: number | null = null;
       let captureTimer: number | null = null;
+      let headingsTimer: number | null = null;
       let restoreCancelledByUser = false;
       let isRestoring = false;
       let pendingRestoreTimers: number[] = [];
@@ -1372,6 +1375,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
           },
           preview: {
             mode: 'both',
+            delay: 120,
             hljs: {
               enable: true,
               style: settings.codeTheme || 'github',
@@ -1458,7 +1462,13 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
               lastEmittedValueRef.current = value;
               markAnchorsDirty();
               onChange(value);
-              onHeadingsChange(parseHeadings(value));
+              if (headingsTimer !== null) window.clearTimeout(headingsTimer);
+              headingsTimer = window.setTimeout(() => {
+                headingsTimer = null;
+                if (!disposed) {
+                  onHeadingsChange(parseHeadings(lastEmittedValueRef.current));
+                }
+              }, 260);
             }
           },
           after() {
@@ -1487,6 +1497,9 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
             const wasAlreadyPatched = Boolean(internalLute?.__vditorCodeMetaPatched);
 
             patchVditorHintAndBehavior(vditorInstance);
+            patchVditorPreviewPerformance(vditorInstance, () => {
+              markAnchorsDirty();
+            });
 
             // If Lute loaded before hook attached, re-render once with patched Lute
             if (!wasAlreadyPatched && vditorInstance) {
@@ -1543,6 +1556,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
         cancelPendingRestore();
         if (scrollSyncRaf !== null) window.cancelAnimationFrame(scrollSyncRaf);
         if (captureTimer !== null) window.clearTimeout(captureTimer);
+        if (headingsTimer !== null) window.clearTimeout(headingsTimer);
         mountEl.removeEventListener('scroll', handleCapturedScroll, true);
         mountEl.removeEventListener('click', handleToolbarModeClick, true);
         mountEl.removeEventListener('wheel', handleUserInteract, true);
@@ -1747,6 +1761,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
       </div>
     );
   }
+  )
 );
 
 VditorEditor.displayName = 'VditorEditor';

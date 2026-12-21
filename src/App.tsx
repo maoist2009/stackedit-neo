@@ -255,7 +255,7 @@ export default function App() {
   const handleContentChange = useCallback(
     (newContent: string) => {
       if (!currentDoc) return;
-      setIsSaving(true);
+      setIsSaving((prev) => (prev ? prev : true));
 
       if (saveTimeoutRef.current) {
         clearTimeout(saveTimeoutRef.current);

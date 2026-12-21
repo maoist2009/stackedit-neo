@@ -1,9 +1,10 @@
 const DB_NAME = 'vitepress-tikzjax-cache';
 const DB_VERSION = 1;
 const STORE_NAME = 'svgs';
-const MAX_ENTRIES = 500;
+const MAX_ENTRIES = 1000;
 const CACHE_SCHEMA_VERSION = 'v2';
 const memoryCache = new Map();
+let preloadPromise = null;
 let dbPromise = null;
 function openCacheDb() {
     if (typeof window === 'undefined' || !('indexedDB' in window)) {
@@ -45,6 +46,43 @@ export function hashString(input) {
 }
 export function getMemoryCachedSvg(key) {
     return memoryCache.get(key) ?? null;
+}
+export function preloadTikzMemoryCache(limit = 300) {
+    if (preloadPromise)
+        return preloadPromise;
+    preloadPromise = (async () => {
+        const db = await openCacheDb();
+        if (!db)
+            return;
+        await new Promise((resolve) => {
+            try {
+                const tx = db.transaction(STORE_NAME, 'readonly');
+                const store = tx.objectStore(STORE_NAME);
+                const index = store.index('updatedAt');
+                let count = 0;
+                const req = index.openCursor(null, 'prev');
+                req.onsuccess = () => {
+                    const cursor = req.result;
+                    if (cursor && count < limit) {
+                        const rec = cursor.value;
+                        if (rec?.key && rec?.svg && !memoryCache.has(rec.key)) {
+                            memoryCache.set(rec.key, rec.svg);
+                        }
+                        count++;
+                        cursor.continue();
+                    }
+                    else {
+                        resolve();
+                    }
+                };
+                req.onerror = () => resolve();
+            }
+            catch {
+                resolve();
+            }
+        });
+    })();
+    return preloadPromise;
 }
 export async function getCachedSvg(key) {
     const mem = memoryCache.get(key);
@@ -109,6 +147,23 @@ export async function setCachedSvg(key, svg) {
     catch {
         // Ignore storage quota or transaction errors gracefully
     }
+}
+export async function deleteCachedSvg(key) {
+    memoryCache.delete(key);
+    const db = await openCacheDb();
+    if (!db)
+        return;
+    await new Promise((resolve) => {
+        try {
+            const tx = db.transaction(STORE_NAME, 'readwrite');
+            tx.objectStore(STORE_NAME).delete(key);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+        }
+        catch {
+            resolve();
+        }
+    });
 }
 export async function clearTikzCache() {
     memoryCache.clear();

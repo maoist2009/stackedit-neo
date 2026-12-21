@@ -1,5 +1,11 @@
+import {
+  deleteCachedSvg,
+  getCachedSvg,
+  getMemoryCachedSvg,
+  hashString,
+} from '../lib/tikzjax/cache.js';
+import { prepareTikzInput, type TikzFenceMeta } from '../lib/tikzjax/preamble.js';
 import { enqueueTikzTask, exportPortableSvg } from '../lib/tikzjax/renderer.js';
-import type { TikzFenceMeta } from '../lib/tikzjax/preamble.js';
 import { initTikzEngine, parseTikzFenceInfo } from './tikzParser';
 
 export interface FencedCodeBlockMeta {
@@ -12,9 +18,20 @@ interface CachedTikzRender {
   portableSvg?: string;
 }
 
+const MAX_LOCAL_TIKZ_CACHE = 500;
 const tikzSvgCache = new Map<string, CachedTikzRender>();
 const pendingDebounceTimers = new WeakMap<HTMLElement, number>();
 const pendingTaskHandles = new WeakMap<HTMLElement, { cancel: () => void }>();
+const panelRenderTokens = new WeakMap<HTMLElement, number>();
+
+interface SvTikzSlotState {
+  timer?: number;
+  graceTimer?: number;
+  handle?: { cancel: () => void };
+  lastSvg?: string;
+  token: number;
+}
+const svSlotStates = new WeakMap<HTMLElement, Map<number, SvTikzSlotState>>();
 
 const ZWSP = '\u200b';
 const NBSP_RE = /\u00a0/g;
@@ -23,11 +40,29 @@ function normalizeInfoSpaces(text: string): string {
   return text.replace(NBSP_RE, ' ');
 }
 
+function setLocalTikzCache(hashKey: string, entry: CachedTikzRender): void {
+  if (tikzSvgCache.size >= MAX_LOCAL_TIKZ_CACHE) {
+    const oldest = tikzSvgCache.keys().next().value;
+    if (oldest !== undefined) tikzSvgCache.delete(oldest);
+  }
+  tikzSvgCache.set(hashKey, entry);
+}
+
 function getBuildCacheKey(code: string, meta: TikzFenceMeta): string {
-  const libs = (meta.libraries || []).join(',');
-  const pkgs = (meta.packages || []).join(',');
-  const timeout = meta.timeoutMs ? String(meta.timeoutMs) : '';
-  return `${code}\n__TIKZ_META__\n${libs}|${pkgs}|${timeout}`;
+  const prepared = prepareTikzInput(code, meta);
+  return hashString(prepared.cacheSignature);
+}
+
+function getSyncCachedTikz(hashKey: string): CachedTikzRender | null {
+  const local = tikzSvgCache.get(hashKey);
+  if (local) return local;
+  const memSvg = getMemoryCachedSvg(hashKey);
+  if (memSvg) {
+    const entry: CachedTikzRender = { svg: memSvg };
+    setLocalTikzCache(hashKey, entry);
+    return entry;
+  }
+  return null;
 }
 
 /**
@@ -270,13 +305,18 @@ export function patchLuteInstance(lute: any): void {
   }
   lute.__vditorCodeMetaPatched = true;
 
+  const hasAnyFence = (text: string): boolean => text.includes('```') || text.includes('~~~');
+  const needsCodeInfoPatch = (blocks: FencedCodeBlockMeta[]): boolean =>
+    blocks.some((b) => /[ \t\u00a0]/.test(b.info) || /tikz/i.test(b.info));
+
   // 1. Md2VditorIRDOM(md)
   if (typeof lute.Md2VditorIRDOM === 'function') {
     const origMd2VditorIRDOM = lute.Md2VditorIRDOM.bind(lute);
     lute.Md2VditorIRDOM = (md: string): string => {
       const result = origMd2VditorIRDOM(md);
+      if (!hasAnyFence(md)) return result;
       const fenced = extractFencedCodeBlocks(md);
-      if (fenced.length === 0) return result;
+      if (fenced.length === 0 || !needsCodeInfoPatch(fenced)) return result;
 
       const container = document.createElement('div');
       container.innerHTML = result;
@@ -300,6 +340,10 @@ export function patchLuteInstance(lute: any): void {
   if (typeof lute.SpinVditorIRDOM === 'function') {
     const origSpinVditorIRDOM = lute.SpinVditorIRDOM.bind(lute);
     lute.SpinVditorIRDOM = (html: string): string => {
+      if (!html.includes('code-block-info') && !hasAnyFence(html)) {
+        return origSpinVditorIRDOM(html);
+      }
+
       const inContainer = document.createElement('div');
       inContainer.innerHTML = html;
 
@@ -349,7 +393,10 @@ export function patchLuteInstance(lute: any): void {
       }
 
       const result = origSpinVditorIRDOM(html);
-      if (allCaptured.length === 0) {
+      if (
+        allCaptured.length === 0 ||
+        !allCaptured.some((c) => /[ \t\u00a0]/.test(c.info) || /tikz/i.test(c.info))
+      ) {
         return result;
       }
 
@@ -433,7 +480,10 @@ export function patchLuteInstance(lute: any): void {
     const origMd2VditorSVDOM = lute.Md2VditorSVDOM.bind(lute);
     lute.Md2VditorSVDOM = (md: string): string => {
       const result = origMd2VditorSVDOM(md);
-      return restoreSvInfos(result, extractFencedCodeBlocks(md));
+      if (!hasAnyFence(md)) return result;
+      const fenced = extractFencedCodeBlocks(md);
+      if (fenced.length === 0 || !needsCodeInfoPatch(fenced)) return result;
+      return restoreSvInfos(result, fenced);
     };
   }
 
@@ -441,7 +491,10 @@ export function patchLuteInstance(lute: any): void {
     const origSpinVditorSVDOM = lute.SpinVditorSVDOM.bind(lute);
     lute.SpinVditorSVDOM = (md: string): string => {
       const result = origSpinVditorSVDOM(md);
-      return restoreSvInfos(result, extractFencedCodeBlocks(md));
+      if (!hasAnyFence(md)) return result;
+      const fenced = extractFencedCodeBlocks(md);
+      if (fenced.length === 0 || !needsCodeInfoPatch(fenced)) return result;
+      return restoreSvInfos(result, fenced);
     };
   }
 
@@ -450,8 +503,9 @@ export function patchLuteInstance(lute: any): void {
     const origMd2HTML = lute.Md2HTML.bind(lute);
     lute.Md2HTML = (md: string): string => {
       const result = origMd2HTML(md);
+      if (!hasAnyFence(md) || !/tikz/i.test(md)) return result;
       const fenced = extractFencedCodeBlocks(md);
-      if (fenced.length === 0) return result;
+      if (fenced.length === 0 || !fenced.some((b) => /tikz/i.test(b.info))) return result;
 
       const container = document.createElement('div');
       container.innerHTML = result;
@@ -492,8 +546,9 @@ export function patchLuteInstance(lute: any): void {
     const origMd2VditorDOM = lute.Md2VditorDOM.bind(lute);
     lute.Md2VditorDOM = (md: string): string => {
       const result = origMd2VditorDOM(md);
+      if (!hasAnyFence(md)) return result;
       const fenced = extractFencedCodeBlocks(md);
-      if (fenced.length === 0) return result;
+      if (fenced.length === 0 || !needsCodeInfoPatch(fenced)) return result;
 
       const container = document.createElement('div');
       container.innerHTML = result;
@@ -520,6 +575,7 @@ export function patchLuteInstance(lute: any): void {
   if (typeof lute.SpinVditorDOM === 'function') {
     const origSpinVditorDOM = lute.SpinVditorDOM.bind(lute);
     lute.SpinVditorDOM = (html: string): string => {
+      if (!html.includes('data-code-info')) return origSpinVditorDOM(html);
       const inContainer = document.createElement('div');
       inContainer.innerHTML = html;
       const savedInfos = Array.from(inContainer.querySelectorAll('[data-type="code-block"]')).map(
@@ -547,6 +603,7 @@ export function patchLuteInstance(lute: any): void {
   if (typeof lute.VditorDOM2Md === 'function') {
     const origVditorDOM2Md = lute.VditorDOM2Md.bind(lute);
     lute.VditorDOM2Md = (html: string): string => {
+      if (!html.includes('data-code-info')) return origVditorDOM2Md(html);
       const container = document.createElement('div');
       container.innerHTML = html;
       const blocks = Array.from(container.querySelectorAll('[data-type="code-block"]'));
@@ -554,7 +611,7 @@ export function patchLuteInstance(lute: any): void {
       let md: string = origVditorDOM2Md(html);
       if (savedInfos.some(Boolean)) {
         let blockIdx = 0;
-        md = md.replace(/^([ ]{0,3}(?:`{3,}|~{3,}))([^\n]*)$/gm, (full, fence, info) => {
+        md = md.replace(/^([ ]{0,3}(?:`{3,}|~{3,}))([^\n]*)$/gm, (full, fence) => {
           const saved = savedInfos[blockIdx++];
           if (saved) {
             return `${fence}${saved}`;
@@ -702,7 +759,9 @@ function buildTikzFigureElement(
     e.preventDefault();
     e.stopPropagation();
     tikzSvgCache.delete(cacheKey);
-    onRecompile();
+    void deleteCachedSvg(cacheKey).finally(() => {
+      onRecompile();
+    });
   });
 
   const copyBtn = document.createElement('button');
@@ -770,18 +829,8 @@ function buildTikzFigureElement(
     figure.appendChild(captionEl);
   }
 
-  // Kick off background portable SVG preparation for fast HTML export
-  const existing = tikzSvgCache.get(cacheKey);
-  if (existing && !existing.portableSvg) {
-    void exportPortableSvg(svg)
-      .then((portable) => {
-        existing.portableSvg = portable;
-      })
-      .catch(() => {
-        // ignore optional portable precompute failure
-      });
-  } else if (!existing) {
-    tikzSvgCache.set(cacheKey, { svg });
+  if (!tikzSvgCache.has(cacheKey)) {
+    setLocalTikzCache(cacheKey, { svg });
   }
   void code;
 
@@ -819,7 +868,10 @@ function renderSinglePreviewPanel(previewPanel: HTMLElement): void {
       pendingTaskHandles.delete(previewPanel);
     }
 
-    const cached = tikzSvgCache.get(cacheKey);
+    const nextToken = (panelRenderTokens.get(previewPanel) || 0) + 1;
+    panelRenderTokens.set(previewPanel, nextToken);
+
+    const cached = getSyncCachedTikz(cacheKey);
     if (cached) {
       previewPanel.innerHTML = '';
       previewPanel.appendChild(
@@ -828,18 +880,38 @@ function renderSinglePreviewPanel(previewPanel: HTMLElement): void {
       return;
     }
 
-    previewPanel.innerHTML = `
-      <div class="tikz-ir-loading" contenteditable="false">
-        <span class="tikz-ir-spinner"></span>
-        <span>TikZJax WASM 正在渲染矢量图...</span>
-      </div>
-    `;
-
     const isActivelyEditing =
       previewPanel.closest('.vditor-ir__node--expand') !== null ||
       previewPanel.closest('.vditor-wysiwyg__block')?.querySelector('.vditor-wysiwyg__pre')?.getAttribute('style')?.includes('display: block') === true;
 
+    const existingFig = previewPanel.querySelector('.tikz-ir-figure') as HTMLElement | null;
+    if (existingFig) {
+      existingFig.style.opacity = '0.65';
+    }
+
+    let graceTimer: number | null = null;
+    if (!existingFig) {
+      graceTimer = window.setTimeout(() => {
+        if (panelRenderTokens.get(previewPanel) !== nextToken || !previewPanel.isConnected) return;
+        previewPanel.innerHTML = `
+          <div class="tikz-ir-loading" contenteditable="false">
+            <span class="tikz-ir-spinner"></span>
+            <span>TikZJax WASM 正在渲染矢量图...</span>
+          </div>
+        `;
+      }, 65);
+    }
+
     const executeTask = () => {
+      if (panelRenderTokens.get(previewPanel) !== nextToken || !previewPanel.isConnected) return;
+      if (!previewPanel.querySelector('.tikz-ir-loading')) {
+        previewPanel.innerHTML = `
+          <div class="tikz-ir-loading" contenteditable="false">
+            <span class="tikz-ir-spinner"></span>
+            <span>TikZJax WASM 正在渲染矢量图...</span>
+          </div>
+        `;
+      }
       const handle = enqueueTikzTask({
         code,
         meta,
@@ -850,9 +922,8 @@ function renderSinglePreviewPanel(previewPanel: HTMLElement): void {
       handle.promise
         .then((svg: string) => {
           pendingTaskHandles.delete(previewPanel);
-          tikzSvgCache.set(cacheKey, { svg });
-          // Ensure previewPanel is still attached before writing
-          if (!previewPanel.isConnected) return;
+          setLocalTikzCache(cacheKey, { svg });
+          if (panelRenderTokens.get(previewPanel) !== nextToken || !previewPanel.isConnected) return;
           previewPanel.innerHTML = '';
           previewPanel.appendChild(
             buildTikzFigureElement(svg, meta, cacheKey, code, startCompile)
@@ -860,7 +931,7 @@ function renderSinglePreviewPanel(previewPanel: HTMLElement): void {
         })
         .catch((err: unknown) => {
           pendingTaskHandles.delete(previewPanel);
-          if (err === 'Cancelled' || !previewPanel.isConnected) return;
+          if (err === 'Cancelled' || panelRenderTokens.get(previewPanel) !== nextToken || !previewPanel.isConnected) return;
           const message =
             typeof err === 'string'
               ? err
@@ -876,12 +947,27 @@ function renderSinglePreviewPanel(previewPanel: HTMLElement): void {
         });
     };
 
-    if (isActivelyEditing) {
-      const timer = window.setTimeout(executeTask, 320);
-      pendingDebounceTimers.set(previewPanel, timer);
-    } else {
-      executeTask();
-    }
+    void getCachedSvg(cacheKey).then((idbSvg) => {
+      if (graceTimer !== null) {
+        window.clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      if (panelRenderTokens.get(previewPanel) !== nextToken || !previewPanel.isConnected) return;
+      if (idbSvg) {
+        setLocalTikzCache(cacheKey, { svg: idbSvg });
+        previewPanel.innerHTML = '';
+        previewPanel.appendChild(
+          buildTikzFigureElement(idbSvg, meta, cacheKey, code, startCompile)
+        );
+        return;
+      }
+      if (isActivelyEditing) {
+        const timer = window.setTimeout(executeTask, 480);
+        pendingDebounceTimers.set(previewPanel, timer);
+      } else {
+        executeTask();
+      }
+    });
   };
 
   startCompile();
@@ -904,8 +990,14 @@ export function renderTikzCustom(element: HTMLElement): void {
   }
 
   // Split-View (`sv`) passes the root `.vditor-preview` element after highlightRender & codeRender
+  let slotMap = svSlotStates.get(element);
+  if (!slotMap) {
+    slotMap = new Map<number, SvTikzSlotState>();
+    svSlotStates.set(element, slotMap);
+  }
+
   const tikzCodes = element.querySelectorAll('pre > code.language-tikz');
-  tikzCodes.forEach((codeEl) => {
+  tikzCodes.forEach((codeEl, slotIdx) => {
     const preEl = codeEl.parentElement as HTMLElement | null;
     if (!preEl || preEl.dataset['tikzSvMounted'] === 'true') return;
     preEl.dataset['tikzSvMounted'] = 'true';
@@ -928,10 +1020,31 @@ export function renderTikzCustom(element: HTMLElement): void {
     preEl.insertAdjacentElement('afterend', mount);
     preEl.style.display = 'none';
 
+    let slotState = slotMap!.get(slotIdx);
+    if (!slotState) {
+      slotState = { token: 0 };
+      slotMap!.set(slotIdx, slotState);
+    }
+
     const cacheKey = getBuildCacheKey(rawCode, meta);
     const renderSv = () => {
-      const cached = tikzSvgCache.get(cacheKey);
+      if (slotState!.timer) {
+        window.clearTimeout(slotState!.timer);
+        slotState!.timer = undefined;
+      }
+      if (slotState!.graceTimer) {
+        window.clearTimeout(slotState!.graceTimer);
+        slotState!.graceTimer = undefined;
+      }
+      if (slotState!.handle) {
+        slotState!.handle.cancel();
+        slotState!.handle = undefined;
+      }
+      const nextToken = ++slotState!.token;
+
+      const cached = getSyncCachedTikz(cacheKey);
       if (cached) {
+        slotState!.lastSvg = cached.svg;
         mount.innerHTML = '';
         mount.appendChild(
           buildTikzFigureElement(cached.svg, meta, cacheKey, rawCode, renderSv)
@@ -939,38 +1052,100 @@ export function renderTikzCustom(element: HTMLElement): void {
         return;
       }
 
-      mount.innerHTML = `
-        <div class="tikz-ir-loading">
-          <span class="tikz-ir-spinner"></span>
-          <span>TikZJax WASM 正在渲染矢量图...</span>
-        </div>
-      `;
-
-      enqueueTikzTask({ code: rawCode, meta, priority: 'high' })
-        .promise.then((svg: string) => {
-          tikzSvgCache.set(cacheKey, { svg });
-          if (!mount.isConnected) return;
-          mount.innerHTML = '';
-          mount.appendChild(
-            buildTikzFigureElement(svg, meta, cacheKey, rawCode, renderSv)
-          );
-        })
-        .catch((err: unknown) => {
-          if (!mount.isConnected) return;
-          preEl.style.display = '';
-          const msg =
-            typeof err === 'string'
-              ? err
-              : err instanceof Error
-              ? err.message
-              : String(err || 'TikZ 编译失败');
+      // Preserve last compiled SVG dimly while waiting / editing to prevent jarring spinner flashes
+      if (slotState!.lastSvg) {
+        mount.innerHTML = '';
+        const staleFig = buildTikzFigureElement(
+          slotState!.lastSvg,
+          meta,
+          cacheKey,
+          rawCode,
+          renderSv
+        );
+        staleFig.style.opacity = '0.68';
+        mount.appendChild(staleFig);
+      } else {
+        slotState!.graceTimer = window.setTimeout(() => {
+          slotState!.graceTimer = undefined;
+          if (slotState!.token !== nextToken || !mount.isConnected) return;
           mount.innerHTML = `
-            <div class="tikz-ir-error">
-              <div class="tikz-ir-error-title">TikZ 语法 / 编译错误</div>
-              <pre class="tikz-ir-error-body">${escapeHtml(msg)}</pre>
+            <div class="tikz-ir-loading">
+              <span class="tikz-ir-spinner"></span>
+              <span>TikZJax WASM 正在渲染矢量图...</span>
             </div>
           `;
-        });
+        }, 65);
+      }
+
+      const executeSvTask = () => {
+        if (slotState!.token !== nextToken || !mount.isConnected) return;
+        if (!slotState!.lastSvg && !mount.querySelector('.tikz-ir-loading')) {
+          mount.innerHTML = `
+            <div class="tikz-ir-loading">
+              <span class="tikz-ir-spinner"></span>
+              <span>TikZJax WASM 正在渲染矢量图...</span>
+            </div>
+          `;
+        }
+        const handle = enqueueTikzTask({ code: rawCode, meta, priority: 'high' });
+        slotState!.handle = handle;
+
+        handle.promise
+          .then((svg: string) => {
+            if (slotState!.handle === handle) slotState!.handle = undefined;
+            setLocalTikzCache(cacheKey, { svg });
+            if (slotState!.token !== nextToken || !mount.isConnected) return;
+            slotState!.lastSvg = svg;
+            preEl.style.display = 'none';
+            mount.innerHTML = '';
+            mount.appendChild(
+              buildTikzFigureElement(svg, meta, cacheKey, rawCode, renderSv)
+            );
+          })
+          .catch((err: unknown) => {
+            if (slotState!.handle === handle) slotState!.handle = undefined;
+            if (err === 'Cancelled' || slotState!.token !== nextToken || !mount.isConnected) return;
+            preEl.style.display = '';
+            const msg =
+              typeof err === 'string'
+                ? err
+                : err instanceof Error
+                ? err.message
+                : String(err || 'TikZ 编译失败');
+            mount.innerHTML = `
+              <div class="tikz-ir-error">
+                <div class="tikz-ir-error-title">TikZ 语法 / 编译错误</div>
+                <pre class="tikz-ir-error-body">${escapeHtml(msg)}</pre>
+              </div>
+            `;
+          });
+      };
+
+      const isEditingInSv = Boolean(document.activeElement?.closest('.vditor-sv'));
+      void getCachedSvg(cacheKey).then((idbSvg) => {
+        if (slotState!.graceTimer) {
+          window.clearTimeout(slotState!.graceTimer);
+          slotState!.graceTimer = undefined;
+        }
+        if (slotState!.token !== nextToken || !mount.isConnected) return;
+        if (idbSvg) {
+          setLocalTikzCache(cacheKey, { svg: idbSvg });
+          slotState!.lastSvg = idbSvg;
+          preEl.style.display = 'none';
+          mount.innerHTML = '';
+          mount.appendChild(
+            buildTikzFigureElement(idbSvg, meta, cacheKey, rawCode, renderSv)
+          );
+          return;
+        }
+        if (isEditingInSv && slotState!.lastSvg) {
+          slotState!.timer = window.setTimeout(executeSvTask, 480);
+        } else if (isEditingInSv) {
+          slotState!.timer = window.setTimeout(executeSvTask, 280);
+        } else {
+          executeSvTask();
+        }
+      });
     };
 
     renderSv();
@@ -1005,7 +1180,7 @@ export function enrichHtmlWithCachedTikz(html: string, editorRoot?: HTMLElement 
       'tikz';
     const { meta } = parseTikzFenceInfo(rawInfo);
     const cacheKey = getBuildCacheKey(rawCode, meta);
-    const cached = tikzSvgCache.get(cacheKey);
+    const cached = getSyncCachedTikz(cacheKey);
     const svg = cached?.portableSvg || cached?.svg || liveStageSvgs[idx]?.svg || '';
     const caption = meta.caption || liveStageSvgs[idx]?.caption || '';
 
@@ -1249,15 +1424,44 @@ export function patchVditorHintAndBehavior(vditorInstance: any): void {
 
   // 3. IR mode: hide hint on Space in code-block-info & reconcile TikZ blocks after edits/pastes/IME
   if (internal.ir?.element) {
-    const scheduleIrReconcile = (delayMs = 0) => {
+    let irReconcileTimer: number | null = null;
+    const getActiveIrCodeBlock = (): Element | null => {
+      const sel = window.getSelection();
+      const rawNode = sel && sel.rangeCount > 0 ? sel.getRangeAt(0).startContainer : null;
+      const el = rawNode?.nodeType === Node.TEXT_NODE ? rawNode.parentElement : (rawNode as Element | null);
+      return el?.closest?.('[data-type="code-block"]') || null;
+    };
+    const scheduleIrReconcile = (delayMs = 0, fullScan = false) => {
       const run = () => {
         if (!internal.ir?.element?.isConnected) return;
+        if (!fullScan) {
+          const activeBlock = getActiveIrCodeBlock();
+          if (activeBlock) {
+            reconcileIrCodeBlockPreview(activeBlock);
+            return;
+          }
+          // Fast skip when typing regular prose and no TikZ preview exists yet
+          if (
+            !internal.ir.element.querySelector(
+              '[data-tikz-rendered-sig], code.language-tikz, [data-tikz-info]'
+            )
+          ) {
+            return;
+          }
+        }
         internal.ir.element.querySelectorAll('[data-type="code-block"]').forEach((blockEl: Element) => {
           reconcileIrCodeBlockPreview(blockEl);
         });
       };
+      if (irReconcileTimer !== null) {
+        window.clearTimeout(irReconcileTimer);
+        irReconcileTimer = null;
+      }
       if (delayMs > 0) {
-        window.setTimeout(run, delayMs);
+        irReconcileTimer = window.setTimeout(() => {
+          irReconcileTimer = null;
+          run();
+        }, delayMs);
       } else {
         queueMicrotask(run);
       }
@@ -1277,10 +1481,10 @@ export function patchVditorHintAndBehavior(vditorInstance: any): void {
       true
     );
 
-    internal.ir.element.addEventListener('input', () => scheduleIrReconcile(0));
-    internal.ir.element.addEventListener('compositionend', () => scheduleIrReconcile(10));
-    internal.ir.element.addEventListener('paste', () => scheduleIrReconcile(30));
-    internal.ir.element.addEventListener('focusout', () => scheduleIrReconcile(20));
+    internal.ir.element.addEventListener('input', () => scheduleIrReconcile(0, false));
+    internal.ir.element.addEventListener('compositionend', () => scheduleIrReconcile(20, false));
+    internal.ir.element.addEventListener('paste', () => scheduleIrReconcile(30, true));
+    internal.ir.element.addEventListener('focusout', () => scheduleIrReconcile(20, true));
   }
 
   // 4. WYSIWYG mode: keep popover language input & TikZ preview synced (including spaces/metadata)
@@ -1312,24 +1516,46 @@ export function patchVditorHintAndBehavior(vditorInstance: any): void {
     });
 
     if (internal.wysiwyg.element) {
-      const scheduleWyReconcile = (delayMs = 0) => {
+      let wyReconcileTimer: number | null = null;
+      const scheduleWyReconcile = (delayMs = 0, fullScan = false) => {
         const run = () => {
           if (!internal.wysiwyg?.element?.isConnected) return;
+          if (!fullScan) {
+            const activeBlock = getActiveWysiwygCodeBlock(internal.wysiwyg.element);
+            if (activeBlock) {
+              reconcileWysiwygCodeBlockPreview(activeBlock);
+              return;
+            }
+            if (
+              !internal.wysiwyg.element.querySelector(
+                '[data-tikz-rendered-sig], code.language-tikz, [data-tikz-info]'
+              )
+            ) {
+              return;
+            }
+          }
           internal.wysiwyg.element
             .querySelectorAll('.vditor-wysiwyg__block[data-type="code-block"]')
             .forEach((blockEl: Element) => {
               reconcileWysiwygCodeBlockPreview(blockEl);
             });
         };
+        if (wyReconcileTimer !== null) {
+          window.clearTimeout(wyReconcileTimer);
+          wyReconcileTimer = null;
+        }
         if (delayMs > 0) {
-          window.setTimeout(run, delayMs);
+          wyReconcileTimer = window.setTimeout(() => {
+            wyReconcileTimer = null;
+            run();
+          }, delayMs);
         } else {
           queueMicrotask(run);
         }
       };
-      internal.wysiwyg.element.addEventListener('input', () => scheduleWyReconcile(0));
-      internal.wysiwyg.element.addEventListener('compositionend', () => scheduleWyReconcile(10));
-      internal.wysiwyg.element.addEventListener('paste', () => scheduleWyReconcile(30));
+      internal.wysiwyg.element.addEventListener('input', () => scheduleWyReconcile(0, false));
+      internal.wysiwyg.element.addEventListener('compositionend', () => scheduleWyReconcile(20, false));
+      internal.wysiwyg.element.addEventListener('paste', () => scheduleWyReconcile(30, true));
     }
   }
 }

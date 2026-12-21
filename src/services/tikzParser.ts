@@ -1,4 +1,5 @@
 import type { TikzFenceMeta } from '../lib/tikzjax/preamble.js';
+import { preloadTikzMemoryCache } from '../lib/tikzjax/cache.js';
 import { configureTikzJax, ensureTikzFontsLoaded } from '../lib/tikzjax/renderer.js';
 
 export interface ParsedTikzBlock {
@@ -21,6 +22,7 @@ export function initTikzEngine(): void {
     enableSyntaxPrecheck: true,
   });
   void ensureTikzFontsLoaded();
+  void preloadTikzMemoryCache();
 }
 
 export function parseTikzFenceInfo(info: string): { isTikz: boolean; meta: TikzFenceMeta } {

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Wifi,
   WifiOff,
@@ -25,7 +25,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   onOpenShortcuts,
 }) => {
   const [isOnline, setIsOnline] = useState(navigator.onLine);
-  const storageUsage = StorageService.getStorageUsage();
+  const storageUsage = useMemo(() => StorageService.getStorageUsage(), [isSaving, stats.chars]);
 
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
