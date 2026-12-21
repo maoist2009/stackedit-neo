@@ -98,10 +98,31 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const [activeView, setActiveView] = useState<LeftView>('files');
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [starredExpanded, setStarredExpanded] = useState(true);
-  const [openFolders, setOpenFolders] = useState<Record<string, boolean>>({
-    'folder-guides': true,
-    'folder-tech': true,
+  const [starredExpanded, setStarredExpanded] = useState<boolean>(() => {
+    try {
+      const raw = localStorage.getItem('stackedit_starred_expanded_v1');
+      if (raw === '0' || raw === 'false') return false;
+    } catch {
+      // ignore storage errors
+    }
+    return true;
+  });
+  const [openFolders, setOpenFolders] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem('stackedit_open_folders_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, boolean>;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return {
+      'folder-guides': true,
+      'folder-tech': true,
+    };
   });
   const [isCreatingFolder, setIsCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
@@ -234,6 +255,22 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       });
     }
   }, [folders, activeDocId, activeDocs, folderById]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('stackedit_open_folders_v1', JSON.stringify(openFolders));
+    } catch {
+      // ignore storage errors
+    }
+  }, [openFolders]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('stackedit_starred_expanded_v1', starredExpanded ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [starredExpanded]);
 
   useEffect(() => {
     if (isSearchOpen) {

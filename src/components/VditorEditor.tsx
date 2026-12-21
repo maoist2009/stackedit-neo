@@ -22,6 +22,14 @@ import {
   patchVditorHintAndBehavior,
   renderTikzCustom,
 } from '../services/vditorCodeMetaPatch';
+import {
+  buildSvPreviewAnchorMap,
+  captureScrollAnchor,
+  interpolateScrollPos,
+  restoreScrollAnchor,
+  SavedScrollAnchor,
+  ScrollAnchorPair,
+} from '../services/editorScrollSync';
 
 export interface VditorEditorRef {
   getValue: () => string;
@@ -115,6 +123,14 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
 
     const measureRef = useRef<() => void>(() => {});
     const attachObserversRef = useRef<() => void>(() => {});
+    const savedScrollAnchorsRef = useRef<Map<string, SavedScrollAnchor>>(new Map());
+    const svLayoutRef = useRef(svLayout);
+    const markScrollAnchorsDirtyRef = useRef<() => void>(() => {});
+
+    useEffect(() => {
+      svLayoutRef.current = svLayout;
+      markScrollAnchorsDirtyRef.current();
+    }, [svLayout]);
 
     // Sync activeMode from Vditor's internal currentMode (safely) and measure toolbar offset
     useEffect(() => {
@@ -814,12 +830,164 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
 
       let disposed = false;
       isReadyRef.current = false;
+      lastEmittedValueRef.current = initialValue;
       setInitError(null);
       targetEl.innerHTML = '';
 
       const mountEl = document.createElement('div');
       mountEl.className = 'w-full h-full';
       targetEl.appendChild(mountEl);
+
+      // Footnote-aware SV <-> Preview bidirectional scroll sync state
+      let cachedAnchors: ScrollAnchorPair[] = [];
+      let anchorDirty = true;
+      let anchorBuiltAt = 0;
+      let lastSvDims = '';
+      let lastPvDims = '';
+      let scrollSyncRaf: number | null = null;
+      let captureTimer: number | null = null;
+      let restoreCancelledByUser = false;
+      let pendingRestoreTimers: number[] = [];
+      let syncLock: { source: 'sv' | 'pv' | 'restore'; until: number } | null = null;
+
+      const markAnchorsDirty = () => {
+        anchorDirty = true;
+      };
+      markScrollAnchorsDirtyRef.current = markAnchorsDirty;
+
+      const cancelPendingRestore = () => {
+        restoreCancelledByUser = true;
+        for (const tid of pendingRestoreTimers) window.clearTimeout(tid);
+        pendingRestoreTimers = [];
+      };
+
+      const isPaneVisible = (el: HTMLElement | null): el is HTMLElement =>
+        Boolean(el && window.getComputedStyle(el).display !== 'none' && el.clientHeight > 0);
+
+      const getLatestMarkdown = (): string => {
+        try {
+          if (vditorRef.current && isReadyRef.current) {
+            const val = vditorRef.current.getValue();
+            if (typeof val === 'string') return val;
+          }
+        } catch {
+          // fallback to ref
+        }
+        return lastEmittedValueRef.current || initialValue;
+      };
+
+      const scheduleCaptureAnchor = () => {
+        if (captureTimer !== null) return;
+        captureTimer = window.setTimeout(() => {
+          captureTimer = null;
+          if (disposed || !isReadyRef.current) return;
+          if (syncLock && syncLock.source === 'restore' && performance.now() < syncLock.until) {
+            return;
+          }
+          const captured = captureScrollAnchor(mountEl, docId, getLatestMarkdown());
+          if (captured) {
+            savedScrollAnchorsRef.current.set(docId, captured);
+          }
+        }, 140);
+      };
+
+      const ensureAnchorMap = (svEl: HTMLElement, pvEl: HTMLElement): ScrollAnchorPair[] => {
+        const now = performance.now();
+        const svDims = `${svEl.scrollHeight}x${svEl.clientHeight}x${svEl.clientWidth}`;
+        const pvDims = `${pvEl.scrollHeight}x${pvEl.clientHeight}x${pvEl.clientWidth}`;
+        if (
+          anchorDirty ||
+          cachedAnchors.length === 0 ||
+          svDims !== lastSvDims ||
+          pvDims !== lastPvDims ||
+          now - anchorBuiltAt > 1200
+        ) {
+          cachedAnchors = buildSvPreviewAnchorMap(svEl, pvEl, getLatestMarkdown());
+          lastSvDims = svDims;
+          lastPvDims = pvDims;
+          anchorBuiltAt = now;
+          anchorDirty = false;
+        }
+        return cachedAnchors;
+      };
+
+      const handleCapturedScroll = (e: Event) => {
+        const target = e.target as HTMLElement | null;
+        if (!target || !mountEl.contains(target)) return;
+
+        const isSv = target.classList.contains('vditor-sv');
+        const isPv = target.classList.contains('vditor-preview');
+        const isIr =
+          target.classList.contains('vditor-reset') && Boolean(target.closest('.vditor-ir'));
+        const isWy =
+          target.classList.contains('vditor-reset') && Boolean(target.closest('.vditor-wysiwyg'));
+
+        if (!isSv && !isPv && !isIr && !isWy) return;
+
+        if (isSv || isPv) {
+          // Block Vditor's naive linear-ratio SV scroll listener so it cannot fight our anchor sync
+          e.stopPropagation();
+
+          const now = performance.now();
+          if (syncLock && now < syncLock.until) {
+            if (
+              syncLock.source === 'restore' ||
+              (isSv && syncLock.source === 'pv') ||
+              (isPv && syncLock.source === 'sv')
+            ) {
+              return;
+            }
+          }
+
+          scheduleCaptureAnchor();
+
+          const svEl = mountEl.querySelector('.vditor-sv') as HTMLElement | null;
+          const pvEl = mountEl.querySelector('.vditor-preview') as HTMLElement | null;
+          if (!isPaneVisible(svEl) || !isPaneVisible(pvEl)) return;
+
+          const sourceKind: 'sv' | 'pv' = isSv ? 'sv' : 'pv';
+          syncLock = { source: sourceKind, until: now + 90 };
+
+          if (scrollSyncRaf !== null) window.cancelAnimationFrame(scrollSyncRaf);
+          scrollSyncRaf = window.requestAnimationFrame(() => {
+            scrollSyncRaf = null;
+            if (disposed || !isPaneVisible(svEl) || !isPaneVisible(pvEl)) return;
+            const anchors = ensureAnchorMap(svEl, pvEl);
+            if (sourceKind === 'sv') {
+              const dstTop = interpolateScrollPos(anchors, svEl.scrollTop, 'svToPv');
+              const maxPv = Math.max(0, pvEl.scrollHeight - pvEl.clientHeight);
+              const clamped = Math.max(0, Math.min(maxPv, dstTop));
+              if (Math.abs(pvEl.scrollTop - clamped) > 0.5) {
+                syncLock = { source: 'sv', until: performance.now() + 90 };
+                pvEl.scrollTop = clamped;
+              }
+            } else {
+              const dstTop = interpolateScrollPos(anchors, pvEl.scrollTop, 'pvToSv');
+              const maxSv = Math.max(0, svEl.scrollHeight - svEl.clientHeight);
+              const clamped = Math.max(0, Math.min(maxSv, dstTop));
+              if (Math.abs(svEl.scrollTop - clamped) > 0.5) {
+                syncLock = { source: 'pv', until: performance.now() + 90 };
+                svEl.scrollTop = clamped;
+              }
+            }
+          });
+          return;
+        }
+
+        // IR / WYSIWYG scroll: simply record the reading anchor for seamless mode switching
+        scheduleCaptureAnchor();
+      };
+
+      const handleUserInteract = () => {
+        if (pendingRestoreTimers.length > 0) {
+          cancelPendingRestore();
+        }
+      };
+
+      mountEl.addEventListener('scroll', handleCapturedScroll, true);
+      mountEl.addEventListener('wheel', handleUserInteract, { passive: true, capture: true });
+      mountEl.addEventListener('touchstart', handleUserInteract, { passive: true, capture: true });
+      mountEl.addEventListener('pointerdown', handleUserInteract, { passive: true, capture: true });
 
       // Ensure Lute preserves spaces & metadata in fenced code block info before initUI()
       installGlobalLutePatchHook();
@@ -1182,6 +1350,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
           input(value) {
             if (!disposed && !isUpdatingFromPropRef.current) {
               lastEmittedValueRef.current = value;
+              markAnchorsDirty();
               onChange(value);
               onHeadingsChange(parseHeadings(value));
             }
@@ -1233,6 +1402,21 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
             attachObserversRef.current();
             measureRef.current();
             onHeadingsChange(parseHeadings(initialValue));
+
+            // Restore saved scroll position seamlessly across mode / theme switches
+            const savedAnchor = savedScrollAnchorsRef.current.get(docId);
+            if (savedAnchor && !restoreCancelledByUser) {
+              const runRestore = () => {
+                if (disposed || restoreCancelledByUser) return;
+                syncLock = { source: 'restore', until: performance.now() + 180 };
+                markAnchorsDirty();
+                restoreScrollAnchor(mountEl, savedAnchor, getLatestMarkdown());
+              };
+              window.requestAnimationFrame(runRestore);
+              const t1 = window.setTimeout(runRestore, 140);
+              const t2 = window.setTimeout(runRestore, 360);
+              pendingRestoreTimers.push(t1, t2);
+            }
           },
         });
         vditorRef.current = vditorInstance;
@@ -1241,8 +1425,27 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
       }
 
       return () => {
+        // Save the final reading position right before tearing down on mode/theme switch
+        if (isReadyRef.current) {
+          const finalAnchor = captureScrollAnchor(
+            mountEl,
+            docId,
+            lastEmittedValueRef.current || initialValue
+          );
+          if (finalAnchor) {
+            savedScrollAnchorsRef.current.set(docId, finalAnchor);
+          }
+        }
         disposed = true;
         isReadyRef.current = false;
+        markScrollAnchorsDirtyRef.current = () => {};
+        cancelPendingRestore();
+        if (scrollSyncRaf !== null) window.cancelAnimationFrame(scrollSyncRaf);
+        if (captureTimer !== null) window.clearTimeout(captureTimer);
+        mountEl.removeEventListener('scroll', handleCapturedScroll, true);
+        mountEl.removeEventListener('wheel', handleUserInteract, true);
+        mountEl.removeEventListener('touchstart', handleUserInteract, true);
+        mountEl.removeEventListener('pointerdown', handleUserInteract, true);
         mountEl.removeEventListener('click', handleInDocClick, true);
         if (vditorInstance) {
           (vditorInstance as unknown as { isDestroyed?: boolean }).isDestroyed = true;
