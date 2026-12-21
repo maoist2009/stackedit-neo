@@ -12,6 +12,8 @@ import {
   Columns2,
   Eye,
   GripVertical,
+  Link2,
+  Link2Off,
   PenLine,
 } from 'lucide-react';
 import Vditor from 'vditor';
@@ -121,16 +123,50 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
       }
     }, []);
 
+    const [svScrollSync, setSvScrollSync] = useState<boolean>(() => {
+      try {
+        const saved = localStorage.getItem('stackedit_sv_scroll_sync');
+        if (saved === '0' || saved === 'false') return false;
+      } catch {
+        // ignore storage errors
+      }
+      return true;
+    });
     const measureRef = useRef<() => void>(() => {});
     const attachObserversRef = useRef<() => void>(() => {});
     const savedScrollAnchorsRef = useRef<Map<string, SavedScrollAnchor>>(new Map());
     const svLayoutRef = useRef(svLayout);
+    const svScrollSyncRef = useRef(svScrollSync);
     const markScrollAnchorsDirtyRef = useRef<() => void>(() => {});
+    const triggerRestoreRef = useRef<() => void>(() => {});
+    const syncPreviewNowRef = useRef<() => void>(() => {});
+    const lastObservedModeRef = useRef<EditorMode>(mode);
+
+    const toggleSvScrollSync = useCallback(() => {
+      setSvScrollSync((prev) => {
+        const next = !prev;
+        svScrollSyncRef.current = next;
+        try {
+          localStorage.setItem('stackedit_sv_scroll_sync', next ? '1' : '0');
+        } catch {
+          // ignore storage errors
+        }
+        if (next) {
+          markScrollAnchorsDirtyRef.current();
+          window.requestAnimationFrame(() => syncPreviewNowRef.current());
+        }
+        return next;
+      });
+    }, []);
 
     useEffect(() => {
       svLayoutRef.current = svLayout;
       markScrollAnchorsDirtyRef.current();
     }, [svLayout]);
+
+    useEffect(() => {
+      svScrollSyncRef.current = svScrollSync;
+    }, [svScrollSync]);
 
     // Sync activeMode from Vditor's internal currentMode (safely) and measure toolbar offset
     useEffect(() => {
@@ -148,6 +184,10 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
         const vMode = current?.vditor?.currentMode;
         if (vMode === 'sv' || vMode === 'ir' || vMode === 'wysiwyg') {
           setActiveMode((prev) => (prev === vMode ? prev : vMode));
+          if (lastObservedModeRef.current !== vMode) {
+            lastObservedModeRef.current = vMode;
+            triggerRestoreRef.current();
+          }
         }
 
         const contentEl = containerEl.querySelector('.vditor-content') as HTMLElement | null;
@@ -847,6 +887,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
       let scrollSyncRaf: number | null = null;
       let captureTimer: number | null = null;
       let restoreCancelledByUser = false;
+      let isRestoring = false;
       let pendingRestoreTimers: number[] = [];
       let syncLock: { source: 'sv' | 'pv' | 'restore'; until: number } | null = null;
 
@@ -857,9 +898,37 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
 
       const cancelPendingRestore = () => {
         restoreCancelledByUser = true;
+        isRestoring = false;
         for (const tid of pendingRestoreTimers) window.clearTimeout(tid);
         pendingRestoreTimers = [];
       };
+
+      const startRestoreSequence = () => {
+        const savedAnchor = savedScrollAnchorsRef.current.get(docId);
+        if (!savedAnchor) return;
+        for (const tid of pendingRestoreTimers) window.clearTimeout(tid);
+        pendingRestoreTimers = [];
+        restoreCancelledByUser = false;
+        isRestoring = true;
+
+        const runRestore = () => {
+          if (disposed || restoreCancelledByUser) return;
+          syncLock = { source: 'restore', until: performance.now() + 200 };
+          markAnchorsDirty();
+          restoreScrollAnchor(mountEl, savedAnchor, getLatestMarkdown());
+        };
+        window.requestAnimationFrame(runRestore);
+        pendingRestoreTimers.push(window.setTimeout(runRestore, 90));
+        pendingRestoreTimers.push(window.setTimeout(runRestore, 220));
+        pendingRestoreTimers.push(window.setTimeout(runRestore, 420));
+        pendingRestoreTimers.push(
+          window.setTimeout(() => {
+            isRestoring = false;
+            pendingRestoreTimers = [];
+          }, 520)
+        );
+      };
+      triggerRestoreRef.current = startRestoreSequence;
 
       const isPaneVisible = (el: HTMLElement | null): el is HTMLElement =>
         Boolean(el && window.getComputedStyle(el).display !== 'none' && el.clientHeight > 0);
@@ -880,7 +949,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
         if (captureTimer !== null) return;
         captureTimer = window.setTimeout(() => {
           captureTimer = null;
-          if (disposed || !isReadyRef.current) return;
+          if (disposed || !isReadyRef.current || isRestoring) return;
           if (syncLock && syncLock.source === 'restore' && performance.now() < syncLock.until) {
             return;
           }
@@ -888,7 +957,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
           if (captured) {
             savedScrollAnchorsRef.current.set(docId, captured);
           }
-        }, 140);
+        }, 120);
       };
 
       const ensureAnchorMap = (svEl: HTMLElement, pvEl: HTMLElement): ScrollAnchorPair[] => {
@@ -911,6 +980,18 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
         return cachedAnchors;
       };
 
+      syncPreviewNowRef.current = () => {
+        if (disposed) return;
+        const svEl = mountEl.querySelector('.vditor-sv') as HTMLElement | null;
+        const pvEl = mountEl.querySelector('.vditor-preview') as HTMLElement | null;
+        if (!isPaneVisible(svEl) || !isPaneVisible(pvEl)) return;
+        const anchors = ensureAnchorMap(svEl, pvEl);
+        const dstTop = interpolateScrollPos(anchors, svEl.scrollTop, 'svToPv');
+        const maxPv = Math.max(0, pvEl.scrollHeight - pvEl.clientHeight);
+        syncLock = { source: 'sv', until: performance.now() + 90 };
+        pvEl.scrollTop = Math.max(0, Math.min(maxPv, dstTop));
+      };
+
       const handleCapturedScroll = (e: Event) => {
         const target = e.target as HTMLElement | null;
         if (!target || !mountEl.contains(target)) return;
@@ -918,14 +999,16 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
         const isSv = target.classList.contains('vditor-sv');
         const isPv = target.classList.contains('vditor-preview');
         const isIr =
-          target.classList.contains('vditor-reset') && Boolean(target.closest('.vditor-ir'));
+          target.classList.contains('vditor-ir') ||
+          (target.classList.contains('vditor-reset') && Boolean(target.closest('.vditor-ir')));
         const isWy =
-          target.classList.contains('vditor-reset') && Boolean(target.closest('.vditor-wysiwyg'));
+          target.classList.contains('vditor-wysiwyg') ||
+          (target.classList.contains('vditor-reset') && Boolean(target.closest('.vditor-wysiwyg')));
 
         if (!isSv && !isPv && !isIr && !isWy) return;
 
         if (isSv || isPv) {
-          // Block Vditor's naive linear-ratio SV scroll listener so it cannot fight our anchor sync
+          // Always block Vditor's naive linear-ratio SV scroll listener
           e.stopPropagation();
 
           const now = performance.now();
@@ -941,6 +1024,9 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
 
           scheduleCaptureAnchor();
 
+          // When user turned off scroll sync from the middle bar, let both panes scroll independently
+          if (!svScrollSyncRef.current) return;
+
           const svEl = mountEl.querySelector('.vditor-sv') as HTMLElement | null;
           const pvEl = mountEl.querySelector('.vditor-preview') as HTMLElement | null;
           if (!isPaneVisible(svEl) || !isPaneVisible(pvEl)) return;
@@ -951,7 +1037,9 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
           if (scrollSyncRaf !== null) window.cancelAnimationFrame(scrollSyncRaf);
           scrollSyncRaf = window.requestAnimationFrame(() => {
             scrollSyncRaf = null;
-            if (disposed || !isPaneVisible(svEl) || !isPaneVisible(pvEl)) return;
+            if (disposed || !svScrollSyncRef.current || !isPaneVisible(svEl) || !isPaneVisible(pvEl)) {
+              return;
+            }
             const anchors = ensureAnchorMap(svEl, pvEl);
             if (sourceKind === 'sv') {
               const dstTop = interpolateScrollPos(anchors, svEl.scrollTop, 'svToPv');
@@ -974,17 +1062,35 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
           return;
         }
 
-        // IR / WYSIWYG scroll: simply record the reading anchor for seamless mode switching
+        // IR / WYSIWYG scroll: record the reading anchor for seamless mode switching
         scheduleCaptureAnchor();
       };
 
+      const handleToolbarModeClick = (e: MouseEvent) => {
+        const target = e.target as HTMLElement | null;
+        if (!target) return;
+        const modeBtn = target.closest('.vditor-toolbar [data-mode]') as HTMLElement | null;
+        if (!modeBtn || !mountEl.contains(modeBtn)) return;
+        // Capture current reading position BEFORE Vditor swaps panes in-place
+        if (isReadyRef.current) {
+          const captured = captureScrollAnchor(mountEl, docId, getLatestMarkdown());
+          if (captured) {
+            savedScrollAnchorsRef.current.set(docId, captured);
+          }
+        }
+        window.setTimeout(() => {
+          if (!disposed) startRestoreSequence();
+        }, 20);
+      };
+
       const handleUserInteract = () => {
-        if (pendingRestoreTimers.length > 0) {
+        if (pendingRestoreTimers.length > 0 || isRestoring) {
           cancelPendingRestore();
         }
       };
 
       mountEl.addEventListener('scroll', handleCapturedScroll, true);
+      mountEl.addEventListener('click', handleToolbarModeClick, true);
       mountEl.addEventListener('wheel', handleUserInteract, { passive: true, capture: true });
       mountEl.addEventListener('touchstart', handleUserInteract, { passive: true, capture: true });
       mountEl.addEventListener('pointerdown', handleUserInteract, { passive: true, capture: true });
@@ -1397,6 +1503,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
               vditorInstance as unknown as { vditor?: { currentMode?: string } }
             )?.vditor?.currentMode;
             if (currentVMode === 'sv' || currentVMode === 'ir' || currentVMode === 'wysiwyg') {
+              lastObservedModeRef.current = currentVMode;
               setActiveMode(currentVMode);
             }
             attachObserversRef.current();
@@ -1404,19 +1511,7 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
             onHeadingsChange(parseHeadings(initialValue));
 
             // Restore saved scroll position seamlessly across mode / theme switches
-            const savedAnchor = savedScrollAnchorsRef.current.get(docId);
-            if (savedAnchor && !restoreCancelledByUser) {
-              const runRestore = () => {
-                if (disposed || restoreCancelledByUser) return;
-                syncLock = { source: 'restore', until: performance.now() + 180 };
-                markAnchorsDirty();
-                restoreScrollAnchor(mountEl, savedAnchor, getLatestMarkdown());
-              };
-              window.requestAnimationFrame(runRestore);
-              const t1 = window.setTimeout(runRestore, 140);
-              const t2 = window.setTimeout(runRestore, 360);
-              pendingRestoreTimers.push(t1, t2);
-            }
+            startRestoreSequence();
           },
         });
         vditorRef.current = vditorInstance;
@@ -1426,23 +1521,30 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
 
       return () => {
         // Save the final reading position right before tearing down on mode/theme switch
-        if (isReadyRef.current) {
+        // (never overwrite a valid saved position with ratio 0 while a restore is still running)
+        if (isReadyRef.current && !isRestoring) {
           const finalAnchor = captureScrollAnchor(
             mountEl,
             docId,
             lastEmittedValueRef.current || initialValue
           );
           if (finalAnchor) {
-            savedScrollAnchorsRef.current.set(docId, finalAnchor);
+            const prev = savedScrollAnchorsRef.current.get(docId);
+            if (finalAnchor.ratio > 0 || !prev || prev.ratio <= 0) {
+              savedScrollAnchorsRef.current.set(docId, finalAnchor);
+            }
           }
         }
         disposed = true;
         isReadyRef.current = false;
         markScrollAnchorsDirtyRef.current = () => {};
+        triggerRestoreRef.current = () => {};
+        syncPreviewNowRef.current = () => {};
         cancelPendingRestore();
         if (scrollSyncRaf !== null) window.cancelAnimationFrame(scrollSyncRaf);
         if (captureTimer !== null) window.clearTimeout(captureTimer);
         mountEl.removeEventListener('scroll', handleCapturedScroll, true);
+        mountEl.removeEventListener('click', handleToolbarModeClick, true);
         mountEl.removeEventListener('wheel', handleUserInteract, true);
         mountEl.removeEventListener('touchstart', handleUserInteract, true);
         mountEl.removeEventListener('pointerdown', handleUserInteract, true);
@@ -1551,6 +1653,26 @@ export const VditorEditor = forwardRef<VditorEditorRef, VditorEditorProps>(
                     }}
                   >
                     <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    className={`sv-middle-btn ${
+                      svScrollSync ? 'sv-middle-btn--active' : 'sv-middle-btn--off'
+                    }`}
+                    title={svScrollSync ? '同步滚动：已开启（点击关闭）' : '同步滚动：已关闭（点击开启）'}
+                    aria-label={svScrollSync ? '关闭同步滚动' : '开启同步滚动'}
+                    aria-pressed={svScrollSync}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleSvScrollSync();
+                    }}
+                  >
+                    {svScrollSync ? (
+                      <Link2 className="w-3.5 h-3.5" />
+                    ) : (
+                      <Link2Off className="w-3.5 h-3.5" />
+                    )}
                   </button>
                   <div
                     className="sv-middle-grip"

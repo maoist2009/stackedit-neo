@@ -361,6 +361,30 @@ export function interpolateScrollPos(
   return getDst(last);
 }
 
+function pickActualScrollPane(candidates: Array<HTMLElement | null>): HTMLElement | null {
+  const isVisible = (el: HTMLElement | null): el is HTMLElement =>
+    Boolean(el && window.getComputedStyle(el).display !== 'none' && el.clientHeight > 0);
+
+  const visible = candidates.filter(isVisible);
+  if (visible.length === 0) return null;
+
+  // Prefer an element that is already scrolled
+  const scrolled = visible.find((el) => el.scrollTop > 0);
+  if (scrolled) return scrolled;
+
+  // Otherwise prefer the element with actual scrollable overflow
+  const scrollable = visible.find((el) => {
+    const cs = window.getComputedStyle(el);
+    return (
+      (cs.overflowY === 'auto' || cs.overflowY === 'scroll' || cs.overflowY === 'overlay') &&
+      el.scrollHeight > el.clientHeight + 2
+    );
+  });
+  if (scrollable) return scrollable;
+
+  return visible[0];
+}
+
 function getVisiblePane(
   root: HTMLElement
 ): { kind: 'sv' | 'preview' | 'ir' | 'wysiwyg'; el: HTMLElement } | null {
@@ -369,17 +393,25 @@ function getVisiblePane(
 
   const svEl = root.querySelector('.vditor-sv') as HTMLElement | null;
   const pvEl = root.querySelector('.vditor-preview') as HTMLElement | null;
-  const irEl =
-    (root.querySelector('.vditor-ir > pre.vditor-reset') as HTMLElement | null) ||
-    (root.querySelector('.vditor-ir') as HTMLElement | null);
-  const wyEl =
-    (root.querySelector('.vditor-wysiwyg > pre.vditor-reset') as HTMLElement | null) ||
-    (root.querySelector('.vditor-wysiwyg') as HTMLElement | null);
+  const irWrap = root.querySelector('.vditor-ir') as HTMLElement | null;
+  const irReset = root.querySelector('.vditor-ir > pre.vditor-reset') as HTMLElement | null;
+  const wyWrap = root.querySelector('.vditor-wysiwyg') as HTMLElement | null;
+  const wyReset = root.querySelector('.vditor-wysiwyg > pre.vditor-reset') as HTMLElement | null;
 
-  if (isVisible(svEl)) return { kind: 'sv', el: svEl! };
-  if (isVisible(pvEl)) return { kind: 'preview', el: pvEl! };
-  if (isVisible(irEl)) return { kind: 'ir', el: irEl! };
-  if (isVisible(wyEl)) return { kind: 'wysiwyg', el: wyEl! };
+  if (isVisible(svEl)) {
+    return { kind: 'sv', el: svEl! };
+  }
+  if (isVisible(pvEl)) {
+    return { kind: 'preview', el: pvEl! };
+  }
+  if (isVisible(irWrap) || isVisible(irReset)) {
+    const chosen = pickActualScrollPane([irReset, irWrap]);
+    if (chosen) return { kind: 'ir', el: chosen };
+  }
+  if (isVisible(wyWrap) || isVisible(wyReset)) {
+    const chosen = pickActualScrollPane([wyReset, wyWrap]);
+    if (chosen) return { kind: 'wysiwyg', el: chosen };
+  }
   return null;
 }
 
@@ -505,15 +537,19 @@ export function restoreScrollAnchor(
   root: HTMLElement,
   anchor: SavedScrollAnchor,
   markdown: string
-): void {
+): boolean {
   const active = getVisiblePane(root);
-  if (!active) return;
+  if (!active) return false;
 
   const { kind, el } = active;
   const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
-  if (anchor.ratio <= 0 || maxScroll <= 0) {
+  if (anchor.ratio <= 0) {
     el.scrollTop = 0;
-    return;
+    return true;
+  }
+  if (maxScroll <= 0) {
+    // Pane has not finished layout yet — caller should retry on next frame/timer
+    return false;
   }
 
   const applyPreviewSync = () => {
@@ -620,4 +656,5 @@ export function restoreScrollAnchor(
     el.scrollTop = Math.max(0, Math.min(maxScroll, anchor.ratio * maxScroll));
     applyPreviewSync();
   }
+  return true;
 }
