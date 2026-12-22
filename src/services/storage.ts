@@ -20,6 +20,7 @@ export const DEFAULT_SETTINGS: EditorSettings = {
   autoSaveInterval: 1,
   fullWidth: true,
   showLineNumbers: true,
+  autoSpace: false,
 };
 
 const DEFAULT_DOCUMENTS: DocItem[] = [
@@ -345,18 +346,73 @@ export const StorageService = {
 
   addSnapshot(snapshot: Omit<SnapshotItem, 'id' | 'timestamp'>): SnapshotItem {
     const list = this.getSnapshots();
+    const kind = snapshot.kind ?? 'manual';
     const item: SnapshotItem = {
       ...snapshot,
+      kind,
       id: 'snap-' + Date.now() + '-' + Math.random().toString(36).substring(2, 7),
       timestamp: Date.now(),
     };
-    // Keep max 50 snapshots
-    const updated = [item, ...list].slice(0, 50);
-    try {
-      localStorage.setItem(STORAGE_KEYS.SNAPSHOTS, JSON.stringify(updated));
-    } catch (e) {
-      console.error('Failed to add snapshot', e);
+
+    const MAX_AUTO_PER_DOC = 25;
+    const MAX_TOTAL_SNAPSHOTS = 180;
+
+    // Prune excess auto-history snapshots for the same doc first (keeping manual/backup untouched)
+    let autoCountForDoc = 0;
+    let updated = [item, ...list].filter((s) => {
+      if (s.docId === item.docId && s.kind === 'auto') {
+        autoCountForDoc++;
+        return autoCountForDoc <= MAX_AUTO_PER_DOC;
+      }
+      return true;
+    });
+
+    // If still above total limit, evict oldest 'auto' snapshots first, then oldest overall
+    while (updated.length > MAX_TOTAL_SNAPSHOTS) {
+      let dropIdx = -1;
+      for (let i = updated.length - 1; i >= 0; i--) {
+        if (updated[i].kind === 'auto') {
+          dropIdx = i;
+          break;
+        }
+      }
+      if (dropIdx === -1) {
+        dropIdx = updated.length - 1;
+      }
+      updated.splice(dropIdx, 1);
     }
+
+    const persistWithQuotaFallback = (items: SnapshotItem[]) => {
+      let candidate = items;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        try {
+          localStorage.setItem(STORAGE_KEYS.SNAPSHOTS, JSON.stringify(candidate));
+          return;
+        } catch (e) {
+          // Drop oldest auto snapshots first on storage quota pressure
+          const next = candidate.slice();
+          let removed = false;
+          for (let i = next.length - 1; i >= 1; i--) {
+            if (next[i].kind === 'auto') {
+              next.splice(i, 1);
+              removed = true;
+              break;
+            }
+          }
+          if (!removed) {
+            if (next.length > 10) {
+              next.length = Math.max(10, Math.floor(next.length * 0.75));
+            } else {
+              console.error('Failed to add snapshot', e);
+              return;
+            }
+          }
+          candidate = next;
+        }
+      }
+    };
+
+    persistWithQuotaFallback(updated);
     return item;
   },
 

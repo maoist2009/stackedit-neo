@@ -1390,7 +1390,8 @@ export const VditorEditor = React.memo(
               toc: true,
               mark: true,
               footnotes: true,
-              autoSpace: true,
+              autoSpace: Boolean(settings.autoSpace),
+              fixTermTypo: false,
             },
             theme: {
               current: theme === 'dark' ? 'dark' : 'light',
@@ -1589,7 +1590,7 @@ export const VditorEditor = React.memo(
         }
         mountEl.remove();
       };
-    }, [docId, mode, theme, settings.codeTheme]);
+    }, [docId, mode, theme, settings.codeTheme, settings.autoSpace]);
 
     const fontClass =
       settings.fontFamily === 'mono'

@@ -11,6 +11,7 @@ const hljsHtmlCache = new Map<string, string>();
 
 const MAX_KATEX_CACHE = 400;
 const MAX_HLJS_CACHE = 200;
+const MAX_BLOCK_HTML_CACHE = 800;
 
 function setBoundedCache(cache: Map<string, string>, maxSize: number, key: string, val: string) {
   if (cache.size >= maxSize) {
@@ -34,10 +35,108 @@ function getNodeRawKey(node: Node): string {
 }
 
 function getAdaptivePreviewDelay(markdownLength: number): number {
-  if (markdownLength <= 15_000) return 100;
-  if (markdownLength <= 60_000) return 160;
-  if (markdownLength <= 150_000) return 260;
-  return 420;
+  if (markdownLength <= 15_000) return 140;
+  if (markdownLength <= 60_000) return 200;
+  if (markdownLength <= 150_000) return 300;
+  return 450;
+}
+
+const CROSS_BLOCK_SYNTAX_RE = /\[\^|^[ \t]{0,3}\[[^\]]+\]:|^[ \t]*\[toc\][ \t]*$/im;
+
+function canUseBlockIncremental(markdown: string): boolean {
+  return !CROSS_BLOCK_SYNTAX_RE.test(markdown);
+}
+
+/**
+ * Splits Markdown into independent top-level blocks outside fenced code blocks,
+ * display math blocks ($$), indented continuations, and blockquote runs so each
+ * block can be compiled and cached individually via Lute.Md2HTML.
+ */
+function splitMarkdownBlocks(markdown: string): string[] {
+  const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
+  const blocks: string[] = [];
+  let buf: string[] = [];
+
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let inMathBlock = false;
+  let sawBlankLine = false;
+
+  const flush = () => {
+    if (buf.length === 0) return;
+    const text = buf.join('\n').trim();
+    if (text) blocks.push(text);
+    buf = [];
+    sawBlankLine = false;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (inFence) {
+      buf.push(line);
+      const closeRe = new RegExp(`^[ ]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
+      if (closeRe.test(line)) {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    if (inMathBlock) {
+      buf.push(line);
+      if (/^[ ]{0,3}\$\$[ \t]*$/.test(line)) {
+        inMathBlock = false;
+      }
+      continue;
+    }
+
+    if (trimmed === '') {
+      if (buf.length > 0) {
+        buf.push(line);
+        sawBlankLine = true;
+      }
+      continue;
+    }
+
+    // If previous line(s) were blank, decide whether this line starts a new block
+    if (sawBlankLine) {
+      const isIndentedContinuation = /^(?:[ ]{2,}|\t)/.test(line);
+      const prevNonBlank = [...buf].reverse().find((l) => l.trim() !== '') || '';
+      const continuesBlockquote =
+        /^[ ]{0,3}>/.test(trimmed) && /^[ ]{0,3}>/.test(prevNonBlank.trim());
+      if (!isIndentedContinuation && !continuesBlockquote) {
+        flush();
+      } else {
+        sawBlankLine = false;
+      }
+    }
+
+    buf.push(line);
+
+    const fenceOpen = line.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceOpen) {
+      const marker = fenceOpen[1];
+      const info = fenceOpen[2] || '';
+      if (!(marker[0] === '`' && info.includes('`'))) {
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        continue;
+      }
+    }
+
+    // Standalone $$ starts a display math block
+    if (/^[ ]{0,3}\$\$[ \t]*$/.test(line)) {
+      inMathBlock = true;
+    }
+  }
+
+  flush();
+  return blocks;
 }
 
 function decodeHtmlCode160To32(text: string): string {
@@ -286,10 +385,297 @@ export function patchVditorPreviewPerformance(vditorInstance: any, onPreviewUpda
 
   const origPreviewRender = preview.render.bind(preview);
   let prevEntries: PreviewBlockEntry[] = [];
+  let prevMdBlocks: string[] = [];
+  let blockIncrementalActive = false;
   let lastMarkdown = '';
+  const blockHtmlCache = new Map<string, string>();
+
+  const compileBlockHtml = (blockMd: string): string => {
+    const cached = blockHtmlCache.get(blockMd);
+    if (cached !== undefined) return cached;
+    let html: string = internal.lute.Md2HTML(blockMd);
+    if (internal.options?.preview?.transform) {
+      html = internal.options.preview.transform(html);
+    }
+    setBoundedCache(blockHtmlCache, MAX_BLOCK_HTML_CACHE, blockMd, html);
+    return html;
+  };
+
+  const runPostProcessorsOnEntries = (
+    previewElement: HTMLElement,
+    dirtyEntries: PreviewBlockEntry[]
+  ) => {
+    if (dirtyEntries.length === 0) return;
+
+    const imageCaptionEnabled = Boolean(internal.options?.preview?.markdown?.imageCaption);
+    const hljsOption = internal.options?.preview?.hljs || {};
+    const mathOption = internal.options?.preview?.math || { engine: 'KaTeX', macros: {} };
+    const cdn = internal.options?.cdn;
+    const theme = internal.options?.theme;
+
+    let needsFallbackHljs = false;
+    let needsFallbackMath = false;
+    let hasTikz = false;
+    let hasLink = false;
+    let hasMermaid = false;
+    let hasMarkmap = false;
+    let hasSmiles = false;
+    let hasFlowchart = false;
+    let hasGraphviz = false;
+    let hasWavedrom = false;
+    let hasEcharts = false;
+    let hasMindmap = false;
+    let hasPlantuml = false;
+    let hasAbc = false;
+
+    for (const entry of dirtyEntries) {
+      for (let ni = 0; ni < entry.nodes.length; ni++) {
+        const rootNode = entry.nodes[ni];
+        if (!(rootNode instanceof Element)) continue;
+
+        let curEl: Element = rootNode;
+        if (imageCaptionEnabled) {
+          const replaced = applyImageCaptionToBlock(curEl);
+          if (replaced !== curEl) {
+            entry.nodes[ni] = replaced;
+            curEl = replaced;
+          }
+        }
+
+        const codeBlocks: Element[] = [];
+        if (curEl.tagName === 'PRE') {
+          const c = curEl.querySelector(':scope > code');
+          if (c) codeBlocks.push(c);
+        } else {
+          curEl.querySelectorAll('pre > code').forEach((c) => codeBlocks.push(c));
+        }
+
+        for (const codeEl of codeBlocks) {
+          if (codeEl.classList.contains('language-tikz')) {
+            hasTikz = true;
+            continue;
+          }
+          if (isDiagramOrMathCode(codeEl)) continue;
+
+          if (hljsOption.enable !== false) {
+            attachCopyButtonToCode(codeEl as HTMLElement, hljsOption);
+            if (!highlightSingleCodeBlockSync(codeEl as HTMLElement, hljsOption)) {
+              needsFallbackHljs = true;
+            }
+          }
+        }
+
+        const mathEls: Element[] = [];
+        if (curEl.classList.contains('language-math')) {
+          mathEls.push(curEl);
+        }
+        curEl.querySelectorAll('.language-math').forEach((m) => mathEls.push(m));
+        for (const mathEl of mathEls) {
+          if (mathOption.engine === 'KaTeX') {
+            if (!renderMathElementSync(mathEl as HTMLElement, mathOption.macros || {})) {
+              needsFallbackMath = true;
+            }
+          } else {
+            needsFallbackMath = true;
+          }
+        }
+
+        if (curEl.tagName === 'A' || curEl.querySelector('a')) hasLink = true;
+        if (curEl.querySelector('.language-mermaid')) hasMermaid = true;
+        if (curEl.querySelector('.language-markmap')) hasMarkmap = true;
+        if (curEl.querySelector('.language-smiles')) hasSmiles = true;
+        if (curEl.querySelector('.language-flowchart')) hasFlowchart = true;
+        if (curEl.querySelector('.language-graphviz')) hasGraphviz = true;
+        if (curEl.querySelector('.language-wavedrom')) hasWavedrom = true;
+        if (curEl.querySelector('.language-echarts')) hasEcharts = true;
+        if (curEl.querySelector('.language-mindmap')) hasMindmap = true;
+        if (curEl.querySelector('.language-plantuml')) hasPlantuml = true;
+        if (curEl.querySelector('.language-abc')) hasAbc = true;
+      }
+    }
+
+    if (needsFallbackHljs) {
+      Vditor.highlightRender(hljsOption, previewElement, cdn);
+    }
+    if (needsFallbackMath) {
+      Vditor.mathRender(previewElement, { cdn, math: mathOption });
+    }
+    if (hasMermaid) Vditor.mermaidRender(previewElement, cdn, theme);
+    if (hasMarkmap) Vditor.markmapRender(previewElement, cdn);
+    if (hasSmiles) Vditor.SMILESRender(previewElement, cdn, theme);
+    if (hasFlowchart) Vditor.flowchartRender(previewElement, cdn);
+    if (hasGraphviz) Vditor.graphvizRender(previewElement, cdn);
+    if (hasWavedrom) Vditor.wavedromRender(previewElement, cdn);
+    if (hasEcharts) Vditor.chartRender(previewElement, cdn, theme);
+    if (hasMindmap) Vditor.mindmapRender(previewElement, cdn, theme);
+    if (hasPlantuml) Vditor.plantumlRender(previewElement, cdn);
+    if (hasAbc) Vditor.abcRender(previewElement, cdn);
+    if (hasLink && internal.options?.preview?.render?.media?.enable) {
+      Vditor.mediaRender(previewElement);
+    }
+
+    if (hasTikz) {
+      renderTikzCustom(previewElement);
+      // Track newly inserted .tikz-sv-preview siblings alongside their <pre> so future diffs move/remove both cleanly
+      for (const entry of dirtyEntries) {
+        const snapshot = entry.nodes.slice();
+        for (const n of snapshot) {
+          if (
+            n instanceof HTMLElement &&
+            n.tagName === 'PRE' &&
+            n.nextElementSibling instanceof HTMLElement &&
+            n.nextElementSibling.classList.contains('tikz-sv-preview') &&
+            !entry.nodes.includes(n.nextElementSibling)
+          ) {
+            const idx = entry.nodes.indexOf(n);
+            entry.nodes.splice(idx + 1, 0, n.nextElementSibling);
+          }
+        }
+      }
+    }
+
+    const tocBlocks = previewElement.querySelectorAll('[data-type="toc-block"]');
+    if (tocBlocks.length > 0) {
+      let tocHTML = internal.outline.render(internal, true);
+      if (!tocHTML) tocHTML = '[ToC]';
+      tocBlocks.forEach((item) => {
+        item.innerHTML = tocHTML;
+        Vditor.mathRender(item as HTMLElement, { cdn, math: mathOption });
+      });
+    }
+  };
+
+  const applyMdBlockIncremental = (markdownText: string, renderStartTime: number) => {
+    const previewElement = preview.previewElement as HTMLElement;
+    const nextBlocks = splitMarkdownBlocks(markdownText);
+
+    if (!blockIncrementalActive || prevEntries.length === 0 || previewElement.childNodes.length === 0) {
+      previewElement.innerHTML = '';
+      const frag = document.createDocumentFragment();
+      const seededEntries: PreviewBlockEntry[] = [];
+      const temp = document.createElement('div');
+      for (const blockMd of nextBlocks) {
+        temp.innerHTML = compileBlockHtml(blockMd);
+        const nodes = Array.from(temp.childNodes);
+        for (const n of nodes) frag.appendChild(n);
+        seededEntries.push({ key: blockMd, nodes });
+      }
+      previewElement.appendChild(frag);
+      blockIncrementalActive = true;
+      prevMdBlocks = nextBlocks;
+      prevEntries = seededEntries;
+      preview.afterRender(internal, renderStartTime);
+      // Re-attach any .tikz-sv-preview siblings that afterRender inserted
+      for (const entry of prevEntries) {
+        const snapshot = entry.nodes.slice();
+        for (const n of snapshot) {
+          if (
+            n instanceof HTMLElement &&
+            n.tagName === 'PRE' &&
+            n.nextElementSibling instanceof HTMLElement &&
+            n.nextElementSibling.classList.contains('tikz-sv-preview') &&
+            !entry.nodes.includes(n.nextElementSibling)
+          ) {
+            const idx = entry.nodes.indexOf(n);
+            entry.nodes.splice(idx + 1, 0, n.nextElementSibling);
+          }
+        }
+      }
+      onPreviewUpdated?.();
+      return;
+    }
+
+    // Prefix / suffix diff purely on Markdown block strings (zero Md2HTML on unchanged blocks!)
+    let start = 0;
+    const prevLen = prevMdBlocks.length;
+    const nextLen = nextBlocks.length;
+    while (start < prevLen && start < nextLen && prevMdBlocks[start] === nextBlocks[start]) {
+      start++;
+    }
+    let prevEnd = prevLen;
+    let nextEnd = nextLen;
+    while (
+      prevEnd > start &&
+      nextEnd > start &&
+      prevMdBlocks[prevEnd - 1] === nextBlocks[nextEnd - 1]
+    ) {
+      prevEnd--;
+      nextEnd--;
+    }
+
+    if (start === prevLen && start === nextLen) {
+      onPreviewUpdated?.();
+      return;
+    }
+
+    const reusePool = new Map<string, PreviewBlockEntry[]>();
+    for (let i = start; i < prevEnd; i++) {
+      const entry = prevEntries[i];
+      let list = reusePool.get(entry.key);
+      if (!list) {
+        list = [];
+        reusePool.set(entry.key, list);
+      }
+      list.push(entry);
+    }
+
+    const reusedEntries = new Set<PreviewBlockEntry>();
+    const middleEntries: PreviewBlockEntry[] = [];
+    const dirtyEntries: PreviewBlockEntry[] = [];
+    const temp = document.createElement('div');
+
+    for (let i = start; i < nextEnd; i++) {
+      const blockMd = nextBlocks[i];
+      const poolList = reusePool.get(blockMd);
+      const reused = poolList && poolList.length > 0 ? poolList.shift() : undefined;
+      if (reused) {
+        reusedEntries.add(reused);
+        middleEntries.push(reused);
+      } else {
+        temp.innerHTML = compileBlockHtml(blockMd);
+        const nodes = Array.from(temp.childNodes);
+        const freshEntry: PreviewBlockEntry = { key: blockMd, nodes };
+        middleEntries.push(freshEntry);
+        dirtyEntries.push(freshEntry);
+      }
+    }
+
+    for (let i = start; i < prevEnd; i++) {
+      const entry = prevEntries[i];
+      if (!reusedEntries.has(entry)) {
+        for (const n of entry.nodes) {
+          if (n.parentNode === previewElement) {
+            previewElement.removeChild(n);
+          }
+        }
+      }
+    }
+
+    const suffixAnchor: Node | null =
+      prevEnd < prevLen ? prevEntries[prevEnd].nodes[0] || null : null;
+
+    for (const entry of middleEntries) {
+      for (const n of entry.nodes) {
+        if (n.parentNode !== previewElement) {
+          previewElement.insertBefore(n, suffixAnchor);
+        } else if (reusedEntries.has(entry) && n.nextSibling !== suffixAnchor) {
+          previewElement.insertBefore(n, suffixAnchor);
+        }
+      }
+    }
+
+    prevEntries = [
+      ...prevEntries.slice(0, start),
+      ...middleEntries,
+      ...prevEntries.slice(prevEnd),
+    ];
+    prevMdBlocks = nextBlocks;
+
+    runPostProcessorsOnEntries(previewElement, dirtyEntries);
+    onPreviewUpdated?.();
+  };
 
   const seedEntriesFromExisting = (previewElement: HTMLElement) => {
-    // Only seed when transitioning from empty state if pre-rendered before patch attached
     if (prevEntries.length > 0 || previewElement.childNodes.length === 0) return;
     prevEntries = [];
     const children = Array.from(previewElement.childNodes);
@@ -305,20 +691,22 @@ export function patchVditorPreviewPerformance(vditorInstance: any, onPreviewUpda
         nodes.push(children[i + 1]);
         i++;
       }
-      prevEntries.push({ key: '', nodes });
+      prevEntries.push({ key: getNodeRawKey(node), nodes });
     }
   };
 
   const applyIncrementalPreviewHtml = (html: string, renderStartTime: number) => {
     const previewElement = preview.previewElement as HTMLElement;
-    const isInitialOrEmpty = prevEntries.length === 0 || previewElement.childNodes.length === 0;
+    const isInitialOrEmpty =
+      blockIncrementalActive || prevEntries.length === 0 || previewElement.childNodes.length === 0;
+    blockIncrementalActive = false;
+    prevMdBlocks = [];
 
     const nextRoot = document.createElement('div');
     nextRoot.innerHTML = html;
     const rawNodes = Array.from(nextRoot.childNodes);
     const nextKeys = rawNodes.map(getNodeRawKey);
 
-    // First time we track raw keys cleanly
     if (isInitialOrEmpty) {
       previewElement.innerHTML = '';
       const frag = document.createDocumentFragment();
@@ -329,9 +717,7 @@ export function patchVditorPreviewPerformance(vditorInstance: any, onPreviewUpda
       previewElement.appendChild(frag);
       preview.afterRender(internal, renderStartTime);
 
-      // Refresh entry.nodes in case imageCaption replaced <p> or renderTikzCustom inserted .tikz-sv-preview
       const liveChildren = Array.from(previewElement.childNodes);
-      // Simple sync when count differs (e.g., TikZ mount siblings)
       if (liveChildren.length === seededEntries.length) {
         for (let i = 0; i < seededEntries.length; i++) {
           seededEntries[i].nodes = [liveChildren[i]];
@@ -359,7 +745,6 @@ export function patchVditorPreviewPerformance(vditorInstance: any, onPreviewUpda
       return;
     }
 
-    // Incremental diff: prefix match + suffix match
     let start = 0;
     const prevLen = prevEntries.length;
     const nextLen = rawNodes.length;
@@ -379,12 +764,10 @@ export function patchVditorPreviewPerformance(vditorInstance: any, onPreviewUpda
     }
 
     if (start === prevLen && start === nextLen) {
-      // Zero structural changes in HTML
       onPreviewUpdated?.();
       return;
     }
 
-    // Pool unused middle prevEntries by raw key to preserve heavy blocks even on insertions/deletions
     const reusePool = new Map<string, PreviewBlockEntry[]>();
     for (let i = start; i < prevEnd; i++) {
       const entry = prevEntries[i];
@@ -415,7 +798,6 @@ export function patchVditorPreviewPerformance(vditorInstance: any, onPreviewUpda
       }
     }
 
-    // Remove genuinely deleted/replaced old nodes
     for (let i = start; i < prevEnd; i++) {
       const entry = prevEntries[i];
       if (!reusedEntries.has(entry)) {
@@ -427,7 +809,6 @@ export function patchVditorPreviewPerformance(vditorInstance: any, onPreviewUpda
       }
     }
 
-    // Insert/position middleEntries right before the first suffix node (or at end)
     const suffixAnchor: Node | null =
       prevEnd < prevLen ? prevEntries[prevEnd].nodes[0] || null : null;
 
@@ -435,170 +816,42 @@ export function patchVditorPreviewPerformance(vditorInstance: any, onPreviewUpda
       for (const n of entry.nodes) {
         if (n.parentNode !== previewElement) {
           previewElement.insertBefore(n, suffixAnchor);
-        } else if (reusedEntries.has(entry)) {
-          // Ensure reused node stays in order before suffixAnchor
-          if (n.nextSibling !== suffixAnchor) {
-            previewElement.insertBefore(n, suffixAnchor);
-          }
+        } else if (reusedEntries.has(entry) && n.nextSibling !== suffixAnchor) {
+          previewElement.insertBefore(n, suffixAnchor);
         }
       }
     }
 
-    const nextEntries: PreviewBlockEntry[] = [
+    prevEntries = [
       ...prevEntries.slice(0, start),
       ...middleEntries,
       ...prevEntries.slice(prevEnd),
     ];
-    prevEntries = nextEntries;
 
-    if (dirtyEntries.length === 0) {
-      onPreviewUpdated?.();
-      return;
-    }
-
-    // Run targeted post-processing ONLY on dirtyEntries!
-    const imageCaptionEnabled = Boolean(internal.options?.preview?.markdown?.imageCaption);
-    const hljsOption = internal.options?.preview?.hljs || {};
-    const mathOption = internal.options?.preview?.math || { engine: 'KaTeX', macros: {} };
-    const cdn = internal.options?.cdn;
-    const theme = internal.options?.theme;
-
-    let needsFallbackHljs = false;
-    let needsFallbackMath = false;
-    let hasTikz = false;
-    let hasLink = false;
-    let hasMermaid = false;
-    let hasMarkmap = false;
-    let hasSmiles = false;
-    let hasFlowchart = false;
-    let hasGraphviz = false;
-    let hasWavedrom = false;
-    let hasEcharts = false;
-    let hasMindmap = false;
-    let hasPlantuml = false;
-    let hasAbc = false;
-
-    for (const entry of dirtyEntries) {
-      const rootNode = entry.nodes[0];
-      if (!(rootNode instanceof Element)) continue;
-
-      let curEl: Element = rootNode;
-      if (imageCaptionEnabled) {
-        const replaced = applyImageCaptionToBlock(curEl);
-        if (replaced !== curEl) {
-          entry.nodes[0] = replaced;
-          curEl = replaced;
-        }
-      }
-
-      // Code blocks (highlight + copy button, skipping special diagrams/math/tikz)
-      const codeBlocks: Element[] = [];
-      if (curEl.tagName === 'PRE') {
-        const c = curEl.querySelector(':scope > code');
-        if (c) codeBlocks.push(c);
-      } else {
-        curEl.querySelectorAll('pre > code').forEach((c) => codeBlocks.push(c));
-      }
-
-      for (const codeEl of codeBlocks) {
-        if (codeEl.classList.contains('language-tikz')) {
-          hasTikz = true;
-          continue;
-        }
-        if (isDiagramOrMathCode(codeEl)) continue;
-
-        if (hljsOption.enable !== false) {
-          attachCopyButtonToCode(codeEl as HTMLElement, hljsOption);
-          if (!highlightSingleCodeBlockSync(codeEl as HTMLElement, hljsOption)) {
-            needsFallbackHljs = true;
-          }
-        }
-      }
-
-      // Math blocks / inline math
-      const mathEls: Element[] = [];
-      if (curEl.classList.contains('language-math')) {
-        mathEls.push(curEl);
-      }
-      curEl.querySelectorAll('.language-math').forEach((m) => mathEls.push(m));
-      for (const mathEl of mathEls) {
-        if (mathOption.engine === 'KaTeX') {
-          if (!renderMathElementSync(mathEl as HTMLElement, mathOption.macros || {})) {
-            needsFallbackMath = true;
-          }
-        } else {
-          needsFallbackMath = true;
-        }
-      }
-
-      // Check optional diagrams & links only inside dirty block
-      if (curEl.tagName === 'A' || curEl.querySelector('a')) hasLink = true;
-      if (curEl.querySelector('.language-mermaid')) hasMermaid = true;
-      if (curEl.querySelector('.language-markmap')) hasMarkmap = true;
-      if (curEl.querySelector('.language-smiles')) hasSmiles = true;
-      if (curEl.querySelector('.language-flowchart')) hasFlowchart = true;
-      if (curEl.querySelector('.language-graphviz')) hasGraphviz = true;
-      if (curEl.querySelector('.language-wavedrom')) hasWavedrom = true;
-      if (curEl.querySelector('.language-echarts')) hasEcharts = true;
-      if (curEl.querySelector('.language-mindmap')) hasMindmap = true;
-      if (curEl.querySelector('.language-plantuml')) hasPlantuml = true;
-      if (curEl.querySelector('.language-abc')) hasAbc = true;
-    }
-
-    if (needsFallbackHljs) {
-      Vditor.highlightRender(hljsOption, previewElement, cdn);
-    }
-    if (needsFallbackMath) {
-      Vditor.mathRender(previewElement, { cdn, math: mathOption });
-    }
-    if (hasMermaid) Vditor.mermaidRender(previewElement, cdn, theme);
-    if (hasMarkmap) Vditor.markmapRender(previewElement, cdn);
-    if (hasSmiles) Vditor.SMILESRender(previewElement, cdn, theme);
-    if (hasFlowchart) Vditor.flowchartRender(previewElement, cdn);
-    if (hasGraphviz) Vditor.graphvizRender(previewElement, cdn);
-    if (hasWavedrom) Vditor.wavedromRender(previewElement, cdn);
-    if (hasEcharts) Vditor.chartRender(previewElement, cdn, theme);
-    if (hasMindmap) Vditor.mindmapRender(previewElement, cdn, theme);
-    if (hasPlantuml) Vditor.plantumlRender(previewElement, cdn);
-    if (hasAbc) Vditor.abcRender(previewElement, cdn);
-    if (hasLink && internal.options?.preview?.render?.media?.enable) {
-      Vditor.mediaRender(previewElement);
-    }
-
-    if (hasTikz) {
-      renderTikzCustom(previewElement);
-      // Track newly inserted .tikz-sv-preview siblings alongside their <pre> so future diffs move/remove both cleanly
-      for (const entry of dirtyEntries) {
-        const first = entry.nodes[0];
-        if (
-          first instanceof HTMLElement &&
-          first.tagName === 'PRE' &&
-          first.nextElementSibling instanceof HTMLElement &&
-          first.nextElementSibling.classList.contains('tikz-sv-preview') &&
-          !entry.nodes.includes(first.nextElementSibling)
-        ) {
-          entry.nodes.push(first.nextElementSibling);
-        }
-      }
-    }
-
-    // Update [data-type="toc-block"] only if present
-    const tocBlocks = previewElement.querySelectorAll('[data-type="toc-block"]');
-    if (tocBlocks.length > 0) {
-      let tocHTML = internal.outline.render(internal, true);
-      if (!tocHTML) tocHTML = '[ToC]';
-      tocBlocks.forEach((item) => {
-        item.innerHTML = tocHTML;
-        Vditor.mathRender(item as HTMLElement, { cdn, math: mathOption });
-      });
-    }
-
+    runPostProcessorsOnEntries(previewElement, dirtyEntries);
     onPreviewUpdated?.();
   };
+
+  // Seed block baseline right on attach so even the VERY FIRST keystroke is incremental!
+  try {
+    const initialMd = typeof vditorInstance.getValue === 'function' ? vditorInstance.getValue() : '';
+    if (initialMd && preview.previewElement?.childNodes?.length > 0) {
+      lastMarkdown = initialMd;
+      if (canUseBlockIncremental(initialMd)) {
+        applyMdBlockIncremental(initialMd, Date.now());
+      } else {
+        seedEntriesFromExisting(preview.previewElement);
+      }
+    }
+  } catch {
+    // ignore seed errors
+  }
 
   preview.render = (vditorArg: unknown, value?: string) => {
     if (value !== undefined) {
       prevEntries = [];
+      prevMdBlocks = [];
+      blockIncrementalActive = false;
       lastMarkdown = '';
       origPreviewRender(vditorArg, value);
       return;
@@ -622,11 +875,11 @@ export function patchVditorPreviewPerformance(vditorInstance: any, onPreviewUpda
     if (markdownText.replace(/^[\s\uFEFF\xA0]+|[\s\uFEFF\xA0]+$/g, '') === '') {
       preview.previewElement.innerHTML = '';
       prevEntries = [];
+      prevMdBlocks = [];
+      blockIncrementalActive = false;
       lastMarkdown = '';
       return;
     }
-
-    seedEntriesFromExisting(preview.previewElement);
 
     if (
       markdownText === lastMarkdown &&
@@ -639,12 +892,17 @@ export function patchVditorPreviewPerformance(vditorInstance: any, onPreviewUpda
     const renderStartTime = Date.now();
     const adaptiveDelay = getAdaptivePreviewDelay(markdownText.length);
     preview.mdTimeoutId = window.setTimeout(() => {
-      let html: string = internal.lute.Md2HTML(markdownText);
-      if (internal.options?.preview?.transform) {
-        html = internal.options.preview.transform(html);
-      }
       lastMarkdown = markdownText;
-      applyIncrementalPreviewHtml(html, renderStartTime);
+      if (canUseBlockIncremental(markdownText)) {
+        applyMdBlockIncremental(markdownText, renderStartTime);
+      } else {
+        seedEntriesFromExisting(preview.previewElement);
+        let html: string = internal.lute.Md2HTML(markdownText);
+        if (internal.options?.preview?.transform) {
+          html = internal.options.preview.transform(html);
+        }
+        applyIncrementalPreviewHtml(html, renderStartTime);
+      }
     }, adaptiveDelay);
   };
 }

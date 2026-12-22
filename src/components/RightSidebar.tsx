@@ -671,19 +671,29 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
 
                 {snapshots.length === 0 ? (
                   <div className="px-4 py-4 text-center text-[11px] text-slate-500">
-                    暂无本地快照（Ctrl+S 或冲突/还原前会自动备份）
+                    暂无本地历史（编辑时会自动记录修改历史，Ctrl+S 可手动存快照）
                   </div>
                 ) : (
                   <div className="divide-y divide-slate-800/60 theme-light:divide-slate-200/80">
-                    {snapshots.slice(0, 20).map((snap) => (
+                    {snapshots.slice(0, 25).map((snap) => (
                       <button
                         key={snap.id}
                         type="button"
                         onClick={() => handleInspectSnapshot(snap)}
                         className="w-full px-3.5 py-2 text-left hover:bg-slate-800/60 theme-light:hover:bg-slate-200/60 transition-colors space-y-0.5"
                       >
-                        <div className="text-xs text-slate-200 theme-light:text-slate-800 truncate">
-                          {snap.note || '手动保存的版本快照'}
+                        <div className="text-xs text-slate-200 theme-light:text-slate-800 flex items-center gap-1.5 min-w-0">
+                          <span className="truncate">{snap.note || '手动保存的版本快照'}</span>
+                          {snap.kind === 'auto' && (
+                            <span className="text-[10px] shrink-0 px-1 py-0 rounded bg-slate-800 text-slate-400 theme-light:bg-slate-200 theme-light:text-slate-600">
+                              自动
+                            </span>
+                          )}
+                          {snap.kind === 'backup' && (
+                            <span className="text-[10px] shrink-0 px-1 py-0 rounded bg-amber-500/15 text-amber-400 theme-light:text-amber-700">
+                              备份
+                            </span>
+                          )}
                         </div>
                         <div className="text-[11px] text-slate-500 tabular-nums">
                           {formatCommitDate(snap.timestamp)} · {snap.content.length.toLocaleString()} 字
@@ -1098,6 +1108,15 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
                     checked={settings.fullWidth}
                     onChange={(e) => onUpdateSettings({ fullWidth: e.target.checked })}
                     className="w-4 h-4 accent-sky-500 rounded"
+                  />
+                </label>
+                <label className="flex items-center justify-between text-xs text-slate-300 theme-light:text-slate-700 cursor-pointer gap-2">
+                  <span>中英文自动空格（Lute）</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.autoSpace)}
+                    onChange={(e) => onUpdateSettings({ autoSpace: e.target.checked })}
+                    className="w-4 h-4 accent-sky-500 rounded shrink-0"
                   />
                 </label>
               </div>

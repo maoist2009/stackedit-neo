@@ -54,6 +54,7 @@ export interface SnapshotItem {
   content: string;
   timestamp: number;
   note?: string;
+  kind?: 'manual' | 'auto' | 'backup';
 }
 
 export interface EditorSettings {
@@ -68,6 +69,7 @@ export interface EditorSettings {
   autoSaveInterval: number; // in seconds
   fullWidth: boolean;
   showLineNumbers: boolean;
+  autoSpace?: boolean;
 }
 
 export interface DocumentStats {

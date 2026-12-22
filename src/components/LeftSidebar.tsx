@@ -25,6 +25,7 @@ import {
   ChevronsUpDown,
   Download,
   GitCommitHorizontal,
+  GitCompare,
 } from 'lucide-react';
 import { DocItem, FolderItem, SnapshotItem } from '../types';
 
@@ -56,6 +57,7 @@ interface LeftSidebarProps {
   onRestoreSnapshot: (snapshot: SnapshotItem) => void;
   onDeleteSnapshot: (id: string) => void;
   onCreateManualSnapshot: (note: string) => void;
+  onInspectSnapshot?: (snapshot: SnapshotItem) => void;
 }
 
 type LeftView = 'files' | 'snapshots' | 'trash';
@@ -94,6 +96,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onRestoreSnapshot,
   onDeleteSnapshot,
   onCreateManualSnapshot,
+  onInspectSnapshot,
 }) => {
   const [activeView, setActiveView] = useState<LeftView>('files');
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -1159,8 +1162,18 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                     className="px-3 py-2.5 hover:bg-slate-900/60 theme-light:hover:bg-slate-100/80 transition-colors space-y-1.5"
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <span className="text-xs font-medium text-slate-200 theme-light:text-slate-800 leading-snug break-words">
-                        {snap.note || snap.title}
+                      <span className="text-xs font-medium text-slate-200 theme-light:text-slate-800 leading-snug break-words flex items-center gap-1.5 flex-wrap">
+                        <span>{snap.note || snap.title}</span>
+                        {snap.kind === 'auto' && (
+                          <span className="text-[10px] font-normal px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 theme-light:bg-slate-200 theme-light:text-slate-600">
+                            自动
+                          </span>
+                        )}
+                        {snap.kind === 'backup' && (
+                          <span className="text-[10px] font-normal px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 theme-light:text-amber-700">
+                            备份
+                          </span>
+                        )}
                       </span>
                       <button
                         type="button"
@@ -1176,14 +1189,26 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                       <span aria-hidden="true">·</span>
                       <span>{snap.content.length} 字符</span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => onRestoreSnapshot(snap)}
-                      className="text-[11px] font-medium text-sky-400 theme-light:text-sky-600 hover:underline flex items-center gap-1 pt-0.5"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      <span>还原此版本</span>
-                    </button>
+                    <div className="flex items-center gap-3 pt-0.5">
+                      {onInspectSnapshot && (
+                        <button
+                          type="button"
+                          onClick={() => onInspectSnapshot(snap)}
+                          className="text-[11px] font-medium text-slate-300 theme-light:text-slate-700 hover:text-sky-400 theme-light:hover:text-sky-600 hover:underline flex items-center gap-1"
+                        >
+                          <GitCompare className="w-3 h-3" />
+                          <span>查看差异</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onRestoreSnapshot(snap)}
+                        className="text-[11px] font-medium text-sky-400 theme-light:text-sky-600 hover:underline flex items-center gap-1"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>还原此版本</span>
+                      </button>
+                    </div>
                   </div>
                 ))
               )}

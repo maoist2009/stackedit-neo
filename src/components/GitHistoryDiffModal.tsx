@@ -9,7 +9,13 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { collapseDiffLines, computeLineDiff } from '../services/diffUtils';
+import {
+  buildInlineDiffMap,
+  collapseDiffLines,
+  computeLineDiff,
+  formatVisibleDiffText,
+  InlineDiffSegment,
+} from '../services/diffUtils';
 
 export interface HistoryViewerTarget {
   kind: 'git' | 'snapshot';
@@ -68,6 +74,7 @@ export const GitHistoryDiffModal: React.FC<GitHistoryDiffModalProps> = ({
       return {
         lines: [],
         collapsed: [],
+        inlineMap: new Map<number, InlineDiffSegment[]>(),
         added: 0,
         removed: 0,
         identical: true,
@@ -84,10 +91,14 @@ export const GitHistoryDiffModal: React.FC<GitHistoryDiffModalProps> = ({
     const added = lines.filter((l) => l.type === 'add').length;
     const removed = lines.filter((l) => l.type === 'remove').length;
     const identical = added === 0 && removed === 0;
+    const inlineMap: Map<number, InlineDiffSegment[]> = identical
+      ? new Map()
+      : buildInlineDiffMap(lines);
     const collapsed = foldContext ? collapseDiffLines(lines, 3) : [];
     return {
       lines,
       collapsed,
+      inlineMap,
       added,
       removed,
       identical,
@@ -122,30 +133,56 @@ export const GitHistoryDiffModal: React.FC<GitHistoryDiffModalProps> = ({
 
   const renderDiffLine = (
     line: ReturnType<typeof computeLineDiff>[number],
+    lineIndex: number,
     key: string | number
-  ) => (
-    <div
-      key={key}
-      className={`flex px-3 py-0.5 whitespace-pre-wrap break-words leading-relaxed ${
-        line.type === 'add'
-          ? 'bg-emerald-500/14 text-emerald-300 theme-light:bg-emerald-50 theme-light:text-emerald-900'
-          : line.type === 'remove'
-            ? 'bg-rose-500/14 text-rose-300 theme-light:bg-rose-50 theme-light:text-rose-900'
-            : 'text-slate-400 theme-light:text-slate-600'
-      }`}
-    >
-      <span className="w-9 shrink-0 select-none opacity-55 text-right pr-2 tabular-nums">
-        {line.oldLine ?? ''}
-      </span>
-      <span className="w-9 shrink-0 select-none opacity-55 text-right pr-2 tabular-nums">
-        {line.newLine ?? ''}
-      </span>
-      <span className="w-4 shrink-0 select-none font-semibold text-center">
-        {line.type === 'add' ? '+' : line.type === 'remove' ? '-' : ' '}
-      </span>
-      <span className="flex-1 min-w-0">{line.text || ' '}</span>
-    </div>
-  );
+  ) => {
+    const inlineSegments = diffData.inlineMap.get(lineIndex);
+    return (
+      <div
+        key={key}
+        className={`flex px-3 py-0.5 whitespace-pre-wrap break-words leading-relaxed ${
+          line.type === 'add'
+            ? 'bg-emerald-500/14 text-emerald-300 theme-light:bg-emerald-50 theme-light:text-emerald-900'
+            : line.type === 'remove'
+              ? 'bg-rose-500/14 text-rose-300 theme-light:bg-rose-50 theme-light:text-rose-900'
+              : 'text-slate-400 theme-light:text-slate-600'
+        }`}
+      >
+        <span className="w-9 shrink-0 select-none opacity-55 text-right pr-2 tabular-nums">
+          {line.oldLine ?? ''}
+        </span>
+        <span className="w-9 shrink-0 select-none opacity-55 text-right pr-2 tabular-nums">
+          {line.newLine ?? ''}
+        </span>
+        <span className="w-4 shrink-0 select-none font-semibold text-center">
+          {line.type === 'add' ? '+' : line.type === 'remove' ? '-' : ' '}
+        </span>
+        <span className="flex-1 min-w-0">
+          {inlineSegments
+            ? inlineSegments.map((seg, sIdx) =>
+                seg.type === 'add' ? (
+                  <mark
+                    key={sIdx}
+                    className="bg-emerald-400/35 theme-light:bg-emerald-300/75 text-inherit rounded-[2px] px-[1px]"
+                  >
+                    {formatVisibleDiffText(seg.text)}
+                  </mark>
+                ) : seg.type === 'remove' ? (
+                  <mark
+                    key={sIdx}
+                    className="bg-rose-400/35 theme-light:bg-rose-300/75 text-inherit rounded-[2px] px-[1px]"
+                  >
+                    {formatVisibleDiffText(seg.text)}
+                  </mark>
+                ) : (
+                  <React.Fragment key={sIdx}>{formatVisibleDiffText(seg.text)}</React.Fragment>
+                )
+              )
+            : formatVisibleDiffText(line.text) || ' '}
+        </span>
+      </div>
+    );
+  };
 
   return (
     <div
@@ -308,7 +345,7 @@ export const GitHistoryDiffModal: React.FC<GitHistoryDiffModalProps> = ({
               <div className="py-1.5">
                 {diffData.collapsed.map((entry) =>
                   entry.kind === 'line' ? (
-                    renderDiffLine(entry.line, entry.index)
+                    renderDiffLine(entry.line, entry.index, entry.index)
                   ) : (
                     <button
                       key={`fold-${entry.startIndex}`}
@@ -323,7 +360,7 @@ export const GitHistoryDiffModal: React.FC<GitHistoryDiffModalProps> = ({
               </div>
             ) : (
               <div className="py-1.5">
-                {diffData.lines.map((line, idx) => renderDiffLine(line, idx))}
+                {diffData.lines.map((line, idx) => renderDiffLine(line, idx, idx))}
               </div>
             )
           ) : (

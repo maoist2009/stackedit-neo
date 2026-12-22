@@ -17,9 +17,11 @@ import {
 } from 'lucide-react';
 import { SyncConflictInfo } from '../types';
 import {
+  buildInlineDiffMap,
   collapseDiffLines,
   computeLineDiff,
   countConflictMarkers,
+  formatVisibleDiffText,
   threeWayMergeMarkdown,
 } from '../services/diffUtils';
 
@@ -90,6 +92,8 @@ export const GitHubConflictModal: React.FC<GitHubConflictModalProps> = ({
     if (!conflict) return [];
     return computeLineDiff(conflict.localContent, conflict.remoteContent);
   }, [conflict]);
+
+  const inlineDiffMap = useMemo(() => buildInlineDiffMap(diffLines), [diffLines]);
 
   const collapsedDiff = useMemo(
     () => (foldContext ? collapseDiffLines(diffLines, 3) : []),
@@ -246,30 +250,56 @@ export const GitHubConflictModal: React.FC<GitHubConflictModalProps> = ({
 
   const renderDiffLine = (
     line: ReturnType<typeof computeLineDiff>[number],
+    lineIndex: number,
     key: string | number
-  ) => (
-    <div
-      key={key}
-      className={`flex px-3 py-0.5 whitespace-pre-wrap break-words leading-relaxed ${
-        line.type === 'add'
-          ? 'bg-emerald-500/14 text-emerald-300 theme-light:bg-emerald-50 theme-light:text-emerald-900'
-          : line.type === 'remove'
-            ? 'bg-rose-500/14 text-rose-300 theme-light:bg-rose-50 theme-light:text-rose-900'
-            : 'text-slate-400 theme-light:text-slate-600'
-      }`}
-    >
-      <span className="w-9 shrink-0 select-none opacity-55 text-right pr-2 tabular-nums">
-        {line.oldLine ?? ''}
-      </span>
-      <span className="w-9 shrink-0 select-none opacity-55 text-right pr-2 tabular-nums">
-        {line.newLine ?? ''}
-      </span>
-      <span className="w-4 shrink-0 select-none font-bold text-center">
-        {line.type === 'add' ? '+' : line.type === 'remove' ? '-' : ' '}
-      </span>
-      <span className="flex-1 min-w-0">{line.text || ' '}</span>
-    </div>
-  );
+  ) => {
+    const inlineSegments = inlineDiffMap.get(lineIndex);
+    return (
+      <div
+        key={key}
+        className={`flex px-3 py-0.5 whitespace-pre-wrap break-words leading-relaxed ${
+          line.type === 'add'
+            ? 'bg-emerald-500/14 text-emerald-300 theme-light:bg-emerald-50 theme-light:text-emerald-900'
+            : line.type === 'remove'
+              ? 'bg-rose-500/14 text-rose-300 theme-light:bg-rose-50 theme-light:text-rose-900'
+              : 'text-slate-400 theme-light:text-slate-600'
+        }`}
+      >
+        <span className="w-9 shrink-0 select-none opacity-55 text-right pr-2 tabular-nums">
+          {line.oldLine ?? ''}
+        </span>
+        <span className="w-9 shrink-0 select-none opacity-55 text-right pr-2 tabular-nums">
+          {line.newLine ?? ''}
+        </span>
+        <span className="w-4 shrink-0 select-none font-bold text-center">
+          {line.type === 'add' ? '+' : line.type === 'remove' ? '-' : ' '}
+        </span>
+        <span className="flex-1 min-w-0">
+          {inlineSegments
+            ? inlineSegments.map((seg, sIdx) =>
+                seg.type === 'add' ? (
+                  <mark
+                    key={sIdx}
+                    className="bg-emerald-400/35 theme-light:bg-emerald-300/75 text-inherit rounded-[2px] px-[1px]"
+                  >
+                    {formatVisibleDiffText(seg.text)}
+                  </mark>
+                ) : seg.type === 'remove' ? (
+                  <mark
+                    key={sIdx}
+                    className="bg-rose-400/35 theme-light:bg-rose-300/75 text-inherit rounded-[2px] px-[1px]"
+                  >
+                    {formatVisibleDiffText(seg.text)}
+                  </mark>
+                ) : (
+                  <React.Fragment key={sIdx}>{formatVisibleDiffText(seg.text)}</React.Fragment>
+                )
+              )
+            : formatVisibleDiffText(line.text) || ' '}
+        </span>
+      </div>
+    );
+  };
 
   return (
     <div
@@ -667,7 +697,7 @@ export const GitHubConflictModal: React.FC<GitHubConflictModalProps> = ({
                 {foldContext && collapsedDiff.length > 0
                   ? collapsedDiff.map((entry) =>
                       entry.kind === 'line' ? (
-                        renderDiffLine(entry.line, entry.index)
+                        renderDiffLine(entry.line, entry.index, entry.index)
                       ) : (
                         <button
                           key={`fold-${entry.startIndex}`}
@@ -679,7 +709,7 @@ export const GitHubConflictModal: React.FC<GitHubConflictModalProps> = ({
                         </button>
                       )
                     )
-                  : diffLines.map((line, idx) => renderDiffLine(line, idx))}
+                  : diffLines.map((line, idx) => renderDiffLine(line, idx, idx))}
               </div>
             </div>
           )}

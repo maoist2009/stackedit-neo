@@ -118,6 +118,8 @@ export default function App() {
   const editorRef = useRef<VditorEditorRef | null>(null);
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastAutoHistoryAtRef = useRef<Map<string, number>>(new Map());
+  const lastAutoHistoryContentRef = useRef<Map<string, string>>(new Map());
   const pendingScrollHeadingRef = useRef<{ docId: string; heading: TOCHeading } | null>(null);
   const latestDocsRef = useRef<DocItem[]>(docs);
   latestDocsRef.current = docs;
@@ -251,10 +253,15 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [currentDoc]);
 
-  // Auto-save content handler (with debounce)
+  // Auto-save content handler (with debounce + VSCode-style automatic local history)
   const handleContentChange = useCallback(
     (newContent: string) => {
       if (!currentDoc) return;
+      const targetDocId = currentDoc.id;
+      const existing = latestDocsRef.current.find((d) => d.id === targetDocId);
+      if (existing && existing.content === newContent) {
+        return;
+      }
       setIsSaving((prev) => (prev ? prev : true));
 
       if (saveTimeoutRef.current) {
@@ -262,16 +269,67 @@ export default function App() {
       }
 
       saveTimeoutRef.current = setTimeout(() => {
+        const now = Date.now();
+        const prevDoc = latestDocsRef.current.find((d) => d.id === targetDocId);
+        const prevContent = prevDoc?.content ?? '';
+
+        if (prevDoc && prevContent === newContent) {
+          setIsSaving(false);
+          return;
+        }
+
         setDocs((prevDocs) => {
           const updated = prevDocs.map((d) =>
-            d.id === currentDoc.id
-              ? { ...d, content: newContent, updatedAt: Date.now() }
+            d.id === targetDocId
+              ? { ...d, content: newContent, updatedAt: now }
               : d
           );
           latestDocsRef.current = updated;
           StorageService.saveDocs(updated);
           return updated;
         });
+
+        // VSCode-style automatic local modification history (never commits to Git)
+        if (prevDoc && newContent !== prevContent) {
+          let didAddSnapshot = false;
+          const existingDocSnaps = StorageService.getSnapshots(targetDocId);
+          if (existingDocSnaps.length === 0) {
+            StorageService.addSnapshot({
+              docId: targetDocId,
+              title: prevDoc.title,
+              content: prevContent,
+              kind: 'backup',
+              note: '修改前自动基线',
+            });
+            lastAutoHistoryContentRef.current.set(targetDocId, prevContent);
+            lastAutoHistoryAtRef.current.set(targetDocId, now - 30_000);
+            didAddSnapshot = true;
+          }
+
+          const lastAt = lastAutoHistoryAtRef.current.get(targetDocId) || 0;
+          const lastSavedText = lastAutoHistoryContentRef.current.get(targetDocId);
+          const MIN_AUTO_HISTORY_INTERVAL_MS = 30_000;
+          if (
+            now - lastAt >= MIN_AUTO_HISTORY_INTERVAL_MS &&
+            (lastSavedText === undefined || newContent !== lastSavedText)
+          ) {
+            StorageService.addSnapshot({
+              docId: targetDocId,
+              title: prevDoc.title,
+              content: newContent,
+              kind: 'auto',
+              note: '自动修改历史',
+            });
+            lastAutoHistoryAtRef.current.set(targetDocId, now);
+            lastAutoHistoryContentRef.current.set(targetDocId, newContent);
+            didAddSnapshot = true;
+          }
+
+          if (didAddSnapshot) {
+            setSnapshots(StorageService.getSnapshots());
+          }
+        }
+
         setIsSaving(false);
       }, (settings.autoSaveInterval || 0.8) * 1000);
     },
@@ -2115,6 +2173,7 @@ export default function App() {
       docId: currentDoc.id,
       title: currentDoc.title,
       content: currentDoc.content,
+      kind: 'manual',
       note: '手动保存的版本快照',
     });
     setSnapshots(StorageService.getSnapshots());
@@ -2126,6 +2185,7 @@ export default function App() {
       docId: currentDoc.id,
       title: currentDoc.title,
       content: currentDoc.content,
+      kind: 'manual',
       note,
     });
     setSnapshots(StorageService.getSnapshots());
@@ -2168,6 +2228,7 @@ export default function App() {
       docId: currentDoc.id,
       title: currentDoc.title,
       content: currentDoc.content,
+      kind: 'backup',
       note: '还原历史版本前自动备份',
     });
     setSnapshots(StorageService.getSnapshots());
@@ -2394,6 +2455,17 @@ export default function App() {
           onRestoreSnapshot={handleRestoreSnapshot}
           onDeleteSnapshot={handleDeleteSnapshot}
           onCreateManualSnapshot={handleManualSnapshot}
+          onInspectSnapshot={(snap) => {
+            if (!currentDoc) return;
+            setHistoryViewerTarget({
+              kind: 'snapshot',
+              title: snap.note || '本地历史快照',
+              subtitle: snap.title,
+              dateLabel: new Date(snap.timestamp).toLocaleString(),
+              content: snap.content,
+              currentContent: currentDoc.content,
+            });
+          }}
         />
 
         {/* Center Editor (Vditor core + TikZJax) */}

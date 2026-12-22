@@ -29,80 +29,277 @@ export function normalizeDiffText(text: string): string {
   return text.replace(/\r\n?/g, '\n');
 }
 
-export function computeLineDiff(localText: string, remoteText: string): DiffLine[] {
-  const a = normalizeDiffText(localText).split('\n');
-  const b = normalizeDiffText(remoteText).split('\n');
+export interface InlineDiffSegment {
+  type: 'equal' | 'add' | 'remove';
+  text: string;
+}
 
-  if (a.length * b.length > 250_000) {
-    // Fast prefix/suffix fallback for very large documents
-    let start = 0;
-    while (start < a.length && start < b.length && a[start] === b[start]) start++;
-    let endA = a.length - 1;
-    let endB = b.length - 1;
-    while (endA >= start && endB >= start && a[endA] === b[endB]) {
-      endA--;
-      endB--;
-    }
-    const result: DiffLine[] = [];
-    for (let i = 0; i < start; i++) {
-      result.push({ type: 'equal', text: a[i], oldLine: i + 1, newLine: i + 1 });
-    }
-    for (let i = start; i <= endA; i++) {
-      result.push({ type: 'remove', text: a[i], oldLine: i + 1 });
-    }
-    for (let j = start; j <= endB; j++) {
-      result.push({ type: 'add', text: b[j], newLine: j + 1 });
-    }
-    for (let i = endA + 1; i < a.length; i++) {
-      result.push({
-        type: 'equal',
-        text: a[i],
-        oldLine: i + 1,
-        newLine: endB + 1 + (i - endA),
-      });
-    }
-    return result;
+function splitDiffLines(text: string): string[] {
+  return text === '' ? [] : text.split('\n');
+}
+
+/**
+ * Formats invisible whitespace differences (CR `\r`, NBSP `\u00a0`) into visible
+ * glyphs for display only, keeping underlying diff strings byte-exact.
+ */
+export function formatVisibleDiffText(text: string): string {
+  return text.replace(/\r/g, '␍').replace(/\u00a0/g, '␣');
+}
+
+export function computeLineDiff(localText: string, remoteText: string): DiffLine[] {
+  const a = splitDiffLines(localText);
+  const b = splitDiffLines(remoteText);
+
+  if (localText === remoteText) {
+    return a.map((text, idx) => ({
+      type: 'equal',
+      text,
+      oldLine: idx + 1,
+      newLine: idx + 1,
+    }));
   }
 
-  const m = a.length;
-  const n = b.length;
-  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
-
-  for (let i = m - 1; i >= 0; i--) {
-    for (let j = n - 1; j >= 0; j--) {
-      if (a[i] === b[j]) {
-        dp[i][j] = dp[i + 1][j + 1] + 1;
-      } else {
-        dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
-      }
-    }
+  // Always trim common prefix & suffix FIRST so large files with localized edits use full LCS DP
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) {
+    start++;
+  }
+  let endA = a.length - 1;
+  let endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) {
+    endA--;
+    endB--;
   }
 
   const result: DiffLine[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (a[i] === b[j]) {
-      result.push({ type: 'equal', text: a[i], oldLine: i + 1, newLine: j + 1 });
+  for (let i = 0; i < start; i++) {
+    result.push({ type: 'equal', text: a[i], oldLine: i + 1, newLine: i + 1 });
+  }
+
+  const midA = a.slice(start, endA + 1);
+  const midB = b.slice(start, endB + 1);
+  const m = midA.length;
+  const n = midB.length;
+
+  if (m === 0) {
+    for (let j = 0; j < n; j++) {
+      result.push({ type: 'add', text: midB[j], newLine: start + j + 1 });
+    }
+  } else if (n === 0) {
+    for (let i = 0; i < m; i++) {
+      result.push({ type: 'remove', text: midA[i], oldLine: start + i + 1 });
+    }
+  } else if (m * n > 250_000) {
+    // Only fall back when the *changed window itself* is huge (> ~500x500 lines)
+    for (let i = 0; i < m; i++) {
+      result.push({ type: 'remove', text: midA[i], oldLine: start + i + 1 });
+    }
+    for (let j = 0; j < n; j++) {
+      result.push({ type: 'add', text: midB[j], newLine: start + j + 1 });
+    }
+  } else {
+    const dp: number[][] = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        if (midA[i] === midB[j]) {
+          dp[i][j] = dp[i + 1][j + 1] + 1;
+        } else {
+          dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+        }
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        result.push({
+          type: 'equal',
+          text: midA[i],
+          oldLine: start + i + 1,
+          newLine: start + j + 1,
+        });
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        result.push({ type: 'remove', text: midA[i], oldLine: start + i + 1 });
+        i++;
+      } else {
+        result.push({ type: 'add', text: midB[j], newLine: start + j + 1 });
+        j++;
+      }
+    }
+    while (i < m) {
+      result.push({ type: 'remove', text: midA[i], oldLine: start + i + 1 });
       i++;
-      j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      result.push({ type: 'remove', text: a[i], oldLine: i + 1 });
-      i++;
-    } else {
-      result.push({ type: 'add', text: b[j], newLine: j + 1 });
+    }
+    while (j < n) {
+      result.push({ type: 'add', text: midB[j], newLine: start + j + 1 });
       j++;
     }
   }
-  while (i < m) {
-    result.push({ type: 'remove', text: a[i], oldLine: i + 1 });
-    i++;
-  }
-  while (j < n) {
-    result.push({ type: 'add', text: b[j], newLine: j + 1 });
-    j++;
+
+  for (let i = endA + 1; i < a.length; i++) {
+    result.push({
+      type: 'equal',
+      text: a[i],
+      oldLine: i + 1,
+      newLine: endB + 1 + (i - endA),
+    });
   }
   return result;
+}
+
+const INLINE_TOKEN_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]|[A-Za-z0-9_]+|\s+|[^\sA-Za-z0-9_\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g;
+
+function tokenizeInlineMarkdown(text: string): string[] {
+  if (!text) return [];
+  return text.match(INLINE_TOKEN_RE) || [];
+}
+
+function pushInlineSegment(
+  segments: InlineDiffSegment[],
+  type: InlineDiffSegment['type'],
+  text: string
+): void {
+  if (!text) return;
+  const prev = segments[segments.length - 1];
+  if (prev && prev.type === type) {
+    prev.text += text;
+  } else {
+    segments.push({ type, text });
+  }
+}
+
+/**
+ * Computes word/CJK-character inline diff segments for a modified line pair.
+ */
+export function computeInlineDiff(
+  oldText: string,
+  newText: string
+): { oldSegments: InlineDiffSegment[]; newSegments: InlineDiffSegment[] } {
+  const a = tokenizeInlineMarkdown(oldText);
+  const b = tokenizeInlineMarkdown(newText);
+
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) {
+    start++;
+  }
+  let endA = a.length - 1;
+  let endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) {
+    endA--;
+    endB--;
+  }
+
+  const oldSegments: InlineDiffSegment[] = [];
+  const newSegments: InlineDiffSegment[] = [];
+
+  if (start > 0) {
+    const prefix = a.slice(0, start).join('');
+    pushInlineSegment(oldSegments, 'equal', prefix);
+    pushInlineSegment(newSegments, 'equal', prefix);
+  }
+
+  const midA = a.slice(start, endA + 1);
+  const midB = b.slice(start, endB + 1);
+  const m = midA.length;
+  const n = midB.length;
+
+  if (m === 0 && n > 0) {
+    pushInlineSegment(newSegments, 'add', midB.join(''));
+  } else if (n === 0 && m > 0) {
+    pushInlineSegment(oldSegments, 'remove', midA.join(''));
+  } else if (m * n > 120_000) {
+    pushInlineSegment(oldSegments, 'remove', midA.join(''));
+    pushInlineSegment(newSegments, 'add', midB.join(''));
+  } else {
+    const dp: number[][] = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        if (midA[i] === midB[j]) {
+          dp[i][j] = dp[i + 1][j + 1] + 1;
+        } else {
+          dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+        }
+      }
+    }
+
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        pushInlineSegment(oldSegments, 'equal', midA[i]);
+        pushInlineSegment(newSegments, 'equal', midB[j]);
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        pushInlineSegment(oldSegments, 'remove', midA[i]);
+        i++;
+      } else {
+        pushInlineSegment(newSegments, 'add', midB[j]);
+        j++;
+      }
+    }
+    while (i < m) {
+      pushInlineSegment(oldSegments, 'remove', midA[i]);
+      i++;
+    }
+    while (j < n) {
+      pushInlineSegment(newSegments, 'add', midB[j]);
+      j++;
+    }
+  }
+
+  if (endA + 1 < a.length) {
+    const suffix = a.slice(endA + 1).join('');
+    pushInlineSegment(oldSegments, 'equal', suffix);
+    pushInlineSegment(newSegments, 'equal', suffix);
+  }
+
+  return { oldSegments, newSegments };
+}
+
+/**
+ * Pairs adjacent remove/add hunks and builds inline diff segments keyed by DiffLine index.
+ */
+export function buildInlineDiffMap(diffLines: DiffLine[]): Map<number, InlineDiffSegment[]> {
+  const map = new Map<number, InlineDiffSegment[]>();
+  const n = diffLines.length;
+  let i = 0;
+  while (i < n) {
+    if (diffLines[i].type !== 'remove') {
+      i++;
+      continue;
+    }
+    const remStart = i;
+    while (i < n && diffLines[i].type === 'remove') i++;
+    const remEnd = i;
+    const addStart = i;
+    while (i < n && diffLines[i].type === 'add') i++;
+    const addEnd = i;
+
+    const pairCount = Math.min(remEnd - remStart, addEnd - addStart);
+    for (let k = 0; k < pairCount; k++) {
+      const remIdx = remStart + k;
+      const addIdx = addStart + k;
+      const oldText = diffLines[remIdx].text;
+      const newText = diffLines[addIdx].text;
+      // Skip inline diff for extremely long single lines or completely unrelated lines
+      if (oldText.length > 4000 || newText.length > 4000) continue;
+      const { oldSegments, newSegments } = computeInlineDiff(oldText, newText);
+      const equalChars = oldSegments
+        .filter((s) => s.type === 'equal')
+        .reduce((sum, s) => sum + s.text.length, 0);
+      const maxLen = Math.max(oldText.length, newText.length, 1);
+      // Only attach inline highlights when there is meaningful similarity (avoids noisy confetti)
+      if (equalChars / maxLen >= 0.12) {
+        map.set(remIdx, oldSegments);
+        map.set(addIdx, newSegments);
+      }
+    }
+  }
+  return map;
 }
 
 function lcsMapBaseIndices(baseLines: string[], targetLines: string[]): Map<number, number> {
@@ -112,27 +309,33 @@ function lcsMapBaseIndices(baseLines: string[], targetLines: string[]): Map<numb
 
   if (m === 0 || n === 0) return map;
 
-  if (m * n > 200_000) {
-    // Prefix/suffix greedy match for huge files
-    let start = 0;
-    while (start < m && start < n && baseLines[start] === targetLines[start]) {
-      map.set(start, start);
-      start++;
-    }
-    let endB = m - 1;
-    let endT = n - 1;
-    while (endB >= start && endT >= start && baseLines[endB] === targetLines[endT]) {
-      map.set(endB, endT);
-      endB--;
-      endT--;
-    }
+  // Always trim common prefix & suffix FIRST so large files with localized edits still get full LCS DP
+  let start = 0;
+  while (start < m && start < n && baseLines[start] === targetLines[start]) {
+    map.set(start, start);
+    start++;
+  }
+  let endB = m - 1;
+  let endT = n - 1;
+  while (endB >= start && endT >= start && baseLines[endB] === targetLines[endT]) {
+    map.set(endB, endT);
+    endB--;
+    endT--;
+  }
+
+  const midB = baseLines.slice(start, endB + 1);
+  const midT = targetLines.slice(start, endT + 1);
+  const bm = midB.length;
+  const tn = midT.length;
+
+  if (bm === 0 || tn === 0 || bm * tn > 200_000) {
     return map;
   }
 
-  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
-  for (let i = m - 1; i >= 0; i--) {
-    for (let j = n - 1; j >= 0; j--) {
-      if (baseLines[i] === targetLines[j]) {
+  const dp: number[][] = Array.from({ length: bm + 1 }, () => new Array(tn + 1).fill(0));
+  for (let i = bm - 1; i >= 0; i--) {
+    for (let j = tn - 1; j >= 0; j--) {
+      if (midB[i] === midT[j]) {
         dp[i][j] = dp[i + 1][j + 1] + 1;
       } else {
         dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
@@ -142,9 +345,9 @@ function lcsMapBaseIndices(baseLines: string[], targetLines: string[]): Map<numb
 
   let i = 0;
   let j = 0;
-  while (i < m && j < n) {
-    if (baseLines[i] === targetLines[j]) {
-      map.set(i, j);
+  while (i < bm && j < tn) {
+    if (midB[i] === midT[j]) {
+      map.set(start + i, start + j);
       i++;
       j++;
     } else if (dp[i + 1][j] >= dp[i][j + 1]) {
@@ -184,9 +387,9 @@ export function threeWayMergeMarkdown(
   localText: string,
   remoteText: string
 ): ThreeWayMergeResult {
-  const normBase = normalizeDiffText(baseText);
-  const normLocal = normalizeDiffText(localText);
-  const normRemote = normalizeDiffText(remoteText);
+  const normBase = baseText;
+  const normLocal = localText;
+  const normRemote = remoteText;
 
   if (normLocal === normRemote) {
     return {
