@@ -78,6 +78,7 @@ interface RightSidebarProps {
   snapshots?: SnapshotItem[];
   onQuickSaveSnapshot?: () => void;
   onOpenHistoryViewer?: (target: HistoryViewerTarget) => void;
+  onClearAutoSnapshots?: () => void;
 }
 
 type TopTab = 'outline' | 'history' | 'menu';
@@ -123,6 +124,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   snapshots = [],
   onQuickSaveSnapshot,
   onOpenHistoryViewer,
+  onClearAutoSnapshots,
 }) => {
   const [topTab, setTopTab] = useState<TopTab>('outline');
   const [subPanel, setSubPanel] = useState<MenuSubPanel>(null);
@@ -144,9 +146,32 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   const [loadingCommitSha, setLoadingCommitSha] = useState<string | null>(null);
   const [loadedHistoryKey, setLoadedHistoryKey] = useState<string>('');
 
+  const [quotaEstimate, setQuotaEstimate] = useState<{ usageMb: number; quotaMb: number } | null>(
+    null
+  );
+
+  React.useEffect(() => {
+    if (!isOpen || topTab !== 'menu' || subPanel !== 'storage') return;
+    let active = true;
+    void StorageService.getBrowserStorageEstimate().then((est) => {
+      if (active) setQuotaEstimate(est);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, topTab, subPanel, snapshots.length]);
+
   const storageUsage = React.useMemo(() => {
     if (!isOpen || topTab !== 'menu' || (subPanel !== null && subPanel !== 'storage')) {
-      return { usedKb: 0, percent: 0 };
+      return {
+        usedKb: 0,
+        percent: 0,
+        docsKb: 0,
+        snapshotsKb: 0,
+        snapshotsLogicalKb: 0,
+        snapshotsCount: 0,
+        autoSnapshotsCount: 0,
+      };
     }
     return StorageService.getStorageUsage();
   }, [isOpen, topTab, subPanel, docs.length, snapshots.length]);
@@ -1086,6 +1111,26 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
                     className="w-full accent-sky-500"
                   />
                 </div>
+
+                <div>
+                  <div className="flex justify-between text-[11px] text-slate-400 theme-light:text-slate-600 mb-1.5">
+                    <span>自动保存间隔</span>
+                    <span className="tabular-nums text-slate-200 theme-light:text-slate-800">
+                      {settings.autoSaveInterval} 秒
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={10}
+                    step={1}
+                    value={Math.max(1, Math.min(10, Math.round(settings.autoSaveInterval || 2)))}
+                    onChange={(e) =>
+                      onUpdateSettings({ autoSaveInterval: Number(e.target.value) })
+                    }
+                    className="w-full accent-sky-500"
+                  />
+                </div>
               </div>
 
               <div className="h-px bg-slate-800/80 theme-light:bg-slate-200" />
@@ -1163,22 +1208,68 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
           {/* SUB-PANEL: Storage & Offline */}
           {topTab === 'menu' && subPanel === 'storage' && (
             <div className="p-3.5 space-y-5">
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="text-slate-400 theme-light:text-slate-600">本地存储占用</span>
+                  <span className="text-slate-400 theme-light:text-slate-600">
+                    localStorage（文档与设置）
+                  </span>
                   <span className="font-medium tabular-nums text-slate-200 theme-light:text-slate-800">
                     {storageUsage.usedKb} KB / 5 MB
                   </span>
                 </div>
                 <div className="w-full h-1.5 bg-slate-800 theme-light:bg-slate-200 rounded-full overflow-hidden">
                   <div
-                    className="h-full bg-sky-500 rounded-full transition-all"
+                    className={`h-full rounded-full transition-all ${
+                      storageUsage.percent >= 80 ? 'bg-amber-500' : 'bg-sky-500'
+                    }`}
                     style={{ width: `${storageUsage.percent}%` }}
                   />
                 </div>
+                <div className="flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
+                  <span>其中文档数据</span>
+                  <span>{storageUsage.docsKb} KB</span>
+                </div>
                 <p className="text-[11px] text-slate-500 leading-relaxed">
-                  所有文档均保存在浏览器本地缓存中，离线状态也可正常编辑。
+                  浏览器限制单域 localStorage 约 5 MB；已对与远端一致的文档自动去重。
                 </p>
+              </div>
+
+              <div className="h-px bg-slate-800/80 theme-light:bg-slate-200" />
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-400 theme-light:text-slate-600">
+                    IndexedDB（历史与缓存）
+                  </span>
+                  <span className="font-medium tabular-nums text-slate-200 theme-light:text-slate-800">
+                    {storageUsage.snapshotsLogicalKb > storageUsage.snapshotsKb
+                      ? `${storageUsage.snapshotsKb} KB（原始 ${storageUsage.snapshotsLogicalKb} KB）`
+                      : `${storageUsage.snapshotsKb} KB`}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-500 space-y-1 tabular-nums leading-relaxed">
+                  <div>
+                    本地快照：{storageUsage.snapshotsCount} 条（自动历史{' '}
+                    {storageUsage.autoSnapshotsCount} 条）
+                  </div>
+                  {quotaEstimate && (
+                    <div>
+                      浏览器总空间：已用 {quotaEstimate.usageMb} MB / 约{' '}
+                      {quotaEstimate.quotaMb >= 1024
+                        ? `${Math.round((quotaEstimate.quotaMb / 1024) * 10) / 10} GB`
+                        : `${quotaEstimate.quotaMb} MB`}
+                    </div>
+                  )}
+                </div>
+                {onClearAutoSnapshots && storageUsage.autoSnapshotsCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={onClearAutoSnapshots}
+                    className="w-full py-1.5 px-3 rounded-md border border-slate-700 theme-light:border-slate-300 text-slate-300 theme-light:text-slate-700 hover:bg-slate-800 theme-light:hover:bg-slate-200 text-xs font-medium transition-colors"
+                  >
+                    清理自动历史（保留手动与备份）
+                  </button>
+                )}
               </div>
 
               {isPwaInstallable && onInstallPwa && (

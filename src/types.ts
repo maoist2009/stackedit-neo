@@ -55,6 +55,8 @@ export interface SnapshotItem {
   timestamp: number;
   note?: string;
   kind?: 'manual' | 'auto' | 'backup';
+  storageMode?: 'full' | 'delta';
+  storedBytes?: number;
 }
 
 export interface EditorSettings {

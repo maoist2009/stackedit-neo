@@ -25,7 +25,17 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   onOpenShortcuts,
 }) => {
   const [isOnline, setIsOnline] = useState(navigator.onLine);
-  const storageUsage = useMemo(() => StorageService.getStorageUsage(), [isSaving, stats.chars]);
+  const [storageTick, setStorageTick] = useState(0);
+  const storageUsage = useMemo(
+    () => StorageService.getStorageUsage(),
+    [isSaving, stats.chars, storageTick]
+  );
+
+  useEffect(() => {
+    return StorageService.subscribeSnapshots(() => {
+      setStorageTick((t) => t + 1);
+    });
+  }, []);
 
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
@@ -83,7 +93,7 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         {/* Local Storage Indicator */}
         <div
           className="hidden lg:flex items-center gap-1 text-slate-400 hover:text-slate-200 cursor-pointer"
-          title={`本地存储空间: ${storageUsage.usedKb} KB / 5 MB`}
+          title={`localStorage: ${storageUsage.usedKb} KB / 5 MB（历史快照 ${storageUsage.snapshotsKb} KB 已存入 IndexedDB）`}
         >
           <HardDrive className="w-3 h-3 text-slate-500" />
           <span>{storageUsage.usedKb} KB</span>

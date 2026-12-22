@@ -1,4 +1,5 @@
 import { DocItem, FolderItem, SnapshotItem, EditorSettings } from '../types';
+import { applyTextDelta, computeTextDelta, estimateDeltaBytes, TextDelta } from './textDelta';
 
 const STORAGE_KEYS = {
   DOCS: 'stackedit_docs_v3',
@@ -17,7 +18,7 @@ export const DEFAULT_SETTINGS: EditorSettings = {
   lineHeight: 1.6,
   typewriterMode: false,
   tabSize: 2,
-  autoSaveInterval: 1,
+  autoSaveInterval: 2,
   fullWidth: true,
   showLineNumbers: true,
   autoSpace: false,
@@ -262,6 +263,617 @@ const DEFAULT_FOLDERS: FolderItem[] = [
   { id: 'folder-tech', name: '💻 技术与开发', createdAt: Date.now() },
 ];
 
+const SNAPSHOT_DB_NAME = 'stackedit-md-storage';
+const SNAPSHOT_DB_VERSION = 2;
+const SNAPSHOT_STORE_NAME = 'snapshots';
+const KEYFRAME_INTERVAL = 15;
+const DELTA_RATIO_THRESHOLD = 0.4;
+const MAX_AUTO_PER_DOC = 40;
+const MAX_TOTAL_SNAPSHOTS = 400;
+const MAX_TOTAL_STORED_BYTES = 16 * 1024 * 1024; // 16 MB actual delta/keyframe budget in IndexedDB
+
+interface StoredSnapshotRecord {
+  id: string;
+  docId: string;
+  title: string;
+  timestamp: number;
+  note?: string;
+  kind: 'manual' | 'auto' | 'backup';
+  mode: 'full' | 'delta';
+  content?: string;
+  baseId?: string;
+  delta?: TextDelta;
+  charLength: number;
+  storedBytes: number;
+}
+
+let snapshotDbPromise: Promise<IDBDatabase | null> | null = null;
+let snapshotCache: SnapshotItem[] | null = null;
+let snapshotRecordMap = new Map<string, StoredSnapshotRecord>();
+let snapshotHydrated = false;
+let snapshotHydrationPromise: Promise<SnapshotItem[]> | null = null;
+const snapshotListeners = new Set<(items: SnapshotItem[]) => void>();
+
+function notifySnapshotListeners(): void {
+  const copy = snapshotCache ? snapshotCache.slice() : [];
+  snapshotListeners.forEach((cb) => {
+    try {
+      cb(copy);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
+function estimateFullRecordBytes(title: string, note: string | undefined, content: string): number {
+  return (content.length + title.length + (note?.length || 0) + 64) * 2;
+}
+
+function estimateDeltaRecordBytes(
+  title: string,
+  note: string | undefined,
+  delta: TextDelta
+): number {
+  return (title.length + (note?.length || 0) + 64) * 2 + estimateDeltaBytes(delta);
+}
+
+function openSnapshotDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || !('indexedDB' in window)) {
+    return Promise.resolve(null);
+  }
+  if (snapshotDbPromise) return snapshotDbPromise;
+  snapshotDbPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(SNAPSHOT_DB_NAME, SNAPSHOT_DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(SNAPSHOT_STORE_NAME)) {
+          const store = db.createObjectStore(SNAPSHOT_STORE_NAME, { keyPath: 'id' });
+          store.createIndex('docId', 'docId', { unique: false });
+          store.createIndex('timestamp', 'timestamp', { unique: false });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+  return snapshotDbPromise;
+}
+
+function sortSnapshotsDesc(items: SnapshotItem[]): SnapshotItem[] {
+  return items.slice().sort((a, b) => b.timestamp - a.timestamp);
+}
+
+function sortSnapshotsAsc(items: SnapshotItem[]): SnapshotItem[] {
+  return items.slice().sort((a, b) => a.timestamp - b.timestamp || a.id.localeCompare(b.id));
+}
+
+function recordsEqual(a: StoredSnapshotRecord | undefined, b: StoredSnapshotRecord): boolean {
+  if (!a) return false;
+  return (
+    a.mode === b.mode &&
+    a.baseId === b.baseId &&
+    a.storedBytes === b.storedBytes &&
+    a.content === b.content &&
+    a.charLength === b.charLength &&
+    a.note === b.note &&
+    a.title === b.title &&
+    a.kind === b.kind &&
+    (a.mode === 'full' || JSON.stringify(a.delta) === JSON.stringify(b.delta))
+  );
+}
+
+/**
+ * Encodes a single doc's chronologically ascending snapshots into a safe
+ * keyframe + forward-delta chain. Reuses unchanged records and guarantees
+ * zero dangling `baseId` pointers and strict byte-exact round-trip fidelity.
+ */
+function encodeDocChain(
+  items: SnapshotItem[],
+  prevRecordMap: Map<string, StoredSnapshotRecord>
+): { records: StoredSnapshotRecord[]; dirty: StoredSnapshotRecord[] } {
+  const asc = sortSnapshotsAsc(items);
+  const records: StoredSnapshotRecord[] = [];
+  const dirty: StoredSnapshotRecord[] = [];
+  let chainLen = 0;
+
+  for (let idx = 0; idx < asc.length; idx++) {
+    const snap = asc[idx];
+    const kind = snap.kind ?? 'manual';
+    const prevSnap = idx > 0 ? asc[idx - 1] : null;
+    const fullBytes = estimateFullRecordBytes(snap.title, snap.note, snap.content);
+
+    let nextRec: StoredSnapshotRecord | null = null;
+
+    if (prevSnap && chainLen < KEYFRAME_INTERVAL) {
+      const existing = prevRecordMap.get(snap.id);
+      if (
+        existing &&
+        existing.mode === 'delta' &&
+        existing.baseId === prevSnap.id &&
+        existing.delta &&
+        existing.charLength === snap.content.length
+      ) {
+        // Reuse already-encoded delta when predecessor did not change
+        nextRec = {
+          ...existing,
+          title: snap.title,
+          note: snap.note,
+          kind,
+          timestamp: snap.timestamp,
+        };
+      } else {
+        try {
+          const delta = computeTextDelta(prevSnap.content, snap.content);
+          const deltaBytes = estimateDeltaRecordBytes(snap.title, snap.note, delta);
+          if (deltaBytes < fullBytes * DELTA_RATIO_THRESHOLD) {
+            // Strict round-trip safety verification before committing a delta
+            if (applyTextDelta(prevSnap.content, delta) === snap.content) {
+              nextRec = {
+                id: snap.id,
+                docId: snap.docId,
+                title: snap.title,
+                timestamp: snap.timestamp,
+                note: snap.note,
+                kind,
+                mode: 'delta',
+                baseId: prevSnap.id,
+                delta,
+                charLength: snap.content.length,
+                storedBytes: deltaBytes,
+              };
+            }
+          }
+        } catch {
+          nextRec = null;
+        }
+      }
+    }
+
+    if (!nextRec) {
+      nextRec = {
+        id: snap.id,
+        docId: snap.docId,
+        title: snap.title,
+        timestamp: snap.timestamp,
+        note: snap.note,
+        kind,
+        mode: 'full',
+        content: snap.content,
+        charLength: snap.content.length,
+        storedBytes: fullBytes,
+      };
+      chainLen = 1;
+    } else {
+      chainLen++;
+    }
+
+    snap.storageMode = nextRec.mode;
+    snap.storedBytes = nextRec.storedBytes;
+    records.push(nextRec);
+
+    if (!recordsEqual(prevRecordMap.get(snap.id), nextRec)) {
+      dirty.push(nextRec);
+    }
+  }
+
+  return { records, dirty };
+}
+
+/**
+ * Decodes mixed legacy v1 full records and v2 keyframe+delta records back
+ * into materialized `SnapshotItem[]` objects, skipping any unrecoverable orphan delta.
+ */
+function decodeStoredRecords(rawRecords: Array<StoredSnapshotRecord | SnapshotItem>): {
+  items: SnapshotItem[];
+  recordMap: Map<string, StoredSnapshotRecord>;
+} {
+  const byDoc = new Map<string, StoredSnapshotRecord[]>();
+  const recordMap = new Map<string, StoredSnapshotRecord>();
+
+  for (const raw of rawRecords) {
+    if (!raw || !raw.id || !raw.docId) continue;
+    const rec: StoredSnapshotRecord =
+      'mode' in raw && (raw.mode === 'full' || raw.mode === 'delta')
+        ? (raw as StoredSnapshotRecord)
+        : {
+            id: raw.id,
+            docId: raw.docId,
+            title: raw.title || '',
+            timestamp: raw.timestamp || Date.now(),
+            note: raw.note,
+            kind: raw.kind ?? 'manual',
+            mode: 'full',
+            content: (raw as SnapshotItem).content ?? '',
+            charLength: ((raw as SnapshotItem).content ?? '').length,
+            storedBytes: estimateFullRecordBytes(
+              raw.title || '',
+              raw.note,
+              (raw as SnapshotItem).content ?? ''
+            ),
+          };
+    const list = byDoc.get(rec.docId) || [];
+    list.push(rec);
+    byDoc.set(rec.docId, list);
+  }
+
+  const items: SnapshotItem[] = [];
+  for (const docRecs of byDoc.values()) {
+    const byId = new Map<string, StoredSnapshotRecord>();
+    for (const r of docRecs) byId.set(r.id, r);
+    const decodedById = new Map<string, string>();
+    const resolving = new Set<string>();
+
+    const resolveContent = (id: string): string | null => {
+      if (decodedById.has(id)) return decodedById.get(id)!;
+      if (resolving.has(id)) return null;
+      const rec = byId.get(id);
+      if (!rec) return null;
+      if (rec.mode === 'full') {
+        const text = rec.content ?? '';
+        decodedById.set(id, text);
+        return text;
+      }
+      if (!rec.baseId || !rec.delta) return null;
+      resolving.add(id);
+      const baseText = resolveContent(rec.baseId);
+      resolving.delete(id);
+      if (baseText === null) return null;
+      try {
+        const materialized = applyTextDelta(baseText, rec.delta);
+        decodedById.set(id, materialized);
+        return materialized;
+      } catch {
+        return null;
+      }
+    };
+
+    for (const rec of docRecs) {
+      const content = resolveContent(rec.id);
+      if (content === null) continue;
+      recordMap.set(rec.id, rec);
+      items.push({
+        id: rec.id,
+        docId: rec.docId,
+        title: rec.title,
+        content,
+        timestamp: rec.timestamp,
+        note: rec.note,
+        kind: rec.kind,
+        storageMode: rec.mode,
+        storedBytes: rec.storedBytes,
+      });
+    }
+  }
+
+  return { items: sortSnapshotsDesc(items), recordMap };
+}
+
+function pruneSnapshots(items: SnapshotItem[]): {
+  kept: SnapshotItem[];
+  removedIds: string[];
+} {
+  const sorted = sortSnapshotsDesc(items);
+  const autoCountByDoc = new Map<string, number>();
+  const kept: SnapshotItem[] = [];
+  const removedIds: string[] = [];
+
+  for (const s of sorted) {
+    if (s.kind === 'auto') {
+      const nextCount = (autoCountByDoc.get(s.docId) || 0) + 1;
+      autoCountByDoc.set(s.docId, nextCount);
+      if (nextCount > MAX_AUTO_PER_DOC) {
+        removedIds.push(s.id);
+        continue;
+      }
+    }
+    kept.push(s);
+  }
+
+  const getStoredBytes = (s: SnapshotItem): number =>
+    s.storedBytes ?? estimateFullRecordBytes(s.title, s.note, s.content);
+
+  let totalBytes = kept.reduce((sum, s) => sum + getStoredBytes(s), 0);
+
+  while (kept.length > MAX_TOTAL_SNAPSHOTS || totalBytes > MAX_TOTAL_STORED_BYTES) {
+    let dropIdx = -1;
+    // Prefer evicting oldest 'auto' snapshot first
+    for (let i = kept.length - 1; i >= 0; i--) {
+      if (kept[i].kind === 'auto') {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx === -1) {
+      if (kept.length <= 1) break;
+      dropIdx = kept.length - 1;
+    }
+    const [dropped] = kept.splice(dropIdx, 1);
+    if (dropped) {
+      totalBytes -= getStoredBytes(dropped);
+      removedIds.push(dropped.id);
+    }
+  }
+
+  return { kept, removedIds };
+}
+
+function readLegacySnapshotsFromLocalStorage(): SnapshotItem[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.SNAPSHOTS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SnapshotItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function idbPutRecords(records: StoredSnapshotRecord[]): Promise<boolean> {
+  if (records.length === 0) return true;
+  const db = await openSnapshotDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(SNAPSHOT_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(SNAPSHOT_STORE_NAME);
+      for (const rec of records) {
+        store.put(rec);
+      }
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+async function idbDeleteSnapshotIds(ids: string[]): Promise<boolean> {
+  if (ids.length === 0) return true;
+  const db = await openSnapshotDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(SNAPSHOT_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(SNAPSHOT_STORE_NAME);
+      for (const id of ids) {
+        store.delete(id);
+      }
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+async function idbClearAllSnapshots(): Promise<void> {
+  const db = await openSnapshotDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(SNAPSHOT_STORE_NAME, 'readwrite');
+      tx.objectStore(SNAPSHOT_STORE_NAME).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function reencodeAndSyncDocs(
+  affectedDocIds: Iterable<string>,
+  keptItems: SnapshotItem[],
+  deletedIds: string[]
+): void {
+  const docSet = new Set(affectedDocIds);
+  const byDoc = new Map<string, SnapshotItem[]>();
+  for (const s of keptItems) {
+    if (!docSet.has(s.docId)) continue;
+    const list = byDoc.get(s.docId) || [];
+    list.push(s);
+    byDoc.set(s.docId, list);
+  }
+
+  const dirtyRecords: StoredSnapshotRecord[] = [];
+  for (const id of deletedIds) {
+    snapshotRecordMap.delete(id);
+  }
+
+  for (const docId of docSet) {
+    const docItems = byDoc.get(docId) || [];
+    const { records, dirty } = encodeDocChain(docItems, snapshotRecordMap);
+    for (const r of records) snapshotRecordMap.set(r.id, r);
+    for (const d of dirty) dirtyRecords.push(d);
+  }
+
+  if (dirtyRecords.length === 0 && deletedIds.length === 0) return;
+
+  void (async () => {
+    if (dirtyRecords.length > 0) {
+      await idbPutRecords(dirtyRecords);
+    }
+    if (deletedIds.length > 0) {
+      await idbDeleteSnapshotIds(deletedIds);
+    }
+  })();
+}
+
+async function hydrateSnapshotsInternal(): Promise<SnapshotItem[]> {
+  if (snapshotHydrationPromise) return snapshotHydrationPromise;
+  snapshotHydrationPromise = (async () => {
+    const legacy = readLegacySnapshotsFromLocalStorage();
+    const db = await openSnapshotDb();
+    let rawDbItems: Array<StoredSnapshotRecord | SnapshotItem> = [];
+
+    if (db) {
+      rawDbItems = await new Promise<Array<StoredSnapshotRecord | SnapshotItem>>((resolve) => {
+        try {
+          const tx = db.transaction(SNAPSHOT_STORE_NAME, 'readonly');
+          const req = tx.objectStore(SNAPSHOT_STORE_NAME).getAll();
+          req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+          req.onerror = () => resolve([]);
+        } catch {
+          resolve([]);
+        }
+      });
+    }
+
+    const decoded = decodeStoredRecords(rawDbItems);
+    const prevMap = decoded.recordMap;
+
+    // Merge decoded DB items + legacy localStorage items + any in-memory additions
+    const byId = new Map<string, SnapshotItem>();
+    for (const s of decoded.items) byId.set(s.id, s);
+    for (const s of legacy) {
+      if (!byId.has(s.id)) byId.set(s.id, s);
+    }
+    if (snapshotCache) {
+      for (const s of snapshotCache) {
+        byId.set(s.id, s);
+      }
+    }
+
+    // Re-encode every doc chain into v2 keyframe+delta format before pruning
+    const allItems = Array.from(byId.values());
+    const allDocIds = new Set(allItems.map((s) => s.docId));
+    const nextRecordMap = new Map<string, StoredSnapshotRecord>();
+    const dirtyRecords: StoredSnapshotRecord[] = [];
+    const byDoc = new Map<string, SnapshotItem[]>();
+    for (const s of allItems) {
+      const list = byDoc.get(s.docId) || [];
+      list.push(s);
+      byDoc.set(s.docId, list);
+    }
+    for (const docId of allDocIds) {
+      const { records, dirty } = encodeDocChain(byDoc.get(docId) || [], prevMap);
+      for (const r of records) nextRecordMap.set(r.id, r);
+      for (const d of dirty) dirtyRecords.push(d);
+    }
+
+    const { kept, removedIds } = pruneSnapshots(sortSnapshotsDesc(allItems));
+    const affectedAfterPrune = new Set<string>();
+    if (removedIds.length > 0) {
+      for (const s of allItems) {
+        if (removedIds.includes(s.id)) affectedAfterPrune.add(s.docId);
+      }
+      for (const id of removedIds) nextRecordMap.delete(id);
+      const keptByDoc = new Map<string, SnapshotItem[]>();
+      for (const s of kept) {
+        if (!affectedAfterPrune.has(s.docId)) continue;
+        const list = keptByDoc.get(s.docId) || [];
+        list.push(s);
+        keptByDoc.set(s.docId, list);
+      }
+      for (const docId of affectedAfterPrune) {
+        const { records, dirty } = encodeDocChain(keptByDoc.get(docId) || [], nextRecordMap);
+        for (const r of records) nextRecordMap.set(r.id, r);
+        for (const d of dirty) {
+          const existingIdx = dirtyRecords.findIndex((x) => x.id === d.id);
+          if (existingIdx >= 0) dirtyRecords[existingIdx] = d;
+          else dirtyRecords.push(d);
+        }
+      }
+    }
+
+    const removedSet = new Set(removedIds);
+    const finalDirty = dirtyRecords.filter((r) => !removedSet.has(r.id));
+
+    snapshotRecordMap = nextRecordMap;
+    snapshotCache = kept;
+    snapshotHydrated = true;
+
+    if (db) {
+      let ok = true;
+      if (finalDirty.length > 0) {
+        ok = await idbPutRecords(finalDirty);
+      }
+      if (removedIds.length > 0) {
+        await idbDeleteSnapshotIds(removedIds);
+      }
+      if (ok && legacy.length > 0) {
+        try {
+          localStorage.removeItem(STORAGE_KEYS.SNAPSHOTS);
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    notifySnapshotListeners();
+    return snapshotCache;
+  })();
+  return snapshotHydrationPromise;
+}
+
+function ensureSnapshotCacheSync(): SnapshotItem[] {
+  if (snapshotCache === null) {
+    snapshotCache = sortSnapshotsDesc(readLegacySnapshotsFromLocalStorage());
+    void hydrateSnapshotsInternal();
+  }
+  return snapshotCache;
+}
+
+type StoredGitHubSyncMeta = Omit<NonNullable<DocItem['githubSync']>, 'lastSyncedContent'> & {
+  lastSyncedContent?: string;
+  __sameAsContent?: boolean;
+};
+
+type StoredDocItem = Omit<DocItem, 'githubSync'> & {
+  githubSync?: StoredGitHubSyncMeta;
+};
+
+function serializeDocsCompact(docs: DocItem[]): StoredDocItem[] {
+  return docs.map((doc) => {
+    if (!doc.githubSync) return doc;
+    // Losslessly omit duplicate lastSyncedContent on disk when byte-identical to doc.content
+    if (doc.content === doc.githubSync.lastSyncedContent) {
+      const { lastSyncedContent: _dup, ...restMeta } = doc.githubSync;
+      void _dup;
+      return {
+        ...doc,
+        githubSync: {
+          ...restMeta,
+          __sameAsContent: true,
+        },
+      };
+    }
+    return doc;
+  });
+}
+
+function deserializeDocsCompact(raw: StoredDocItem[]): DocItem[] {
+  return raw.map((doc) => {
+    if (!doc.githubSync) return doc as DocItem;
+    const { __sameAsContent, lastSyncedContent, ...restMeta } = doc.githubSync;
+    const restoredContent =
+      __sameAsContent || typeof lastSyncedContent !== 'string'
+        ? doc.content
+        : lastSyncedContent;
+    return {
+      ...doc,
+      githubSync: {
+        ...restMeta,
+        lastSyncedContent: restoredContent,
+      },
+    };
+  });
+}
+
+export interface StorageUsageBreakdown {
+  usedKb: number;
+  percent: number;
+  docsKb: number;
+  snapshotsKb: number;
+  snapshotsLogicalKb: number;
+  snapshotsCount: number;
+  autoSnapshotsCount: number;
+}
+
 export const StorageService = {
   getDocs(): DocItem[] {
     try {
@@ -270,7 +882,8 @@ export const StorageService = {
         this.saveDocs(DEFAULT_DOCUMENTS);
         return DEFAULT_DOCUMENTS;
       }
-      return JSON.parse(data);
+      const parsed = JSON.parse(data) as StoredDocItem[];
+      return Array.isArray(parsed) ? deserializeDocsCompact(parsed) : DEFAULT_DOCUMENTS;
     } catch {
       return DEFAULT_DOCUMENTS;
     }
@@ -278,7 +891,7 @@ export const StorageService = {
 
   saveDocs(docs: DocItem[]): void {
     try {
-      localStorage.setItem(STORAGE_KEYS.DOCS, JSON.stringify(docs));
+      localStorage.setItem(STORAGE_KEYS.DOCS, JSON.stringify(serializeDocsCompact(docs)));
     } catch (e) {
       console.error('Failed to save docs to localStorage', e);
     }
@@ -331,21 +944,40 @@ export const StorageService = {
     localStorage.setItem(STORAGE_KEYS.ACTIVE_DOC_ID, id);
   },
 
-  getSnapshots(docId?: string): SnapshotItem[] {
-    try {
-      const data = localStorage.getItem(STORAGE_KEYS.SNAPSHOTS);
-      const list: SnapshotItem[] = data ? JSON.parse(data) : [];
-      if (docId) {
-        return list.filter((s) => s.docId === docId).sort((a, b) => b.timestamp - a.timestamp);
-      }
-      return list.sort((a, b) => b.timestamp - a.timestamp);
-    } catch {
-      return [];
-    }
+  subscribeSnapshots(listener: (items: SnapshotItem[]) => void): () => void {
+    snapshotListeners.add(listener);
+    return () => {
+      snapshotListeners.delete(listener);
+    };
   },
 
-  addSnapshot(snapshot: Omit<SnapshotItem, 'id' | 'timestamp'>): SnapshotItem {
-    const list = this.getSnapshots();
+  isSnapshotsHydrated(): boolean {
+    return snapshotHydrated;
+  },
+
+  hydrateSnapshots(): Promise<SnapshotItem[]> {
+    return hydrateSnapshotsInternal();
+  },
+
+  getSnapshots(docId?: string): SnapshotItem[] {
+    const list = ensureSnapshotCacheSync();
+    if (docId) {
+      return list.filter((s) => s.docId === docId);
+    }
+    return list.slice();
+  },
+
+  addSnapshot(
+    snapshot: Omit<SnapshotItem, 'id' | 'timestamp'>,
+    options?: { allowDuplicate?: boolean }
+  ): SnapshotItem {
+    const list = ensureSnapshotCacheSync();
+    // Strict byte-exact deduplication across all snapshot kinds against the latest entry for this doc
+    const latestForDoc = list.find((s) => s.docId === snapshot.docId);
+    if (!options?.allowDuplicate && latestForDoc && latestForDoc.content === snapshot.content) {
+      return latestForDoc;
+    }
+
     const kind = snapshot.kind ?? 'manual';
     const item: SnapshotItem = {
       ...snapshot,
@@ -354,92 +986,138 @@ export const StorageService = {
       timestamp: Date.now(),
     };
 
-    const MAX_AUTO_PER_DOC = 25;
-    const MAX_TOTAL_SNAPSHOTS = 180;
-
-    // Prune excess auto-history snapshots for the same doc first (keeping manual/backup untouched)
-    let autoCountForDoc = 0;
-    let updated = [item, ...list].filter((s) => {
-      if (s.docId === item.docId && s.kind === 'auto') {
-        autoCountForDoc++;
-        return autoCountForDoc <= MAX_AUTO_PER_DOC;
+    const candidates = [item, ...list];
+    const { kept, removedIds } = pruneSnapshots(candidates);
+    const affectedDocIds = new Set<string>([item.docId]);
+    if (removedIds.length > 0) {
+      const removedSet = new Set(removedIds);
+      for (const s of candidates) {
+        if (removedSet.has(s.id)) affectedDocIds.add(s.docId);
       }
-      return true;
-    });
-
-    // If still above total limit, evict oldest 'auto' snapshots first, then oldest overall
-    while (updated.length > MAX_TOTAL_SNAPSHOTS) {
-      let dropIdx = -1;
-      for (let i = updated.length - 1; i >= 0; i--) {
-        if (updated[i].kind === 'auto') {
-          dropIdx = i;
-          break;
-        }
-      }
-      if (dropIdx === -1) {
-        dropIdx = updated.length - 1;
-      }
-      updated.splice(dropIdx, 1);
     }
 
-    const persistWithQuotaFallback = (items: SnapshotItem[]) => {
-      let candidate = items;
-      for (let attempt = 0; attempt < 6; attempt++) {
-        try {
-          localStorage.setItem(STORAGE_KEYS.SNAPSHOTS, JSON.stringify(candidate));
-          return;
-        } catch (e) {
-          // Drop oldest auto snapshots first on storage quota pressure
-          const next = candidate.slice();
-          let removed = false;
-          for (let i = next.length - 1; i >= 1; i--) {
-            if (next[i].kind === 'auto') {
-              next.splice(i, 1);
-              removed = true;
-              break;
-            }
-          }
-          if (!removed) {
-            if (next.length > 10) {
-              next.length = Math.max(10, Math.floor(next.length * 0.75));
-            } else {
-              console.error('Failed to add snapshot', e);
-              return;
-            }
-          }
-          candidate = next;
-        }
-      }
-    };
+    snapshotCache = kept;
+    reencodeAndSyncDocs(affectedDocIds, kept, removedIds);
+    notifySnapshotListeners();
 
-    persistWithQuotaFallback(updated);
     return item;
   },
 
   deleteSnapshot(id: string): void {
-    const list = this.getSnapshots();
-    const updated = list.filter((s) => s.id !== id);
-    localStorage.setItem(STORAGE_KEYS.SNAPSHOTS, JSON.stringify(updated));
+    const list = ensureSnapshotCacheSync();
+    const target = list.find((s) => s.id === id);
+    if (!target) return;
+    const kept = list.filter((s) => s.id !== id);
+    snapshotCache = kept;
+    reencodeAndSyncDocs([target.docId], kept, [id]);
+    notifySnapshotListeners();
   },
 
-  getStorageUsage(): { usedKb: number; percent: number } {
-    let total = 0;
-    for (const key in localStorage) {
-      if (Object.prototype.hasOwnProperty.call(localStorage, key)) {
-        total += (localStorage[key].length + key.length) * 2;
+  deleteSnapshotsForDocs(docIds: string[]): number {
+    if (docIds.length === 0) return 0;
+    const docSet = new Set(docIds);
+    const list = ensureSnapshotCacheSync();
+    const removedIds: string[] = [];
+    const kept: SnapshotItem[] = [];
+    for (const s of list) {
+      if (docSet.has(s.docId)) removedIds.push(s.id);
+      else kept.push(s);
+    }
+    if (removedIds.length === 0) return 0;
+    snapshotCache = kept;
+    for (const id of removedIds) {
+      snapshotRecordMap.delete(id);
+    }
+    void idbDeleteSnapshotIds(removedIds);
+    notifySnapshotListeners();
+    return removedIds.length;
+  },
+
+  clearAutoSnapshots(): number {
+    const list = ensureSnapshotCacheSync();
+    const autoIds: string[] = [];
+    const affectedDocIds = new Set<string>();
+    const kept: SnapshotItem[] = [];
+    for (const s of list) {
+      if (s.kind === 'auto') {
+        autoIds.push(s.id);
+        affectedDocIds.add(s.docId);
+      } else {
+        kept.push(s);
       }
     }
+    if (autoIds.length === 0) return 0;
+    snapshotCache = kept;
+    reencodeAndSyncDocs(affectedDocIds, kept, autoIds);
+    notifySnapshotListeners();
+    return autoIds.length;
+  },
+
+  getStorageUsage(): StorageUsageBreakdown {
+    let total = 0;
+    let docsBytes = 0;
+    for (const key in localStorage) {
+      if (Object.prototype.hasOwnProperty.call(localStorage, key)) {
+        const bytes = (localStorage[key].length + key.length) * 2;
+        total += bytes;
+        if (key === STORAGE_KEYS.DOCS) docsBytes += bytes;
+      }
+    }
+
+    const snaps = ensureSnapshotCacheSync();
+    let snapBytes = 0;
+    let snapLogicalBytes = 0;
+    let autoSnapshotsCount = 0;
+    for (const s of snaps) {
+      const fullBytes = estimateFullRecordBytes(s.title, s.note, s.content);
+      snapLogicalBytes += fullBytes;
+      snapBytes += s.storedBytes ?? fullBytes;
+      if (s.kind === 'auto') autoSnapshotsCount++;
+    }
+
     const usedKb = Math.round((total / 1024) * 10) / 10;
-    const maxKb = 5120; // 5MB standard localStorage
+    const docsKb = Math.round((docsBytes / 1024) * 10) / 10;
+    const snapshotsKb = Math.round((snapBytes / 1024) * 10) / 10;
+    const snapshotsLogicalKb = Math.round((snapLogicalBytes / 1024) * 10) / 10;
+    const maxKb = 5120; // ~5MB browser localStorage origin limit
     const percent = Math.min(100, Math.round((usedKb / maxKb) * 100));
-    return { usedKb, percent };
+    return {
+      usedKb,
+      percent,
+      docsKb,
+      snapshotsKb,
+      snapshotsLogicalKb,
+      snapshotsCount: snaps.length,
+      autoSnapshotsCount,
+    };
+  },
+
+  async getBrowserStorageEstimate(): Promise<{ usageMb: number; quotaMb: number } | null> {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.storage?.estimate) {
+        return null;
+      }
+      const est = await navigator.storage.estimate();
+      if (typeof est.usage !== 'number' || typeof est.quota !== 'number') return null;
+      return {
+        usageMb: Math.round((est.usage / (1024 * 1024)) * 10) / 10,
+        quotaMb: Math.round(est.quota / (1024 * 1024)),
+      };
+    } catch {
+      return null;
+    }
   },
 
   resetAllData(): void {
     localStorage.clear();
+    snapshotRecordMap.clear();
+    snapshotCache = [];
+    snapshotHydrated = true;
+    void idbClearAllSnapshots();
+    notifySnapshotListeners();
     this.saveDocs(DEFAULT_DOCUMENTS);
     this.saveFolders(DEFAULT_FOLDERS);
     this.saveSettings(DEFAULT_SETTINGS);
     this.saveActiveDocId('doc-welcome');
-  }
+  },
 };

@@ -41,11 +41,44 @@ function getAdaptivePreviewDelay(markdownLength: number): number {
   return 450;
 }
 
-const CROSS_BLOCK_SYNTAX_RE = /\[\^|^[ \t]{0,3}\[[^\]]+\]:|^[ \t]*\[toc\][ \t]*$/im;
+const FOOTNOTE_OR_LINK_DEF_RE = /^[ \t]{0,3}\[\^?[^\]]+\]:|^[ \t]*\[toc\][ \t]*$/i;
 
 function canUseBlockIncremental(markdown: string): boolean {
-  return !CROSS_BLOCK_SYNTAX_RE.test(markdown);
+  const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (inFence) {
+      const closeRe = new RegExp(`^[ ]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
+      if (closeRe.test(line)) {
+        inFence = false;
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const fenceOpen = line.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceOpen) {
+      const marker = fenceOpen[1];
+      const info = fenceOpen[2] || '';
+      if (!(marker[0] === '`' && info.includes('`'))) {
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        continue;
+      }
+    }
+    if (FOOTNOTE_OR_LINK_DEF_RE.test(line)) {
+      return false;
+    }
+  }
+  return true;
 }
+
+const LIST_ITEM_RE = /^[ ]{0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+/;
 
 /**
  * Splits Markdown into independent top-level blocks outside fenced code blocks,
@@ -108,7 +141,11 @@ function splitMarkdownBlocks(markdown: string): string[] {
       const prevNonBlank = [...buf].reverse().find((l) => l.trim() !== '') || '';
       const continuesBlockquote =
         /^[ ]{0,3}>/.test(trimmed) && /^[ ]{0,3}>/.test(prevNonBlank.trim());
-      if (!isIndentedContinuation && !continuesBlockquote) {
+      const continuesLooseList =
+        LIST_ITEM_RE.test(line) &&
+        buf.some((l) => LIST_ITEM_RE.test(l) || /^(?:[ ]{2,}|\t)/.test(l)) &&
+        LIST_ITEM_RE.test(buf[0] || '');
+      if (!isIndentedContinuation && !continuesBlockquote && !continuesLooseList) {
         flush();
       } else {
         sawBlankLine = false;
@@ -651,8 +688,13 @@ export function patchVditorPreviewPerformance(vditorInstance: any, onPreviewUpda
       }
     }
 
-    const suffixAnchor: Node | null =
-      prevEnd < prevLen ? prevEntries[prevEnd].nodes[0] || null : null;
+    let suffixAnchor: Node | null = null;
+    for (let i = prevEnd; i < prevLen; i++) {
+      if (prevEntries[i].nodes[0]) {
+        suffixAnchor = prevEntries[i].nodes[0];
+        break;
+      }
+    }
 
     for (const entry of middleEntries) {
       for (const n of entry.nodes) {
@@ -809,8 +851,13 @@ export function patchVditorPreviewPerformance(vditorInstance: any, onPreviewUpda
       }
     }
 
-    const suffixAnchor: Node | null =
-      prevEnd < prevLen ? prevEntries[prevEnd].nodes[0] || null : null;
+    let suffixAnchor: Node | null = null;
+    for (let i = prevEnd; i < prevLen; i++) {
+      if (prevEntries[i].nodes[0]) {
+        suffixAnchor = prevEntries[i].nodes[0];
+        break;
+      }
+    }
 
     for (const entry of middleEntries) {
       for (const n of entry.nodes) {
@@ -832,15 +879,44 @@ export function patchVditorPreviewPerformance(vditorInstance: any, onPreviewUpda
     onPreviewUpdated?.();
   };
 
-  // Seed block baseline right on attach so even the VERY FIRST keystroke is incremental!
+  // Non-destructive baseline seeding: never wipe/re-render existing DOM on attach.
   try {
     const initialMd = typeof vditorInstance.getValue === 'function' ? vditorInstance.getValue() : '';
-    if (initialMd && preview.previewElement?.childNodes?.length > 0) {
+    const previewEl = preview.previewElement as HTMLElement | undefined;
+    if (initialMd && previewEl && previewEl.childNodes.length > 0) {
       lastMarkdown = initialMd;
       if (canUseBlockIncremental(initialMd)) {
-        applyMdBlockIncremental(initialMd, Date.now());
+        const initialBlocks = splitMarkdownBlocks(initialMd);
+        const grouped: PreviewBlockEntry[] = [];
+        const children = Array.from(previewEl.childNodes);
+        for (let i = 0; i < children.length; i++) {
+          const node = children[i];
+          // Skip pure formatting whitespace text nodes between block elements
+          if (node.nodeType === Node.TEXT_NODE && !(node.nodeValue || '').trim()) {
+            continue;
+          }
+          const nodes: Node[] = [node];
+          if (
+            node instanceof HTMLElement &&
+            node.tagName === 'PRE' &&
+            children[i + 1] instanceof HTMLElement &&
+            (children[i + 1] as HTMLElement).classList.contains('tikz-sv-preview')
+          ) {
+            nodes.push(children[i + 1]);
+            i++;
+          }
+          grouped.push({ key: '', nodes });
+        }
+        if (grouped.length === initialBlocks.length) {
+          for (let i = 0; i < grouped.length; i++) {
+            grouped[i].key = initialBlocks[i];
+          }
+          prevMdBlocks = initialBlocks;
+          prevEntries = grouped;
+          blockIncrementalActive = true;
+        }
       } else {
-        seedEntriesFromExisting(preview.previewElement);
+        seedEntriesFromExisting(previewEl);
       }
     }
   } catch {

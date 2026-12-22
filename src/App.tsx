@@ -117,6 +117,12 @@ export default function App() {
   // Refs
   const editorRef = useRef<VditorEditorRef | null>(null);
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoHistoryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingAutoHistoryRef = useRef<{
+    docId: string;
+    title: string;
+    content: string;
+  } | null>(null);
   const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastAutoHistoryAtRef = useRef<Map<string, number>>(new Map());
   const lastAutoHistoryContentRef = useRef<Map<string, string>>(new Map());
@@ -133,6 +139,15 @@ export default function App() {
   githubSyncingRef.current = githubSyncing;
   const activeDocIdRef = useRef<string>(activeDocId);
   activeDocIdRef.current = activeDocId;
+
+  // Hydrate snapshots from IndexedDB and migrate any legacy localStorage snapshots out of the 5MB quota
+  useEffect(() => {
+    const unsubscribe = StorageService.subscribeSnapshots((items) => {
+      setSnapshots(items);
+    });
+    void StorageService.hydrateSnapshots();
+    return unsubscribe;
+  }, []);
 
   const handleUpdateSyncPrefs = useCallback((partial: Partial<GitSyncPreferences>) => {
     const next = saveGitSyncPrefs(partial);
@@ -194,13 +209,77 @@ export default function App() {
     void refreshGitHubAuth();
   }, [refreshGitHubAuth]);
 
-  // Sync activeDocId to storage & clear stale Agent peek banner when switching docs
+  // Ensure baseline & cooldown seed once IndexedDB snapshots finish hydrating
+  const ensureAutoHistoryBaseline = useCallback(
+    (docId: string, title: string, prevContent: string, now: number): boolean => {
+      if (!StorageService.isSnapshotsHydrated()) return false;
+      const existingDocSnaps = StorageService.getSnapshots(docId);
+      if (existingDocSnaps.length === 0) {
+        StorageService.addSnapshot({
+          docId,
+          title,
+          content: prevContent,
+          kind: 'backup',
+          note: '修改前自动基线',
+        });
+        lastAutoHistoryContentRef.current.set(docId, prevContent);
+        lastAutoHistoryAtRef.current.set(docId, now);
+        return true;
+      }
+      if (!lastAutoHistoryAtRef.current.has(docId)) {
+        const latest = existingDocSnaps[0];
+        if (latest) {
+          lastAutoHistoryAtRef.current.set(docId, latest.timestamp);
+          lastAutoHistoryContentRef.current.set(docId, latest.content);
+        }
+      }
+      return false;
+    },
+    []
+  );
+
+  // Flush any queued automatic local history snapshot immediately (strict byte-exact)
+  const flushPendingAutoHistory = useCallback(() => {
+    if (autoHistoryTimeoutRef.current) {
+      clearTimeout(autoHistoryTimeoutRef.current);
+      autoHistoryTimeoutRef.current = null;
+    }
+    const pending = pendingAutoHistoryRef.current;
+    pendingAutoHistoryRef.current = null;
+    if (!pending || !StorageService.isSnapshotsHydrated()) return;
+
+    const existingDocSnaps = StorageService.getSnapshots(pending.docId);
+    if (!lastAutoHistoryAtRef.current.has(pending.docId) && existingDocSnaps[0]) {
+      lastAutoHistoryAtRef.current.set(pending.docId, existingDocSnaps[0].timestamp);
+      lastAutoHistoryContentRef.current.set(pending.docId, existingDocSnaps[0].content);
+    }
+
+    const lastSavedText = lastAutoHistoryContentRef.current.get(pending.docId);
+    if (lastSavedText === undefined || pending.content !== lastSavedText) {
+      const now = Date.now();
+      StorageService.addSnapshot({
+        docId: pending.docId,
+        title: pending.title,
+        content: pending.content,
+        kind: 'auto',
+        note: '自动修改历史',
+      });
+      lastAutoHistoryAtRef.current.set(pending.docId, now);
+      lastAutoHistoryContentRef.current.set(pending.docId, pending.content);
+      setSnapshots(StorageService.getSnapshots());
+    }
+  }, []);
+
+  // Sync activeDocId to storage, clear stale Agent peek banner, and flush pending history on switch
   useEffect(() => {
     if (activeDocId) {
       StorageService.saveActiveDocId(activeDocId);
     }
     setAgentPeekState(null);
-  }, [activeDocId]);
+    return () => {
+      flushPendingAutoHistory();
+    };
+  }, [activeDocId, flushPendingAutoHistory]);
 
   // Execute queued cross-doc heading scroll after Vditor mounts the new doc
   useEffect(() => {
@@ -289,51 +368,64 @@ export default function App() {
           return updated;
         });
 
-        // VSCode-style automatic local modification history (never commits to Git)
-        if (prevDoc && newContent !== prevContent) {
-          let didAddSnapshot = false;
-          const existingDocSnaps = StorageService.getSnapshots(targetDocId);
-          if (existingDocSnaps.length === 0) {
-            StorageService.addSnapshot({
-              docId: targetDocId,
-              title: prevDoc.title,
-              content: prevContent,
-              kind: 'backup',
-              note: '修改前自动基线',
-            });
-            lastAutoHistoryContentRef.current.set(targetDocId, prevContent);
-            lastAutoHistoryAtRef.current.set(targetDocId, now - 30_000);
-            didAddSnapshot = true;
+        // Automatic local modification history (never commits to Git):
+        // idle debounce (15s) + max continuous editing interval (2m), guarded on hydration.
+        if (prevDoc && newContent !== prevContent && StorageService.isSnapshotsHydrated()) {
+          const didCreateBaseline = ensureAutoHistoryBaseline(
+            targetDocId,
+            prevDoc.title,
+            prevContent,
+            now
+          );
+          if (didCreateBaseline) {
+            setSnapshots(StorageService.getSnapshots());
           }
 
-          const lastAt = lastAutoHistoryAtRef.current.get(targetDocId) || 0;
           const lastSavedText = lastAutoHistoryContentRef.current.get(targetDocId);
-          const MIN_AUTO_HISTORY_INTERVAL_MS = 30_000;
-          if (
-            now - lastAt >= MIN_AUTO_HISTORY_INTERVAL_MS &&
-            (lastSavedText === undefined || newContent !== lastSavedText)
-          ) {
-            StorageService.addSnapshot({
+          if (lastSavedText !== undefined && newContent === lastSavedText) {
+            // Reverted to last recorded state; cancel any pending auto-history timer
+            if (autoHistoryTimeoutRef.current) {
+              clearTimeout(autoHistoryTimeoutRef.current);
+              autoHistoryTimeoutRef.current = null;
+            }
+            if (pendingAutoHistoryRef.current?.docId === targetDocId) {
+              pendingAutoHistoryRef.current = null;
+            }
+          } else {
+            // If another doc had a pending entry, flush it before overwriting the slot
+            if (
+              pendingAutoHistoryRef.current &&
+              pendingAutoHistoryRef.current.docId !== targetDocId
+            ) {
+              flushPendingAutoHistory();
+            }
+            pendingAutoHistoryRef.current = {
               docId: targetDocId,
               title: prevDoc.title,
               content: newContent,
-              kind: 'auto',
-              note: '自动修改历史',
-            });
-            lastAutoHistoryAtRef.current.set(targetDocId, now);
-            lastAutoHistoryContentRef.current.set(targetDocId, newContent);
-            didAddSnapshot = true;
-          }
+            };
 
-          if (didAddSnapshot) {
-            setSnapshots(StorageService.getSnapshots());
+            const lastAt = lastAutoHistoryAtRef.current.get(targetDocId) || 0;
+            const AUTO_HISTORY_IDLE_MS = 15_000;
+            const AUTO_HISTORY_MAX_INTERVAL_MS = 120_000;
+
+            if (now - lastAt >= AUTO_HISTORY_MAX_INTERVAL_MS) {
+              flushPendingAutoHistory();
+            } else {
+              if (autoHistoryTimeoutRef.current) {
+                clearTimeout(autoHistoryTimeoutRef.current);
+              }
+              autoHistoryTimeoutRef.current = setTimeout(() => {
+                flushPendingAutoHistory();
+              }, AUTO_HISTORY_IDLE_MS);
+            }
           }
         }
 
         setIsSaving(false);
-      }, (settings.autoSaveInterval || 0.8) * 1000);
+      }, Math.max(0.5, settings.autoSaveInterval || 2) * 1000);
     },
-    [currentDoc?.id, settings.autoSaveInterval]
+    [currentDoc?.id, settings.autoSaveInterval, ensureAutoHistoryBaseline, flushPendingAutoHistory]
   );
 
   // Update title
@@ -601,6 +693,19 @@ export default function App() {
     latestDocsRef.current = updated;
     setDocs(updated);
     StorageService.saveDocs(updated);
+
+    // Clean up orphan local history snapshots & cooldown state for the deleted doc
+    if (pendingAutoHistoryRef.current?.docId === id) {
+      pendingAutoHistoryRef.current = null;
+      if (autoHistoryTimeoutRef.current) {
+        clearTimeout(autoHistoryTimeoutRef.current);
+        autoHistoryTimeoutRef.current = null;
+      }
+    }
+    lastAutoHistoryAtRef.current.delete(id);
+    lastAutoHistoryContentRef.current.delete(id);
+    StorageService.deleteSnapshotsForDocs([id]);
+    setSnapshots(StorageService.getSnapshots());
   };
 
   // Empty all trashed docs (preserving remote-delete tombstones for synced ones)
@@ -627,10 +732,30 @@ export default function App() {
     if (tombstoneAdded > 0) {
       setPendingDeletesVersion((v) => v + 1);
     }
+    const trashedIds = trashed.map((d) => d.id);
+    const trashedIdSet = new Set(trashedIds);
     const updated = latestDocsRef.current.filter((d) => !d.trashed);
     latestDocsRef.current = updated;
     setDocs(updated);
     StorageService.saveDocs(updated);
+
+    if (
+      pendingAutoHistoryRef.current &&
+      trashedIdSet.has(pendingAutoHistoryRef.current.docId)
+    ) {
+      pendingAutoHistoryRef.current = null;
+      if (autoHistoryTimeoutRef.current) {
+        clearTimeout(autoHistoryTimeoutRef.current);
+        autoHistoryTimeoutRef.current = null;
+      }
+    }
+    for (const tid of trashedIds) {
+      lastAutoHistoryAtRef.current.delete(tid);
+      lastAutoHistoryContentRef.current.delete(tid);
+    }
+    StorageService.deleteSnapshotsForDocs(trashedIds);
+    setSnapshots(StorageService.getSnapshots());
+
     showImportToast(
       'success',
       tombstoneAdded > 0
@@ -732,20 +857,55 @@ export default function App() {
     setIsSaving(false);
     const activeId = activeDocId;
     const editorVal = editorRef.current?.getValue();
+    let resultDocs = latestDocsRef.current;
     if (typeof editorVal === 'string' && activeId) {
       const currentTarget = latestDocsRef.current.find((d) => d.id === activeId);
       if (currentTarget && currentTarget.content !== editorVal) {
+        const now = Date.now();
+        if (StorageService.isSnapshotsHydrated()) {
+          ensureAutoHistoryBaseline(activeId, currentTarget.title, currentTarget.content, now);
+          if (
+            pendingAutoHistoryRef.current &&
+            pendingAutoHistoryRef.current.docId !== activeId
+          ) {
+            flushPendingAutoHistory();
+          }
+          pendingAutoHistoryRef.current = {
+            docId: activeId,
+            title: currentTarget.title,
+            content: editorVal,
+          };
+        }
         const nextDocs = latestDocsRef.current.map((d) =>
-          d.id === activeId ? { ...d, content: editorVal, updatedAt: Date.now() } : d
+          d.id === activeId ? { ...d, content: editorVal, updatedAt: now } : d
         );
         latestDocsRef.current = nextDocs;
         StorageService.saveDocs(nextDocs);
         setDocs(nextDocs);
-        return nextDocs;
+        resultDocs = nextDocs;
       }
     }
-    return latestDocsRef.current;
-  }, [activeDocId]);
+    flushPendingAutoHistory();
+    return resultDocs;
+  }, [activeDocId, ensureAutoHistoryBaseline, flushPendingAutoHistory]);
+
+  // Flush pending debounced edits whenever the tab closes or becomes hidden (mobile/desktop safe)
+  useEffect(() => {
+    const handleFlush = () => {
+      flushActiveEditorContent();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushActiveEditorContent();
+      }
+    };
+    window.addEventListener('beforeunload', handleFlush);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('beforeunload', handleFlush);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [flushActiveEditorContent]);
 
   const applyCommittedDocsToState = useCallback(
     (committed: Array<{ docId: string; githubSync: GitHubSyncMeta }>) => {
@@ -2525,6 +2685,16 @@ export default function App() {
           snapshots={snapshots.filter((s) => s.docId === currentDoc?.id)}
           onQuickSaveSnapshot={handleQuickSaveSnapshot}
           onOpenHistoryViewer={(target) => setHistoryViewerTarget(target)}
+          onClearAutoSnapshots={() => {
+            const removed = StorageService.clearAutoSnapshots();
+            setSnapshots(StorageService.getSnapshots());
+            showImportToast(
+              'success',
+              removed > 0
+                ? `已清理 ${removed} 条自动历史（手动快照与备份已保留）`
+                : '当前没有可清理的自动历史'
+            );
+          }}
         />
       </div>
 
