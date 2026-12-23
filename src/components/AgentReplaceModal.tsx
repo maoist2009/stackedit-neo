@@ -123,7 +123,8 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
 
     if (docId) {
       try {
-        setCommandsText(localStorage.getItem(`stackedit_agent_cmds_${docId}`) || '');
+        const saved = localStorage.getItem(`stackedit_agent_cmds_${docId}`) || '';
+        setCommandsText(saved);
       } catch {
         setCommandsText('');
       }
@@ -132,11 +133,15 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
     }
   }, [currentDoc?.id, onExecutionSummaryChange]);
 
-  // Persist draft commands per doc
+  // Persist draft commands per doc (remove empty key so localStorage never accumulates blank entries)
   useEffect(() => {
     if (!storageKey) return;
     try {
-      localStorage.setItem(storageKey, commandsText);
+      if (commandsText === '') {
+        localStorage.removeItem(storageKey);
+      } else {
+        localStorage.setItem(storageKey, commandsText);
+      }
     } catch {
       // ignore storage quota errors
     }

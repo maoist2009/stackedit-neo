@@ -166,7 +166,13 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
       return {
         usedKb: 0,
         percent: 0,
+        localDocsKb: 0,
+        largestLocalKey: '',
+        largestLocalKb: 0,
         docsKb: 0,
+        docsLogicalKb: 0,
+        docsCount: 0,
+        docsInIdb: true,
         snapshotsKb: 0,
         snapshotsLogicalKb: 0,
         snapshotsCount: 0,
@@ -174,7 +180,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
       };
     }
     return StorageService.getStorageUsage();
-  }, [isOpen, topTab, subPanel, docs.length, snapshots.length]);
+  }, [isOpen, topTab, subPanel, docs, snapshots]);
 
   const linkedMeta = currentDoc?.githubSync || null;
   const historyKey = linkedMeta
@@ -1211,7 +1217,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between text-xs">
                   <span className="text-slate-400 theme-light:text-slate-600">
-                    localStorage（文档与设置）
+                    localStorage（设置与偏好）
                   </span>
                   <span className="font-medium tabular-nums text-slate-200 theme-light:text-slate-800">
                     {storageUsage.usedKb} KB / 5 MB
@@ -1225,12 +1231,20 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
                     style={{ width: `${storageUsage.percent}%` }}
                   />
                 </div>
-                <div className="flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
-                  <span>其中文档数据</span>
-                  <span>{storageUsage.docsKb} KB</span>
-                </div>
+                {storageUsage.largestLocalKey && (
+                  <div className="flex items-center justify-between text-[11px] text-slate-500 tabular-nums gap-2">
+                    <span className="truncate" title={storageUsage.largestLocalKey}>
+                      最大项：{storageUsage.largestLocalKey}
+                    </span>
+                    <span className="shrink-0">{storageUsage.largestLocalKb} KB</span>
+                  </div>
+                )}
                 <p className="text-[11px] text-slate-500 leading-relaxed">
-                  浏览器限制单域 localStorage 约 5 MB；已对与远端一致的文档自动去重。
+                  {storageUsage.docsInIdb
+                    ? '文档正文与历史快照已全部迁移至 IndexedDB，不再占用 5 MB localStorage 配额。'
+                    : storageUsage.localDocsKb > 0
+                      ? '检测到旧版文档仍在 localStorage，迁移完成后会自动清理释放空间。'
+                      : '当前浏览器不支持或阻止了 IndexedDB，暂回退至 localStorage。'}
                 </p>
               </div>
 
@@ -1239,18 +1253,30 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs">
                   <span className="text-slate-400 theme-light:text-slate-600">
-                    IndexedDB（历史与缓存）
+                    IndexedDB（文档、历史与缓存）
                   </span>
                   <span className="font-medium tabular-nums text-slate-200 theme-light:text-slate-800">
-                    {storageUsage.snapshotsLogicalKb > storageUsage.snapshotsKb
-                      ? `${storageUsage.snapshotsKb} KB（原始 ${storageUsage.snapshotsLogicalKb} KB）`
-                      : `${storageUsage.snapshotsKb} KB`}
+                    {Math.round((storageUsage.docsKb + storageUsage.snapshotsKb) * 10) / 10} KB
                   </span>
                 </div>
                 <div className="text-[11px] text-slate-500 space-y-1 tabular-nums leading-relaxed">
-                  <div>
-                    本地快照：{storageUsage.snapshotsCount} 条（自动历史{' '}
-                    {storageUsage.autoSnapshotsCount} 条）
+                  <div className="flex items-center justify-between">
+                    <span>文档正文（{storageUsage.docsCount} 篇）</span>
+                    <span>
+                      {storageUsage.docsLogicalKb > storageUsage.docsKb
+                        ? `${storageUsage.docsKb} KB（去重前 ${storageUsage.docsLogicalKb} KB）`
+                        : `${storageUsage.docsKb} KB`}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span>
+                      本地快照（{storageUsage.snapshotsCount} 条，自动 {storageUsage.autoSnapshotsCount}）
+                    </span>
+                    <span>
+                      {storageUsage.snapshotsLogicalKb > storageUsage.snapshotsKb
+                        ? `${storageUsage.snapshotsKb} KB（原始 ${storageUsage.snapshotsLogicalKb} KB）`
+                        : `${storageUsage.snapshotsKb} KB`}
+                    </span>
                   </div>
                   {quotaEstimate && (
                     <div>

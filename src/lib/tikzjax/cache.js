@@ -2,10 +2,47 @@ const DB_NAME = 'vitepress-tikzjax-cache';
 const DB_VERSION = 1;
 const STORE_NAME = 'svgs';
 const MAX_ENTRIES = 1000;
+const MAX_CACHE_BYTES = 48 * 1024 * 1024; // 48 MB IndexedDB budget
+const MAX_MEMORY_ENTRIES = 120;
+const MAX_MEMORY_BYTES = 12 * 1024 * 1024; // 12 MB in-memory LRU budget
 const CACHE_SCHEMA_VERSION = 'v2';
 const memoryCache = new Map();
+let memoryCacheBytes = 0;
 let preloadPromise = null;
 let dbPromise = null;
+
+function estimateSvgBytes(svg) {
+    return (typeof svg === 'string' ? svg.length : 0) * 2 + 64;
+}
+
+function setMemoryEntry(key, svg) {
+    const prev = memoryCache.get(key);
+    if (prev !== undefined) {
+        memoryCacheBytes -= estimateSvgBytes(prev);
+        memoryCache.delete(key);
+    }
+    const nextBytes = estimateSvgBytes(svg);
+    memoryCache.set(key, svg);
+    memoryCacheBytes += nextBytes;
+    while (memoryCache.size > MAX_MEMORY_ENTRIES || (memoryCacheBytes > MAX_MEMORY_BYTES && memoryCache.size > 1)) {
+        const oldestKey = memoryCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldestVal = memoryCache.get(oldestKey);
+        memoryCache.delete(oldestKey);
+        memoryCacheBytes -= estimateSvgBytes(oldestVal);
+    }
+    if (memoryCacheBytes < 0) memoryCacheBytes = 0;
+}
+
+function deleteMemoryEntry(key) {
+    const prev = memoryCache.get(key);
+    if (prev !== undefined) {
+        memoryCacheBytes -= estimateSvgBytes(prev);
+        if (memoryCacheBytes < 0) memoryCacheBytes = 0;
+        memoryCache.delete(key);
+    }
+}
+
 function openCacheDb() {
     if (typeof window === 'undefined' || !('indexedDB' in window)) {
         return Promise.resolve(null);
@@ -22,7 +59,14 @@ function openCacheDb() {
                     store.createIndex('updatedAt', 'updatedAt', { unique: false });
                 }
             };
-            request.onsuccess = () => resolve(request.result);
+            request.onsuccess = () => {
+                const db = request.result;
+                db.onversionchange = () => {
+                    db.close();
+                    dbPromise = null;
+                };
+                resolve(db);
+            };
             request.onerror = () => resolve(null);
             request.onblocked = () => resolve(null);
         }
@@ -45,11 +89,17 @@ export function hashString(input) {
     return `${CACHE_SCHEMA_VERSION}_${(h2 >>> 0).toString(36)}${(h1 >>> 0).toString(36)}`;
 }
 export function getMemoryCachedSvg(key) {
-    return memoryCache.get(key) ?? null;
+    const val = memoryCache.get(key);
+    if (val === undefined) return null;
+    // Refresh LRU order on read
+    memoryCache.delete(key);
+    memoryCache.set(key, val);
+    return val;
 }
-export function preloadTikzMemoryCache(limit = 300) {
+export function preloadTikzMemoryCache(limit = MAX_MEMORY_ENTRIES) {
     if (preloadPromise)
         return preloadPromise;
+    const cap = Math.min(limit, MAX_MEMORY_ENTRIES);
     preloadPromise = (async () => {
         const db = await openCacheDb();
         if (!db)
@@ -60,18 +110,23 @@ export function preloadTikzMemoryCache(limit = 300) {
                 const store = tx.objectStore(STORE_NAME);
                 const index = store.index('updatedAt');
                 let count = 0;
+                const loaded = [];
                 const req = index.openCursor(null, 'prev');
                 req.onsuccess = () => {
                     const cursor = req.result;
-                    if (cursor && count < limit) {
+                    if (cursor && count < cap) {
                         const rec = cursor.value;
                         if (rec?.key && rec?.svg && !memoryCache.has(rec.key)) {
-                            memoryCache.set(rec.key, rec.svg);
+                            loaded.push(rec);
                         }
                         count++;
                         cursor.continue();
                     }
                     else {
+                        // Insert oldest-first so newest entries stay hottest in LRU map
+                        for (let i = loaded.length - 1; i >= 0; i--) {
+                            setMemoryEntry(loaded[i].key, loaded[i].svg);
+                        }
                         resolve();
                     }
                 };
@@ -85,7 +140,7 @@ export function preloadTikzMemoryCache(limit = 300) {
     return preloadPromise;
 }
 export async function getCachedSvg(key) {
-    const mem = memoryCache.get(key);
+    const mem = getMemoryCachedSvg(key);
     if (mem)
         return mem;
     const db = await openCacheDb();
@@ -99,7 +154,7 @@ export async function getCachedSvg(key) {
             req.onsuccess = () => {
                 const record = req.result;
                 if (record?.svg) {
-                    memoryCache.set(key, record.svg);
+                    setMemoryEntry(key, record.svg);
                     resolve(record.svg);
                 }
                 else {
@@ -114,34 +169,45 @@ export async function getCachedSvg(key) {
     });
 }
 export async function setCachedSvg(key, svg) {
-    memoryCache.set(key, svg);
+    setMemoryEntry(key, svg);
     const db = await openCacheDb();
     if (!db)
         return;
+    const bytes = estimateSvgBytes(svg);
     try {
         const tx = db.transaction(STORE_NAME, 'readwrite');
         const store = tx.objectStore(STORE_NAME);
         store.put({
             key,
             svg,
+            bytes,
             updatedAt: Date.now()
         });
-        const countReq = store.count();
-        countReq.onsuccess = () => {
-            const excess = countReq.result - MAX_ENTRIES;
-            if (excess <= 0)
+        // Prune oldest entries whenever total count or byte budget is exceeded
+        const entries = [];
+        let totalBytes = 0;
+        const index = store.index('updatedAt');
+        const cursorReq = index.openCursor();
+        cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (cursor) {
+                const rec = cursor.value;
+                const recBytes = typeof rec?.bytes === 'number' ? rec.bytes : estimateSvgBytes(rec?.svg);
+                totalBytes += recBytes;
+                entries.push({ key: cursor.primaryKey, bytes: recBytes });
+                cursor.continue();
                 return;
-            const index = store.index('updatedAt');
-            let deleted = 0;
-            const cursorReq = index.openCursor();
-            cursorReq.onsuccess = () => {
-                const cursor = cursorReq.result;
-                if (cursor && deleted < excess) {
-                    cursor.delete();
-                    deleted++;
-                    cursor.continue();
+            }
+            let remainingCount = entries.length;
+            let remainingBytes = totalBytes;
+            for (let i = 0; i < entries.length; i++) {
+                if (remainingCount <= MAX_ENTRIES && (remainingBytes <= MAX_CACHE_BYTES || remainingCount <= 1)) {
+                    break;
                 }
-            };
+                store.delete(entries[i].key);
+                remainingCount--;
+                remainingBytes -= entries[i].bytes;
+            }
         };
     }
     catch {
@@ -149,7 +215,7 @@ export async function setCachedSvg(key, svg) {
     }
 }
 export async function deleteCachedSvg(key) {
-    memoryCache.delete(key);
+    deleteMemoryEntry(key);
     const db = await openCacheDb();
     if (!db)
         return;
@@ -167,6 +233,7 @@ export async function deleteCachedSvg(key) {
 }
 export async function clearTikzCache() {
     memoryCache.clear();
+    memoryCacheBytes = 0;
     const db = await openCacheDb();
     if (!db)
         return;

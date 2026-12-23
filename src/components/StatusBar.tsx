@@ -32,9 +32,16 @@ export const StatusBar: React.FC<StatusBarProps> = ({
   );
 
   useEffect(() => {
-    return StorageService.subscribeSnapshots(() => {
+    const unsubSnaps = StorageService.subscribeSnapshots(() => {
       setStorageTick((t) => t + 1);
     });
+    const unsubDocs = StorageService.subscribeDocs(() => {
+      setStorageTick((t) => t + 1);
+    });
+    return () => {
+      unsubSnaps();
+      unsubDocs();
+    };
   }, []);
 
   useEffect(() => {
@@ -93,10 +100,14 @@ export const StatusBar: React.FC<StatusBarProps> = ({
         {/* Local Storage Indicator */}
         <div
           className="hidden lg:flex items-center gap-1 text-slate-400 hover:text-slate-200 cursor-pointer"
-          title={`localStorage: ${storageUsage.usedKb} KB / 5 MB（历史快照 ${storageUsage.snapshotsKb} KB 已存入 IndexedDB）`}
+          title={`IndexedDB：文档 ${storageUsage.docsKb} KB · 快照 ${storageUsage.snapshotsKb} KB ｜ localStorage：${storageUsage.usedKb} KB / 5 MB`}
         >
           <HardDrive className="w-3 h-3 text-slate-500" />
-          <span>{storageUsage.usedKb} KB</span>
+          <span>
+            {storageUsage.docsInIdb
+              ? `${Math.round((storageUsage.docsKb + storageUsage.snapshotsKb) * 10) / 10} KB`
+              : `${storageUsage.usedKb} KB`}
+          </span>
         </div>
 
         {/* Shortcuts trigger */}

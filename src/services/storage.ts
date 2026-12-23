@@ -1,5 +1,6 @@
 import { DocItem, FolderItem, SnapshotItem, EditorSettings } from '../types';
 import { applyTextDelta, computeTextDelta, estimateDeltaBytes, TextDelta } from './textDelta';
+import { clearTikzCache } from '../lib/tikzjax/cache.js';
 
 const STORAGE_KEYS = {
   DOCS: 'stackedit_docs_v3',
@@ -7,7 +8,11 @@ const STORAGE_KEYS = {
   SETTINGS: 'stackedit_settings_v3',
   SNAPSHOTS: 'stackedit_snapshots_v3',
   ACTIVE_DOC_ID: 'stackedit_active_doc_id_v3',
+  PENDING_DRAFT: 'stackedit_pending_draft_v1',
 };
+
+const AGENT_CMDS_PREFIX = 'stackedit_agent_cmds_';
+const MAX_PENDING_DRAFT_BYTES = 512 * 1024; // 512 KB safety cap for transient background draft
 
 export const DEFAULT_SETTINGS: EditorSettings = {
   mode: 'ir', // 'ir' (Instant Rendering) is modern & powerful in Vditor
@@ -264,8 +269,11 @@ const DEFAULT_FOLDERS: FolderItem[] = [
 ];
 
 const SNAPSHOT_DB_NAME = 'stackedit-md-storage';
-const SNAPSHOT_DB_VERSION = 2;
+const SNAPSHOT_DB_VERSION = 3;
 const SNAPSHOT_STORE_NAME = 'snapshots';
+const DOCS_STORE_NAME = 'docs';
+const META_STORE_NAME = 'meta';
+const DOC_ORDER_META_KEY = 'docOrder';
 const KEYFRAME_INTERVAL = 15;
 const DELTA_RATIO_THRESHOLD = 0.4;
 const MAX_AUTO_PER_DOC = 40;
@@ -287,16 +295,57 @@ interface StoredSnapshotRecord {
   storedBytes: number;
 }
 
+let storageEpoch = 0;
+const storageErrorListeners = new Set<(message: string) => void>();
+let lastStorageErrorAt = 0;
+
+function emitStorageError(message: string): void {
+  const now = Date.now();
+  if (now - lastStorageErrorAt < 4000) return;
+  lastStorageErrorAt = now;
+  storageErrorListeners.forEach((cb) => {
+    try {
+      cb(message);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
 let snapshotDbPromise: Promise<IDBDatabase | null> | null = null;
 let snapshotCache: SnapshotItem[] | null = null;
 let snapshotRecordMap = new Map<string, StoredSnapshotRecord>();
 let snapshotHydrated = false;
 let snapshotHydrationPromise: Promise<SnapshotItem[]> | null = null;
+let snapshotsWriteChain: Promise<void> = Promise.resolve();
 const snapshotListeners = new Set<(items: SnapshotItem[]) => void>();
+
+let docsCache: DocItem[] | null = null;
+let docsPersistedRefById = new Map<string, DocItem>();
+let docsPersistedHashMap = new Map<string, string>();
+let docsPersistedBytesMap = new Map<string, number>();
+let docsPersistedOrderJson = '';
+let docsHydrated = false;
+let docsUsingIdb = true;
+let docsEditedBeforeHydration = false;
+let docsHydrationPromise: Promise<DocItem[]> | null = null;
+let docsWriteChain: Promise<void> = Promise.resolve();
+const docsListeners = new Set<(items: DocItem[]) => void>();
 
 function notifySnapshotListeners(): void {
   const copy = snapshotCache ? snapshotCache.slice() : [];
   snapshotListeners.forEach((cb) => {
+    try {
+      cb(copy);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
+function notifyDocsListeners(): void {
+  const copy = docsCache ? docsCache.slice() : [];
+  docsListeners.forEach((cb) => {
     try {
       cb(copy);
     } catch {
@@ -332,8 +381,21 @@ function openSnapshotDb(): Promise<IDBDatabase | null> {
           store.createIndex('docId', 'docId', { unique: false });
           store.createIndex('timestamp', 'timestamp', { unique: false });
         }
+        if (!db.objectStoreNames.contains(DOCS_STORE_NAME)) {
+          db.createObjectStore(DOCS_STORE_NAME, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(META_STORE_NAME)) {
+          db.createObjectStore(META_STORE_NAME, { keyPath: 'key' });
+        }
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => {
+          db.close();
+          snapshotDbPromise = null;
+        };
+        resolve(db);
+      };
       req.onerror = () => resolve(null);
       req.onblocked = () => resolve(null);
     } catch {
@@ -612,42 +674,51 @@ function readLegacySnapshotsFromLocalStorage(): SnapshotItem[] {
   }
 }
 
-async function idbPutRecords(records: StoredSnapshotRecord[]): Promise<boolean> {
-  if (records.length === 0) return true;
+async function idbCommitSnapshotDelta(
+  putRecords: StoredSnapshotRecord[],
+  deleteIds: string[]
+): Promise<boolean> {
+  if (putRecords.length === 0 && deleteIds.length === 0) return true;
   const db = await openSnapshotDb();
   if (!db) return false;
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(SNAPSHOT_STORE_NAME, 'readwrite');
       const store = tx.objectStore(SNAPSHOT_STORE_NAME);
-      for (const rec of records) {
+      for (const rec of putRecords) {
         store.put(rec);
+      }
+      for (const id of deleteIds) {
+        store.delete(id);
       }
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
     } catch {
       resolve(false);
     }
   });
 }
 
-async function idbDeleteSnapshotIds(ids: string[]): Promise<boolean> {
-  if (ids.length === 0) return true;
-  const db = await openSnapshotDb();
-  if (!db) return false;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(SNAPSHOT_STORE_NAME, 'readwrite');
-      const store = tx.objectStore(SNAPSHOT_STORE_NAME);
-      for (const id of ids) {
-        store.delete(id);
-      }
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-    } catch {
-      resolve(false);
+function enqueueSnapshotCommit(
+  putRecords: StoredSnapshotRecord[],
+  deleteIds: string[],
+  expectedEpoch = storageEpoch
+): Promise<boolean> {
+  if (putRecords.length === 0 && deleteIds.length === 0) return Promise.resolve(true);
+  let okResult = true;
+  const job = snapshotsWriteChain.then(async () => {
+    if (expectedEpoch !== storageEpoch) {
+      okResult = false;
+      return;
+    }
+    okResult = await idbCommitSnapshotDelta(putRecords, deleteIds);
+    if (!okResult && expectedEpoch === storageEpoch) {
+      emitStorageError('本地历史快照写入 IndexedDB 失败，请检查浏览器存储空间');
     }
   });
+  snapshotsWriteChain = job.catch(() => {});
+  return job.then(() => okResult);
 }
 
 async function idbClearAllSnapshots(): Promise<void> {
@@ -659,8 +730,58 @@ async function idbClearAllSnapshots(): Promise<void> {
       tx.objectStore(SNAPSHOT_STORE_NAME).clear();
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
+    }
+  });
+}
+
+async function idbClearDocsAndMeta(): Promise<void> {
+  const db = await openSnapshotDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction([DOCS_STORE_NAME, META_STORE_NAME], 'readwrite');
+      tx.objectStore(DOCS_STORE_NAME).clear();
+      tx.objectStore(META_STORE_NAME).delete(DOC_ORDER_META_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+async function idbCommitDocDelta(
+  putRecords: StoredDocItem[],
+  deleteIds: string[],
+  orderIds?: string[]
+): Promise<boolean> {
+  if (putRecords.length === 0 && deleteIds.length === 0 && orderIds === undefined) return true;
+  const db = await openSnapshotDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const stores =
+        orderIds !== undefined ? [DOCS_STORE_NAME, META_STORE_NAME] : [DOCS_STORE_NAME];
+      const tx = db.transaction(stores, 'readwrite');
+      const docStore = tx.objectStore(DOCS_STORE_NAME);
+      for (const rec of putRecords) {
+        docStore.put(rec);
+      }
+      for (const id of deleteIds) {
+        docStore.delete(id);
+      }
+      if (orderIds !== undefined) {
+        tx.objectStore(META_STORE_NAME).put({ key: DOC_ORDER_META_KEY, ids: orderIds });
+      }
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
+    } catch {
+      resolve(false);
     }
   });
 }
@@ -692,19 +813,12 @@ function reencodeAndSyncDocs(
   }
 
   if (dirtyRecords.length === 0 && deletedIds.length === 0) return;
-
-  void (async () => {
-    if (dirtyRecords.length > 0) {
-      await idbPutRecords(dirtyRecords);
-    }
-    if (deletedIds.length > 0) {
-      await idbDeleteSnapshotIds(deletedIds);
-    }
-  })();
+  void enqueueSnapshotCommit(dirtyRecords, deletedIds, storageEpoch);
 }
 
 async function hydrateSnapshotsInternal(): Promise<SnapshotItem[]> {
   if (snapshotHydrationPromise) return snapshotHydrationPromise;
+  const myEpoch = storageEpoch;
   snapshotHydrationPromise = (async () => {
     const legacy = readLegacySnapshotsFromLocalStorage();
     const db = await openSnapshotDb();
@@ -721,6 +835,10 @@ async function hydrateSnapshotsInternal(): Promise<SnapshotItem[]> {
           resolve([]);
         }
       });
+    }
+
+    if (myEpoch !== storageEpoch) {
+      return snapshotCache || [];
     }
 
     const decoded = decodeStoredRecords(rawDbItems);
@@ -788,16 +906,15 @@ async function hydrateSnapshotsInternal(): Promise<SnapshotItem[]> {
     snapshotHydrated = true;
 
     if (db) {
-      let ok = true;
-      if (finalDirty.length > 0) {
-        ok = await idbPutRecords(finalDirty);
+      const ok = await enqueueSnapshotCommit(finalDirty, removedIds, myEpoch);
+      if (myEpoch !== storageEpoch) {
+        return snapshotCache || [];
       }
-      if (removedIds.length > 0) {
-        await idbDeleteSnapshotIds(removedIds);
-      }
-      if (ok && legacy.length > 0) {
+      if (ok) {
         try {
-          localStorage.removeItem(STORAGE_KEYS.SNAPSHOTS);
+          if (localStorage.getItem(STORAGE_KEYS.SNAPSHOTS) !== null) {
+            localStorage.removeItem(STORAGE_KEYS.SNAPSHOTS);
+          }
         } catch {
           // ignore
         }
@@ -827,23 +944,25 @@ type StoredDocItem = Omit<DocItem, 'githubSync'> & {
   githubSync?: StoredGitHubSyncMeta;
 };
 
+function serializeDocCompact(doc: DocItem): StoredDocItem {
+  if (!doc.githubSync) return doc;
+  // Losslessly omit duplicate lastSyncedContent on disk when byte-identical to doc.content
+  if (doc.content === doc.githubSync.lastSyncedContent) {
+    const { lastSyncedContent: _dup, ...restMeta } = doc.githubSync;
+    void _dup;
+    return {
+      ...doc,
+      githubSync: {
+        ...restMeta,
+        __sameAsContent: true,
+      },
+    };
+  }
+  return doc;
+}
+
 function serializeDocsCompact(docs: DocItem[]): StoredDocItem[] {
-  return docs.map((doc) => {
-    if (!doc.githubSync) return doc;
-    // Losslessly omit duplicate lastSyncedContent on disk when byte-identical to doc.content
-    if (doc.content === doc.githubSync.lastSyncedContent) {
-      const { lastSyncedContent: _dup, ...restMeta } = doc.githubSync;
-      void _dup;
-      return {
-        ...doc,
-        githubSync: {
-          ...restMeta,
-          __sameAsContent: true,
-        },
-      };
-    }
-    return doc;
-  });
+  return docs.map(serializeDocCompact);
 }
 
 function deserializeDocsCompact(raw: StoredDocItem[]): DocItem[] {
@@ -864,10 +983,365 @@ function deserializeDocsCompact(raw: StoredDocItem[]): DocItem[] {
   });
 }
 
+function readLegacyDocsFromLocalStorage(): { exists: boolean; items: DocItem[] } {
+  try {
+    const data = localStorage.getItem(STORAGE_KEYS.DOCS);
+    if (data === null) return { exists: false, items: [] };
+    if (!data) return { exists: true, items: [] };
+    const parsed = JSON.parse(data) as StoredDocItem[];
+    return {
+      exists: true,
+      items: Array.isArray(parsed) ? deserializeDocsCompact(parsed) : [],
+    };
+  } catch {
+    return { exists: true, items: [] };
+  }
+}
+
+function orderDocsByIds(items: DocItem[], orderIds: string[]): DocItem[] {
+  if (orderIds.length === 0) return items;
+  const rank = new Map<string, number>();
+  orderIds.forEach((id, idx) => rank.set(id, idx));
+  return items.slice().sort((a, b) => {
+    const ra = rank.has(a.id) ? rank.get(a.id)! : Number.MAX_SAFE_INTEGER;
+    const rb = rank.has(b.id) ? rank.get(b.id)! : Number.MAX_SAFE_INTEGER;
+    if (ra !== rb) return ra - rb;
+    return b.updatedAt - a.updatedAt;
+  });
+}
+
+function hashCompactDoc(compact: StoredDocItem): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  const feed = (str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      h1 ^= code;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= code + i;
+      h2 = Math.imul(h2, 0x85ebca6b);
+    }
+    h1 ^= 0xff;
+    h1 = Math.imul(h1, 0x01000193);
+  };
+  feed(compact.id);
+  feed(compact.title || '');
+  feed(compact.folderId || '');
+  feed(String(compact.createdAt));
+  feed(String(compact.updatedAt));
+  feed(compact.starred ? '1' : '0');
+  feed(compact.trashed ? '1' : '0');
+  feed(compact.content || '');
+  const gs = compact.githubSync;
+  if (gs) {
+    feed(gs.owner || '');
+    feed(gs.repo || '');
+    feed(gs.branch || '');
+    feed(gs.path || '');
+    feed(gs.lastSyncedSha || '');
+    feed(String(gs.lastSyncedAt || 0));
+    feed(gs.provider || '');
+    feed(gs.apiBase || '');
+    feed(gs.htmlUrl || '');
+    feed(gs.customPath ? '1' : '0');
+    feed(gs.__sameAsContent ? 'S' : gs.lastSyncedContent || '');
+  }
+  return `${(compact.content || '').length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
+function estimateCompactDocBytes(compact: StoredDocItem): number {
+  const gs = compact.githubSync;
+  return (
+    (compact.id.length +
+      (compact.title?.length || 0) +
+      (compact.content?.length || 0) +
+      (gs?.lastSyncedContent?.length || 0) +
+      (gs?.path?.length || 0) +
+      (gs?.htmlUrl?.length || 0) +
+      160) *
+    2
+  );
+}
+
+function readPendingSafetyDraft(): { doc: DocItem; savedAt: number } | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.PENDING_DRAFT);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { doc?: StoredDocItem; savedAt?: number };
+    if (!parsed?.doc?.id || typeof parsed.doc.content !== 'string') return null;
+    const [restored] = deserializeDocsCompact([parsed.doc]);
+    return {
+      doc: restored,
+      savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : restored.updatedAt || 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function clearPendingSafetyDraft(docId?: string): void {
+  try {
+    if (!docId) {
+      localStorage.removeItem(STORAGE_KEYS.PENDING_DRAFT);
+      return;
+    }
+    const existing = readPendingSafetyDraft();
+    if (!existing || existing.doc.id === docId) {
+      localStorage.removeItem(STORAGE_KEYS.PENDING_DRAFT);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function enqueueDocsSyncToIdb(
+  nextDocs: DocItem[],
+  forceAll = false,
+  expectedEpoch = storageEpoch
+): Promise<boolean> {
+  const jobDocs = nextDocs.slice();
+  let okResult = true;
+  const job = docsWriteChain.then(async () => {
+    if (expectedEpoch !== storageEpoch) {
+      okResult = false;
+      return;
+    }
+    const putRecords: StoredDocItem[] = [];
+    const stagedRefs: Array<{ doc: DocItem; hash: string; bytes: number }> = [];
+    const nextIds = new Set<string>();
+
+    for (const doc of jobDocs) {
+      nextIds.add(doc.id);
+      if (!forceAll && docsPersistedRefById.get(doc.id) === doc) {
+        continue;
+      }
+      const compact = serializeDocCompact(doc);
+      const hash = hashCompactDoc(compact);
+      if (!forceAll && docsPersistedHashMap.get(doc.id) === hash) {
+        // Content identical; cache reference so future checks stay O(1)
+        docsPersistedRefById.set(doc.id, doc);
+        continue;
+      }
+      putRecords.push(compact);
+      stagedRefs.push({ doc, hash, bytes: estimateCompactDocBytes(compact) });
+    }
+
+    const deleteIds: string[] = [];
+    for (const prevId of docsPersistedHashMap.keys()) {
+      if (!nextIds.has(prevId)) deleteIds.push(prevId);
+    }
+
+    const orderIds = jobDocs.map((d) => d.id);
+    const orderJson = JSON.stringify(orderIds);
+    const shouldWriteOrder = forceAll || orderJson !== docsPersistedOrderJson;
+
+    if (putRecords.length === 0 && deleteIds.length === 0 && !shouldWriteOrder) {
+      okResult = true;
+      return;
+    }
+
+    okResult = await idbCommitDocDelta(
+      putRecords,
+      deleteIds,
+      shouldWriteOrder ? orderIds : undefined
+    );
+
+    if (expectedEpoch !== storageEpoch) {
+      return;
+    }
+
+    // ONLY commit persisted tracking maps AFTER IndexedDB tx.oncomplete succeeds!
+    if (okResult) {
+      for (const item of stagedRefs) {
+        docsPersistedRefById.set(item.doc.id, item.doc);
+        docsPersistedHashMap.set(item.doc.id, item.hash);
+        docsPersistedBytesMap.set(item.doc.id, item.bytes);
+      }
+      for (const delId of deleteIds) {
+        docsPersistedRefById.delete(delId);
+        docsPersistedHashMap.delete(delId);
+        docsPersistedBytesMap.delete(delId);
+      }
+      if (shouldWriteOrder) {
+        docsPersistedOrderJson = orderJson;
+      }
+      // Clear transient close-time safety draft if its doc has now been durably committed
+      const pending = readPendingSafetyDraft();
+      if (pending) {
+        const committed = jobDocs.find((d) => d.id === pending.doc.id);
+        if (!committed || committed.updatedAt >= pending.doc.updatedAt) {
+          clearPendingSafetyDraft();
+        }
+      }
+    } else {
+      emitStorageError('文档写入本地数据库失败，请检查浏览器存储空间并及时备份或同步');
+    }
+  });
+  docsWriteChain = job.catch(() => {});
+  return job.then(() => okResult);
+}
+
+async function hydrateDocsInternal(): Promise<DocItem[]> {
+  if (docsHydrationPromise) return docsHydrationPromise;
+  const myEpoch = storageEpoch;
+  docsHydrationPromise = (async () => {
+    const legacy = readLegacyDocsFromLocalStorage();
+    const pendingDraft = readPendingSafetyDraft();
+    const db = await openSnapshotDb();
+
+    if (myEpoch !== storageEpoch) {
+      return docsCache || [];
+    }
+
+    if (!db) {
+      docsUsingIdb = false;
+      if (docsCache === null) {
+        if (legacy.exists && legacy.items.length > 0) {
+          docsCache = legacy.items;
+        } else {
+          docsCache = DEFAULT_DOCUMENTS;
+          try {
+            localStorage.setItem(
+              STORAGE_KEYS.DOCS,
+              JSON.stringify(serializeDocsCompact(DEFAULT_DOCUMENTS))
+            );
+          } catch {
+            emitStorageError('浏览器不支持 IndexedDB 且 localStorage 写入失败');
+          }
+        }
+      }
+      docsHydrated = true;
+      notifyDocsListeners();
+      return docsCache;
+    }
+
+    const [rawDbDocs, orderMeta] = await Promise.all([
+      new Promise<StoredDocItem[]>((resolve) => {
+        try {
+          const tx = db.transaction(DOCS_STORE_NAME, 'readonly');
+          const req = tx.objectStore(DOCS_STORE_NAME).getAll();
+          req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+          req.onerror = () => resolve([]);
+        } catch {
+          resolve([]);
+        }
+      }),
+      new Promise<string[]>((resolve) => {
+        try {
+          const tx = db.transaction(META_STORE_NAME, 'readonly');
+          const req = tx.objectStore(META_STORE_NAME).get(DOC_ORDER_META_KEY);
+          req.onsuccess = () => {
+            const ids = req.result?.ids;
+            resolve(Array.isArray(ids) ? ids : []);
+          };
+          req.onerror = () => resolve([]);
+        } catch {
+          resolve([]);
+        }
+      }),
+    ]);
+
+    if (myEpoch !== storageEpoch) {
+      return docsCache || [];
+    }
+
+    const dbDocs = orderDocsByIds(deserializeDocsCompact(rawDbDocs), orderMeta);
+
+    let resolvedDocs: DocItem[];
+    let needsFullWrite = false;
+
+    if (docsEditedBeforeHydration && docsCache) {
+      resolvedDocs = docsCache;
+      needsFullWrite = true;
+    } else if (dbDocs.length > 0) {
+      if (legacy.exists && legacy.items.length > 0) {
+        const dbIds = new Set(dbDocs.map((d) => d.id));
+        const missingFromDb = legacy.items.filter((d) => !dbIds.has(d.id));
+        resolvedDocs = missingFromDb.length > 0 ? [...dbDocs, ...missingFromDb] : dbDocs;
+        needsFullWrite = missingFromDb.length > 0;
+      } else {
+        resolvedDocs = dbDocs;
+      }
+    } else if (legacy.exists && legacy.items.length > 0) {
+      resolvedDocs = legacy.items;
+      needsFullWrite = true;
+    } else {
+      resolvedDocs = DEFAULT_DOCUMENTS;
+      needsFullWrite = true;
+    }
+
+    // Recover transient safety draft if page closed before async IDB write finished
+    if (pendingDraft) {
+      const idx = resolvedDocs.findIndex((d) => d.id === pendingDraft.doc.id);
+      if (idx >= 0) {
+        const existing = resolvedDocs[idx];
+        if (
+          pendingDraft.doc.updatedAt > existing.updatedAt ||
+          (pendingDraft.doc.updatedAt === existing.updatedAt &&
+            pendingDraft.doc.content !== existing.content)
+        ) {
+          resolvedDocs = resolvedDocs.slice();
+          resolvedDocs[idx] = pendingDraft.doc;
+          needsFullWrite = true;
+        }
+      } else {
+        resolvedDocs = [pendingDraft.doc, ...resolvedDocs];
+        needsFullWrite = true;
+      }
+    }
+
+    // Seed baseline persisted maps strictly from what actually came out of DB
+    const dbRefMap = new Map<string, DocItem>();
+    const dbHashMap = new Map<string, string>();
+    const dbBytesMap = new Map<string, number>();
+    for (const d of dbDocs) {
+      const compact = serializeDocCompact(d);
+      dbRefMap.set(d.id, d);
+      dbHashMap.set(d.id, hashCompactDoc(compact));
+      dbBytesMap.set(d.id, estimateCompactDocBytes(compact));
+    }
+    docsPersistedRefById = dbRefMap;
+    docsPersistedHashMap = dbHashMap;
+    docsPersistedBytesMap = dbBytesMap;
+    docsPersistedOrderJson = JSON.stringify(dbDocs.map((d) => d.id));
+
+    docsCache = resolvedDocs;
+    docsUsingIdb = true;
+    docsHydrated = true;
+
+    const ok = await enqueueDocsSyncToIdb(resolvedDocs, needsFullWrite, myEpoch);
+    if (myEpoch !== storageEpoch) {
+      return docsCache || [];
+    }
+    if (ok) {
+      if (legacy.exists) {
+        try {
+          localStorage.removeItem(STORAGE_KEYS.DOCS);
+        } catch {
+          // ignore
+        }
+      }
+      if (pendingDraft) {
+        clearPendingSafetyDraft();
+      }
+    }
+
+    notifyDocsListeners();
+    return resolvedDocs;
+  })();
+  return docsHydrationPromise;
+}
+
 export interface StorageUsageBreakdown {
   usedKb: number;
   percent: number;
+  localDocsKb: number;
+  largestLocalKey: string;
+  largestLocalKb: number;
   docsKb: number;
+  docsLogicalKb: number;
+  docsCount: number;
+  docsInIdb: boolean;
   snapshotsKb: number;
   snapshotsLogicalKb: number;
   snapshotsCount: number;
@@ -875,25 +1349,98 @@ export interface StorageUsageBreakdown {
 }
 
 export const StorageService = {
-  getDocs(): DocItem[] {
+  subscribeStorageError(listener: (message: string) => void): () => void {
+    storageErrorListeners.add(listener);
+    return () => {
+      storageErrorListeners.delete(listener);
+    };
+  },
+
+  isDocPersisted(doc: DocItem): boolean {
+    if (!docsUsingIdb) return true;
+    return docsPersistedRefById.get(doc.id) === doc;
+  },
+
+  savePendingDraft(doc: DocItem | null): void {
+    if (!doc) {
+      clearPendingSafetyDraft();
+      return;
+    }
     try {
-      const data = localStorage.getItem(STORAGE_KEYS.DOCS);
-      if (!data) {
-        this.saveDocs(DEFAULT_DOCUMENTS);
-        return DEFAULT_DOCUMENTS;
+      const compact = serializeDocCompact(doc);
+      if (estimateCompactDocBytes(compact) > MAX_PENDING_DRAFT_BYTES) {
+        // Never risk blowing the 5MB localStorage quota with huge base64-heavy drafts
+        return;
       }
-      const parsed = JSON.parse(data) as StoredDocItem[];
-      return Array.isArray(parsed) ? deserializeDocsCompact(parsed) : DEFAULT_DOCUMENTS;
+      const payload = JSON.stringify({ doc: compact, savedAt: Date.now() });
+      if (payload.length * 2 > MAX_PENDING_DRAFT_BYTES) return;
+      localStorage.setItem(STORAGE_KEYS.PENDING_DRAFT, payload);
     } catch {
-      return DEFAULT_DOCUMENTS;
+      // ignore transient fallback errors
     }
   },
 
+  deleteAgentCmdsForDocs(docIds: string[]): void {
+    if (docIds.length === 0) return;
+    for (const id of docIds) {
+      try {
+        localStorage.removeItem(`${AGENT_CMDS_PREFIX}${id}`);
+      } catch {
+        // ignore
+      }
+    }
+  },
+
+  hasLegacyDocs(): boolean {
+    try {
+      return localStorage.getItem(STORAGE_KEYS.DOCS) !== null;
+    } catch {
+      return false;
+    }
+  },
+
+  isDocsHydrated(): boolean {
+    return docsHydrated;
+  },
+
+  subscribeDocs(listener: (items: DocItem[]) => void): () => void {
+    docsListeners.add(listener);
+    return () => {
+      docsListeners.delete(listener);
+    };
+  },
+
+  hydrateDocs(): Promise<DocItem[]> {
+    return hydrateDocsInternal();
+  },
+
+  getDocs(): DocItem[] {
+    if (docsCache !== null) {
+      return docsCache;
+    }
+    const legacy = readLegacyDocsFromLocalStorage();
+    if (legacy.exists && legacy.items.length > 0) {
+      docsCache = legacy.items;
+      return docsCache;
+    }
+    return [];
+  },
+
   saveDocs(docs: DocItem[]): void {
+    docsCache = docs;
+    if (!docsHydrated) {
+      docsEditedBeforeHydration = true;
+      return;
+    }
+    if (docsUsingIdb) {
+      void enqueueDocsSyncToIdb(docs, false, storageEpoch);
+      return;
+    }
     try {
       localStorage.setItem(STORAGE_KEYS.DOCS, JSON.stringify(serializeDocsCompact(docs)));
     } catch (e) {
       console.error('Failed to save docs to localStorage', e);
+      emitStorageError('浏览器 localStorage 空间不足，文档保存失败，请立即导出备份');
     }
   },
 
@@ -915,6 +1462,7 @@ export const StorageService = {
       localStorage.setItem(STORAGE_KEYS.FOLDERS, JSON.stringify(folders));
     } catch (e) {
       console.error('Failed to save folders', e);
+      emitStorageError('目录结构保存失败，请检查浏览器存储空间');
     }
   },
 
@@ -937,11 +1485,19 @@ export const StorageService = {
   },
 
   getActiveDocId(): string {
-    return localStorage.getItem(STORAGE_KEYS.ACTIVE_DOC_ID) || 'doc-welcome';
+    try {
+      return localStorage.getItem(STORAGE_KEYS.ACTIVE_DOC_ID) || 'doc-welcome';
+    } catch {
+      return 'doc-welcome';
+    }
   },
 
   saveActiveDocId(id: string): void {
-    localStorage.setItem(STORAGE_KEYS.ACTIVE_DOC_ID, id);
+    try {
+      localStorage.setItem(STORAGE_KEYS.ACTIVE_DOC_ID, id);
+    } catch {
+      // ignore privacy/quota errors on tiny active-id pref
+    }
   },
 
   subscribeSnapshots(listener: (items: SnapshotItem[]) => void): () => void {
@@ -1045,7 +1601,7 @@ export const StorageService = {
     for (const id of removedIds) {
       snapshotRecordMap.delete(id);
     }
-    void idbDeleteSnapshotIds(removedIds);
+    void enqueueSnapshotCommit([], removedIds, storageEpoch);
     notifySnapshotListeners();
     return removedIds.length;
   },
@@ -1072,13 +1628,41 @@ export const StorageService = {
 
   getStorageUsage(): StorageUsageBreakdown {
     let total = 0;
-    let docsBytes = 0;
+    let localDocsBytes = 0;
+    const groupedBytes = new Map<string, number>();
     for (const key in localStorage) {
       if (Object.prototype.hasOwnProperty.call(localStorage, key)) {
         const bytes = (localStorage[key].length + key.length) * 2;
         total += bytes;
-        if (key === STORAGE_KEYS.DOCS) docsBytes += bytes;
+        if (key === STORAGE_KEYS.DOCS) localDocsBytes += bytes;
+        const groupKey = key.startsWith(AGENT_CMDS_PREFIX) ? `${AGENT_CMDS_PREFIX}*` : key;
+        groupedBytes.set(groupKey, (groupedBytes.get(groupKey) || 0) + bytes);
       }
+    }
+    let largestLocalKey = '';
+    let largestLocalBytes = 0;
+    for (const [k, b] of groupedBytes.entries()) {
+      if (b > largestLocalBytes) {
+        largestLocalBytes = b;
+        largestLocalKey = k;
+      }
+    }
+
+    const activeDocs = docsCache || [];
+    let docsCompactBytes = 0;
+    let docsLogicalBytes = 0;
+    for (const d of activeDocs) {
+      const persistedBytes = docsPersistedBytesMap.get(d.id);
+      docsCompactBytes +=
+        persistedBytes !== undefined
+          ? persistedBytes
+          : estimateCompactDocBytes(serializeDocCompact(d));
+      docsLogicalBytes +=
+        (d.content.length +
+          d.title.length +
+          (d.githubSync?.lastSyncedContent?.length || 0) +
+          64) *
+        2;
     }
 
     const snaps = ensureSnapshotCacheSync();
@@ -1093,7 +1677,10 @@ export const StorageService = {
     }
 
     const usedKb = Math.round((total / 1024) * 10) / 10;
-    const docsKb = Math.round((docsBytes / 1024) * 10) / 10;
+    const localDocsKb = Math.round((localDocsBytes / 1024) * 10) / 10;
+    const largestLocalKb = Math.round((largestLocalBytes / 1024) * 10) / 10;
+    const docsKb = Math.round((docsCompactBytes / 1024) * 10) / 10;
+    const docsLogicalKb = Math.round((docsLogicalBytes / 1024) * 10) / 10;
     const snapshotsKb = Math.round((snapBytes / 1024) * 10) / 10;
     const snapshotsLogicalKb = Math.round((snapLogicalBytes / 1024) * 10) / 10;
     const maxKb = 5120; // ~5MB browser localStorage origin limit
@@ -1101,7 +1688,13 @@ export const StorageService = {
     return {
       usedKb,
       percent,
+      localDocsKb,
+      largestLocalKey,
+      largestLocalKb,
       docsKb,
+      docsLogicalKb,
+      docsCount: activeDocs.length,
+      docsInIdb: docsUsingIdb && localDocsBytes === 0,
       snapshotsKb,
       snapshotsLogicalKb,
       snapshotsCount: snaps.length,
@@ -1126,13 +1719,67 @@ export const StorageService = {
   },
 
   resetAllData(): void {
-    localStorage.clear();
+    storageEpoch++;
+    const myEpoch = storageEpoch;
+    try {
+      localStorage.clear();
+    } catch {
+      // ignore
+    }
+    snapshotHydrationPromise = null;
     snapshotRecordMap.clear();
     snapshotCache = [];
     snapshotHydrated = true;
-    void idbClearAllSnapshots();
+
+    docsHydrationPromise = null;
+    docsPersistedRefById = new Map();
+    docsPersistedHashMap = new Map();
+    docsPersistedBytesMap = new Map();
+    docsPersistedOrderJson = '';
+    docsCache = DEFAULT_DOCUMENTS;
+    docsHydrated = true;
+    docsEditedBeforeHydration = false;
+
+    // Serialize resets directly through both write chains so no in-flight write can resurrect old data
+    const snapResetJob = snapshotsWriteChain.then(async () => {
+      if (myEpoch !== storageEpoch) return;
+      await idbClearAllSnapshots();
+    });
+    snapshotsWriteChain = snapResetJob.catch(() => {});
+
+    const docResetJob = docsWriteChain.then(async () => {
+      if (myEpoch !== storageEpoch) return;
+      await idbClearDocsAndMeta();
+      if (docsUsingIdb) {
+        const putRecords = serializeDocsCompact(DEFAULT_DOCUMENTS);
+        const orderIds = DEFAULT_DOCUMENTS.map((d) => d.id);
+        const ok = await idbCommitDocDelta(putRecords, [], orderIds);
+        if (ok && myEpoch === storageEpoch) {
+          for (let i = 0; i < DEFAULT_DOCUMENTS.length; i++) {
+            const d = DEFAULT_DOCUMENTS[i];
+            const c = putRecords[i];
+            docsPersistedRefById.set(d.id, d);
+            docsPersistedHashMap.set(d.id, hashCompactDoc(c));
+            docsPersistedBytesMap.set(d.id, estimateCompactDocBytes(c));
+          }
+          docsPersistedOrderJson = JSON.stringify(orderIds);
+        }
+      } else {
+        try {
+          localStorage.setItem(
+            STORAGE_KEYS.DOCS,
+            JSON.stringify(serializeDocsCompact(DEFAULT_DOCUMENTS))
+          );
+        } catch {
+          emitStorageError('浏览器 localStorage 空间不足，默认文档写入失败');
+        }
+      }
+    });
+    docsWriteChain = docResetJob.catch(() => {});
+
+    void clearTikzCache();
     notifySnapshotListeners();
-    this.saveDocs(DEFAULT_DOCUMENTS);
+    notifyDocsListeners();
     this.saveFolders(DEFAULT_FOLDERS);
     this.saveSettings(DEFAULT_SETTINGS);
     this.saveActiveDocId('doc-welcome');

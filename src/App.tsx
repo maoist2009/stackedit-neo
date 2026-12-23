@@ -65,6 +65,9 @@ import { GitHistoryDiffModal, HistoryViewerTarget } from './components/GitHistor
 export default function App() {
   // Persistence state
   const [docs, setDocs] = useState<DocItem[]>(() => StorageService.getDocs());
+  const [docsHydrated, setDocsHydrated] = useState<boolean>(
+    () => StorageService.isDocsHydrated() || StorageService.hasLegacyDocs()
+  );
   const [folders, setFolders] = useState<FolderItem[]>(() => StorageService.getFolders());
   const [activeDocId, setActiveDocId] = useState<string>(() => StorageService.getActiveDocId());
   const [settings, setSettings] = useState<EditorSettings>(() => StorageService.getSettings());
@@ -140,25 +143,42 @@ export default function App() {
   const activeDocIdRef = useRef<string>(activeDocId);
   activeDocIdRef.current = activeDocId;
 
-  // Hydrate snapshots from IndexedDB and migrate any legacy localStorage snapshots out of the 5MB quota
+  const showImportToast = useCallback((type: 'success' | 'error', message: string) => {
+    setImportToast({ type, message });
+    if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
+    toastTimeoutRef.current = setTimeout(() => setImportToast(null), 5000);
+  }, []);
+
+  // Hydrate documents & snapshots from IndexedDB and migrate legacy localStorage entries out of the 5MB quota
   useEffect(() => {
-    const unsubscribe = StorageService.subscribeSnapshots((items) => {
+    const unsubDocs = StorageService.subscribeDocs((items) => {
+      latestDocsRef.current = items;
+      setDocs(items);
+      setDocsHydrated(true);
+    });
+    const unsubSnaps = StorageService.subscribeSnapshots((items) => {
       setSnapshots(items);
     });
+    const unsubErr = StorageService.subscribeStorageError((msg) => {
+      showImportToast('error', msg);
+    });
+    void StorageService.hydrateDocs().then((items) => {
+      latestDocsRef.current = items;
+      setDocs(items);
+      setDocsHydrated(true);
+    });
     void StorageService.hydrateSnapshots();
-    return unsubscribe;
-  }, []);
+    return () => {
+      unsubDocs();
+      unsubSnaps();
+      unsubErr();
+    };
+  }, [showImportToast]);
 
   const handleUpdateSyncPrefs = useCallback((partial: Partial<GitSyncPreferences>) => {
     const next = saveGitSyncPrefs(partial);
     latestSyncPrefsRef.current = next;
     setSyncPrefs(next);
-  }, []);
-
-  const showImportToast = useCallback((type: 'success' | 'error', message: string) => {
-    setImportToast({ type, message });
-    if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
-    toastTimeoutRef.current = setTimeout(() => setImportToast(null), 5000);
   }, []);
 
   // Active document
@@ -291,14 +311,14 @@ export default function App() {
 
   // Sync activeDocId to storage, clear stale Agent peek banner, and flush pending history on switch
   useEffect(() => {
-    if (activeDocId) {
+    if (activeDocId && docsHydrated) {
       StorageService.saveActiveDocId(activeDocId);
     }
     setAgentPeekState(null);
     return () => {
       flushPendingAutoHistory();
     };
-  }, [activeDocId, flushPendingAutoHistory]);
+  }, [activeDocId, docsHydrated, flushPendingAutoHistory]);
 
   // Execute queued cross-doc heading scroll after Vditor mounts the new doc
   useEffect(() => {
@@ -724,6 +744,7 @@ export default function App() {
     lastAutoHistoryAtRef.current.delete(id);
     lastAutoHistoryContentRef.current.delete(id);
     StorageService.deleteSnapshotsForDocs([id]);
+    StorageService.deleteAgentCmdsForDocs([id]);
     setSnapshots(StorageService.getSnapshots());
   };
 
@@ -773,6 +794,7 @@ export default function App() {
       lastAutoHistoryContentRef.current.delete(tid);
     }
     StorageService.deleteSnapshotsForDocs(trashedIds);
+    StorageService.deleteAgentCmdsForDocs(trashedIds);
     setSnapshots(StorageService.getSnapshots());
 
     showImportToast(
@@ -919,20 +941,26 @@ export default function App() {
     return resultDocs;
   }, [activeDocId, ensureAutoHistoryBaseline, flushPendingAutoHistory]);
 
-  // Flush pending debounced edits whenever the tab closes or becomes hidden (mobile/desktop safe)
+  // Flush pending debounced edits whenever the tab closes, hides, or enters mobile background
   useEffect(() => {
     const handleFlush = () => {
-      flushActiveEditorContent();
+      const nextDocs = flushActiveEditorContent();
+      const nextActive = nextDocs.find((d) => d.id === activeDocIdRef.current);
+      if (nextActive && !StorageService.isDocPersisted(nextActive)) {
+        StorageService.savePendingDraft(nextActive);
+      }
     };
     const handleVisibility = () => {
       if (document.visibilityState === 'hidden') {
-        flushActiveEditorContent();
+        handleFlush();
       }
     };
     window.addEventListener('beforeunload', handleFlush);
+    window.addEventListener('pagehide', handleFlush);
     document.addEventListener('visibilitychange', handleVisibility);
     return () => {
       window.removeEventListener('beforeunload', handleFlush);
+      window.removeEventListener('pagehide', handleFlush);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [flushActiveEditorContent]);
@@ -2539,6 +2567,7 @@ export default function App() {
   const handleResetWorkspace = () => {
     StorageService.resetAllData();
     setDocs(StorageService.getDocs());
+    setDocsHydrated(true);
     setFolders(StorageService.getFolders());
     setSettings(StorageService.getSettings());
     setSnapshots([]);
@@ -2749,7 +2778,11 @@ export default function App() {
           id="editor-workspace"
           className="flex-1 h-full overflow-hidden flex flex-col relative bg-slate-900 theme-light:bg-white min-w-0"
         >
-          {currentDoc ? (
+          {!docsHydrated ? (
+            <div className="flex-1 flex flex-col items-center justify-center text-slate-500 gap-2">
+              <p className="text-xs">正在从本地数据库加载文档...</p>
+            </div>
+          ) : currentDoc ? (
             <VditorEditor
               ref={editorRef}
               key={currentDoc.id}
