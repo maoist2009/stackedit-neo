@@ -116,6 +116,7 @@ interface GitHubSyncModalProps {
   onSyncDocNow: (doc: DocItem) => Promise<'synced' | 'conflict'>;
   onSyncAllLinked: () => Promise<{ synced: number; conflicts: number; errors: string[] }>;
   pendingDeletesVersion?: number;
+  conflictQueueCount?: number;
   onDiscardPendingDelete?: (opts: { docId?: string; tombstoneId?: string; path: string }) => void;
 }
 
@@ -139,6 +140,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   onSyncDocNow,
   onSyncAllLinked,
   pendingDeletesVersion,
+  conflictQueueCount = 0,
   onDiscardPendingDelete,
 }) => {
   const [connecting, setConnecting] = useState(false);
@@ -189,6 +191,18 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
 
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const prevConflictCountRef = useRef<number>(conflictQueueCount);
+
+  useEffect(() => {
+    if (prevConflictCountRef.current > 0 && conflictQueueCount === 0) {
+      setBanner((prev) =>
+        prev.phase === 'partial_conflict'
+          ? { phase: 'success', headline: '所有冲突已裁决完成' }
+          : prev
+      );
+    }
+    prevConflictCountRef.current = conflictQueueCount;
+  }, [conflictQueueCount]);
 
   const connected = Boolean(token);
   const authMode = getSavedGitHubAuthMode();

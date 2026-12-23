@@ -39,6 +39,8 @@ export interface VditorEditorRef {
   setValue: (val: string) => void;
   getHtml: () => string;
   focus: () => void;
+  hasPendingEdit: () => boolean;
+  markClean: () => void;
   scrollToHeading: (heading: TOCHeading) => void;
   scrollToLineOrSnippet: (target: { line?: number; snippet?: string }) => void;
   clearJumpHighlight: () => void;
@@ -75,6 +77,7 @@ export const VditorEditor = React.memo(
     const vditorRef = useRef<Vditor | null>(null);
     const isReadyRef = useRef(false);
     const isUpdatingFromPropRef = useRef(false);
+    const hasUserEditedRef = useRef(false);
     const lastEmittedValueRef = useRef(initialValue);
 
     const [initError, setInitError] = useState<string | null>(null);
@@ -350,6 +353,7 @@ export const VditorEditor = React.memo(
       setValue: (val: string) => {
         if (vditorRef.current && isReadyRef.current) {
           isUpdatingFromPropRef.current = true;
+          hasUserEditedRef.current = false;
           vditorRef.current.setValue(val);
           lastEmittedValueRef.current = val;
           onHeadingsChange(parseHeadings(val));
@@ -357,6 +361,10 @@ export const VditorEditor = React.memo(
             isUpdatingFromPropRef.current = false;
           }, 100);
         }
+      },
+      hasPendingEdit: () => hasUserEditedRef.current,
+      markClean: () => {
+        hasUserEditedRef.current = false;
       },
       getHtml: () => {
         if (!vditorRef.current || !isReadyRef.current) return '';
@@ -1460,6 +1468,7 @@ export const VditorEditor = React.memo(
           },
           input(value) {
             if (!disposed && !isUpdatingFromPropRef.current) {
+              hasUserEditedRef.current = true;
               lastEmittedValueRef.current = value;
               markAnchorsDirty();
               onChange(value);
@@ -1511,6 +1520,7 @@ export const VditorEditor = React.memo(
               }, 60);
             }
 
+            hasUserEditedRef.current = false;
             isReadyRef.current = true;
             vditorRef.current = vditorInstance;
             const currentVMode = (
@@ -1551,6 +1561,7 @@ export const VditorEditor = React.memo(
         }
         disposed = true;
         isReadyRef.current = false;
+        hasUserEditedRef.current = false;
         markScrollAnchorsDirtyRef.current = () => {};
         triggerRestoreRef.current = () => {};
         syncPreviewNowRef.current = () => {};

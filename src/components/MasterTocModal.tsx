@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -30,6 +30,7 @@ interface MasterTocModalProps {
   folders: FolderItem[];
   activeDocId: string;
   githubConnected?: boolean;
+  conflictQueueCount?: number;
   syncPrefs?: GitSyncPreferences;
   onOpenGitHubSync?: () => void;
   onCommitFolderScope?: (scopeId: string, message?: string) => Promise<WorkspaceTreeCommitResult>;
@@ -46,6 +47,7 @@ export const MasterTocModal: React.FC<MasterTocModalProps> = ({
   folders,
   activeDocId,
   githubConnected = false,
+  conflictQueueCount = 0,
   syncPrefs,
   onOpenGitHubSync,
   onCommitFolderScope,
@@ -64,6 +66,19 @@ export const MasterTocModal: React.FC<MasterTocModalProps> = ({
     type: 'success' | 'warn' | 'error' | 'info';
     text: string;
   } | null>(null);
+
+  const prevConflictCountRef = useRef<number>(conflictQueueCount);
+
+  useEffect(() => {
+    if (prevConflictCountRef.current > 0 && conflictQueueCount === 0) {
+      setCommitBanner((prev) =>
+        prev && prev.type === 'warn' && prev.text.includes('冲突')
+          ? { type: 'success', text: '所有冲突已裁决完成' }
+          : prev
+      );
+    }
+    prevConflictCountRef.current = conflictQueueCount;
+  }, [conflictQueueCount]);
 
   useEffect(() => {
     if (isOpen) {

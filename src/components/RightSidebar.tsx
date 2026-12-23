@@ -178,7 +178,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
 
   const linkedMeta = currentDoc?.githubSync || null;
   const historyKey = linkedMeta
-    ? `${linkedMeta.provider || 'github'}:${linkedMeta.apiBase || ''}:${linkedMeta.owner}/${linkedMeta.repo}@${linkedMeta.branch}:${linkedMeta.path}`
+    ? `${linkedMeta.provider || 'github'}:${linkedMeta.apiBase || ''}:${linkedMeta.owner}/${linkedMeta.repo}@${linkedMeta.branch}:${linkedMeta.path}@${linkedMeta.lastSyncedSha || ''}`
     : '';
 
   const loadGitCommits = React.useCallback(

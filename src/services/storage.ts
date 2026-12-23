@@ -344,7 +344,7 @@ function openSnapshotDb(): Promise<IDBDatabase | null> {
 }
 
 function sortSnapshotsDesc(items: SnapshotItem[]): SnapshotItem[] {
-  return items.slice().sort((a, b) => b.timestamp - a.timestamp);
+  return items.slice().sort((a, b) => b.timestamp - a.timestamp || b.id.localeCompare(a.id));
 }
 
 function sortSnapshotsAsc(items: SnapshotItem[]): SnapshotItem[] {
@@ -974,11 +974,28 @@ export const StorageService = {
     const list = ensureSnapshotCacheSync();
     // Strict byte-exact deduplication across all snapshot kinds against the latest entry for this doc
     const latestForDoc = list.find((s) => s.docId === snapshot.docId);
+    const kind = snapshot.kind ?? 'manual';
     if (!options?.allowDuplicate && latestForDoc && latestForDoc.content === snapshot.content) {
+      if (
+        kind === 'manual' &&
+        (latestForDoc.kind !== 'manual' ||
+          latestForDoc.note !== snapshot.note ||
+          latestForDoc.title !== snapshot.title)
+      ) {
+        const updated: SnapshotItem = {
+          ...latestForDoc,
+          kind: 'manual',
+          note: snapshot.note,
+          title: snapshot.title,
+        };
+        const updatedList = list.map((s) => (s.id === latestForDoc.id ? updated : s));
+        snapshotCache = updatedList;
+        reencodeAndSyncDocs(new Set([updated.docId]), updatedList, []);
+        notifySnapshotListeners();
+        return updated;
+      }
       return latestForDoc;
     }
-
-    const kind = snapshot.kind ?? 'manual';
     const item: SnapshotItem = {
       ...snapshot,
       kind,

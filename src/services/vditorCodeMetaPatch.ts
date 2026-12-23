@@ -610,14 +610,37 @@ export function patchLuteInstance(lute: any): void {
       const savedInfos = blocks.map((b) => b.getAttribute('data-code-info') || '');
       let md: string = origVditorDOM2Md(html);
       if (savedInfos.some(Boolean)) {
+        const lines = md.split('\n');
         let blockIdx = 0;
-        md = md.replace(/^([ ]{0,3}(?:`{3,}|~{3,}))([^\n]*)$/gm, (full, fence) => {
-          const saved = savedInfos[blockIdx++];
-          if (saved) {
-            return `${fence}${saved}`;
+        let inFence = false;
+        let fenceChar = '';
+        let fenceLen = 0;
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          const match = /^([ ]{0,3}(`{3,}|~{3,}))(.*)$/.exec(line);
+          if (!match) continue;
+          const prefix = match[1];
+          const marker = match[2];
+          const rest = match[3];
+          if (!inFence) {
+            inFence = true;
+            fenceChar = marker[0];
+            fenceLen = marker.length;
+            const saved = savedInfos[blockIdx++];
+            if (saved) {
+              lines[i] = `${prefix}${saved}`;
+            }
+          } else if (
+            marker[0] === fenceChar &&
+            marker.length >= fenceLen &&
+            rest.trim() === ''
+          ) {
+            inFence = false;
+            fenceChar = '';
+            fenceLen = 0;
           }
-          return full;
-        });
+        }
+        md = lines.join('\n');
       }
       return md;
     };

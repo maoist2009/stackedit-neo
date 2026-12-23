@@ -52,6 +52,19 @@ const REASON_LABELS: Record<NonNullable<SyncConflictInfo['reason']>, string> = {
   remote_deleted_local_modified: '远程仓库已删除此文档，但本地仍有未推送修改',
 };
 
+function fingerprintText(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${text.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
 export const GitHubConflictModal: React.FC<GitHubConflictModalProps> = ({
   conflict,
   queueTotal = 1,
@@ -76,7 +89,7 @@ export const GitHubConflictModal: React.FC<GitHubConflictModalProps> = ({
   const lastIdentityRef = useRef<string>('');
 
   const conflictIdentity = conflict
-    ? `${conflict.docId}|${conflict.path}|${conflict.remoteSha}|${conflict.localContent.length}|${conflict.remoteContent.length}`
+    ? `${conflict.docId}|${conflict.path}|${conflict.remoteSha}|${fingerprintText(conflict.localContent)}|${fingerprintText(conflict.remoteContent)}`
     : '';
 
   const threeWay = useMemo(() => {
@@ -158,29 +171,48 @@ export const GitHubConflictModal: React.FC<GitHubConflictModalProps> = ({
   const allHunksResolved = conflictHunks.length === 0 || resolvedCount === conflictHunks.length;
 
   const assembleHunksText = (): string => {
-    return threeWay.hunks
-      .map((h) => {
-        if (h.type === 'clean') return h.text ?? '';
-        const choice = hunkChoices[h.id];
-        if (!choice) {
-          return [
+    if (conflictHunks.length > 0) {
+      if (conflictHunks.every((h) => hunkChoices[h.id]?.kind === 'local')) {
+        return conflict.localContent;
+      }
+      if (conflictHunks.every((h) => hunkChoices[h.id]?.kind === 'remote')) {
+        return conflict.remoteContent;
+      }
+    }
+    const parts: string[] = [];
+    for (const h of threeWay.hunks) {
+      if (h.type === 'clean') {
+        parts.push(h.text ?? '');
+        continue;
+      }
+      const choice = hunkChoices[h.id];
+      if (!choice) {
+        parts.push(
+          [
             '<<<<<<< 本地设备 (Local)',
             h.localText,
             ...(h.baseText ? ['||||||| 共同祖先 (Base)', h.baseText] : []),
             '=======',
             h.remoteText,
             '>>>>>>> 远程仓库 (Remote)',
-          ].join('\n');
-        }
-        if (choice.kind === 'local') return h.localText;
-        if (choice.kind === 'remote') return h.remoteText;
-        if (choice.kind === 'base') return h.baseText ?? '';
-        if (choice.kind === 'both') {
-          return [h.localText, h.remoteText].filter((s) => s !== '').join('\n');
-        }
-        return choice.text;
-      })
-      .join('\n');
+          ].join('\n')
+        );
+        continue;
+      }
+      let resolved = '';
+      if (choice.kind === 'local') resolved = h.localText;
+      else if (choice.kind === 'remote') resolved = h.remoteText;
+      else if (choice.kind === 'base') resolved = h.baseText ?? '';
+      else if (choice.kind === 'both') {
+        resolved = [h.localText, h.remoteText].filter((s) => s !== '').join('\n');
+      } else {
+        resolved = choice.text;
+      }
+      if (resolved !== '') {
+        parts.push(resolved);
+      }
+    }
+    return parts.join('\n');
   };
 
   const openManualEditor = () => {

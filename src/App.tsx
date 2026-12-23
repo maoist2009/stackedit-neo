@@ -270,6 +270,25 @@ export default function App() {
     }
   }, []);
 
+  const cancelPendingAutoHistory = useCallback((docId?: string, nextContent?: string) => {
+    if (!docId || pendingAutoHistoryRef.current?.docId === docId) {
+      if (autoHistoryTimeoutRef.current) {
+        clearTimeout(autoHistoryTimeoutRef.current);
+        autoHistoryTimeoutRef.current = null;
+      }
+      pendingAutoHistoryRef.current = null;
+    }
+    if (docId) {
+      if (nextContent !== undefined) {
+        lastAutoHistoryContentRef.current.set(docId, nextContent);
+        lastAutoHistoryAtRef.current.set(docId, Date.now());
+      } else {
+        lastAutoHistoryContentRef.current.delete(docId);
+        lastAutoHistoryAtRef.current.delete(docId);
+      }
+    }
+  }, []);
+
   // Sync activeDocId to storage, clear stale Agent peek banner, and flush pending history on switch
   useEffect(() => {
     if (activeDocId) {
@@ -849,17 +868,27 @@ export default function App() {
     setConflictQueue((prev) => prev.slice(1));
   }, []);
 
+  const rotateConflict = useCallback(() => {
+    setConflictQueue((prev) => (prev.length > 1 ? [...prev.slice(1), prev[0]] : prev));
+  }, []);
+
   const flushActiveEditorContent = useCallback((): DocItem[] => {
+    const hadPendingSave = saveTimeoutRef.current !== null;
     if (saveTimeoutRef.current) {
       clearTimeout(saveTimeoutRef.current);
       saveTimeoutRef.current = null;
     }
     setIsSaving(false);
     const activeId = activeDocId;
-    const editorVal = editorRef.current?.getValue();
+    const editorHasPendingEdit = Boolean(editorRef.current?.hasPendingEdit?.());
     let resultDocs = latestDocsRef.current;
-    if (typeof editorVal === 'string' && activeId) {
-      const currentTarget = latestDocsRef.current.find((d) => d.id === activeId);
+    // Never pull Vditor's getValue() on untouched documents — Vditor's SV/IR/WYSIWYG
+    // serializers can rewrite raw bytes even when the user never typed anything.
+    if (activeId && (hadPendingSave || editorHasPendingEdit)) {
+      const editorVal = editorRef.current?.getValue();
+      editorRef.current?.markClean?.();
+      if (typeof editorVal === 'string') {
+        const currentTarget = latestDocsRef.current.find((d) => d.id === activeId);
       if (currentTarget && currentTarget.content !== editorVal) {
         const now = Date.now();
         if (StorageService.isSnapshotsHydrated()) {
@@ -883,6 +912,7 @@ export default function App() {
         StorageService.saveDocs(nextDocs);
         setDocs(nextDocs);
         resultDocs = nextDocs;
+      }
       }
     }
     flushPendingAutoHistory();
@@ -1809,16 +1839,11 @@ export default function App() {
 
     // Case A: Local deleted (trashed / tombstone), remote modified -> confirm remote deletion
     if (activeConflict.reason === 'remote_modified_local_deleted') {
-      if (activeConflict.remoteContent) {
-        StorageService.addSnapshot({
-          docId: activeConflict.docId,
-          title: activeConflict.docTitle,
-          content: activeConflict.remoteContent,
-          note: 'GitHub 删除冲突备份（被删除的远程版本）',
-        });
-        setSnapshots(StorageService.getSnapshots());
-      }
       if (!githubToken) throw new Error('请先连接 Git 仓库');
+      const existingMeta = latestDocsRef.current.find((d) => d.id === activeConflict.docId)?.githubSync;
+      const overrideConfig = existingMeta
+        ? { provider: existingMeta.provider, apiBase: existingMeta.apiBase }
+        : undefined;
       const ok = await deleteGitHubFileSafe({
         token: githubToken,
         owner: activeConflict.owner,
@@ -1827,10 +1852,22 @@ export default function App() {
         path: activeConflict.path,
         sha: activeConflict.remoteSha,
         message: `Confirm delete ${activeConflict.path} (resolve conflict)`,
+        overrideConfig,
       });
       if (!ok) {
         throw new Error('远程文件删除失败（可能又发生了并发更新或无写入权限），请重新同步确认');
       }
+      if (activeConflict.remoteContent) {
+        StorageService.addSnapshot({
+          docId: activeConflict.docId,
+          title: activeConflict.docTitle,
+          content: activeConflict.remoteContent,
+          kind: 'backup',
+          note: 'GitHub 删除冲突备份（被删除的远程版本）',
+        });
+        setSnapshots(StorageService.getSnapshots());
+      }
+      cancelPendingAutoHistory(activeConflict.docId);
       if (activeConflict.tombstoneId) {
         removePendingRemoteDelete(activeConflict.tombstoneId);
         setPendingDeletesVersion((v) => v + 1);
@@ -1844,6 +1881,10 @@ export default function App() {
 
     // Case B: Remote deleted, local modified -> re-create file on remote with local content
     if (activeConflict.reason === 'remote_deleted_local_modified') {
+      const existingMeta = latestDocsRef.current.find((d) => d.id === activeConflict.docId)?.githubSync;
+      const overrideConfig = existingMeta
+        ? { provider: existingMeta.provider, apiBase: existingMeta.apiBase }
+        : undefined;
       const res = await pushGitHubFile({
         token: githubToken || '',
         owner: activeConflict.owner,
@@ -1852,11 +1893,11 @@ export default function App() {
         path: activeConflict.path,
         content: activeConflict.localContent,
         message: `Restore locally modified ${activeConflict.path}`,
+        overrideConfig,
       });
       if (res.status === 'conflict') {
         throw new Error('远程同名文件已重新出现，请重新同步查看最新差异');
       }
-      const existingMeta = latestDocsRef.current.find((d) => d.id === activeConflict.docId)?.githubSync;
       handleUpdateDocFields(activeConflict.docId, {
         githubSync: {
           owner: activeConflict.owner,
@@ -1877,13 +1918,11 @@ export default function App() {
       return;
     }
 
-    StorageService.addSnapshot({
-      docId: activeConflict.docId,
-      title: activeConflict.docTitle,
-      content: activeConflict.remoteContent,
-      note: 'GitHub 冲突备份（被覆盖的远程版本）',
-    });
-    setSnapshots(StorageService.getSnapshots());
+    const existingDoc = latestDocsRef.current.find((d) => d.id === activeConflict.docId);
+    const existingMeta = existingDoc?.githubSync;
+    const overrideConfig = existingMeta
+      ? { provider: existingMeta.provider, apiBase: existingMeta.apiBase }
+      : undefined;
 
     const res = await pushGitHubFile({
       token: githubToken || '',
@@ -1894,6 +1933,7 @@ export default function App() {
       content: activeConflict.localContent,
       sha: activeConflict.remoteSha,
       message: `Resolve conflict (keep local) for ${activeConflict.path}`,
+      overrideConfig,
     });
     if (res.status === 'conflict') {
       setConflictQueue((prev) =>
@@ -1911,6 +1951,15 @@ export default function App() {
       throw new Error('远程仓库在刚才又被更新，已为您刷新最新远程版本与差异对比');
     }
 
+    StorageService.addSnapshot({
+      docId: activeConflict.docId,
+      title: activeConflict.docTitle,
+      content: activeConflict.remoteContent,
+      kind: 'backup',
+      note: 'GitHub 冲突备份（被覆盖的远程版本）',
+    });
+    setSnapshots(StorageService.getSnapshots());
+
     let oldCleanupFailed = false;
     if (activeConflict.oldPath && githubToken) {
       const deleted = await deleteGitHubFileSafe({
@@ -1921,11 +1970,20 @@ export default function App() {
         path: activeConflict.oldPath,
         sha: activeConflict.oldSha,
         message: `Remove moved source ${activeConflict.oldPath} after resolving collision`,
+        overrideConfig,
       });
       oldCleanupFailed = !deleted;
     }
 
-    const existingMeta = latestDocsRef.current.find((d) => d.id === activeConflict.docId)?.githubSync;
+    const expectedTreePath = existingDoc
+      ? deriveDocTreePath({ ...existingDoc, title: activeConflict.docTitle }, latestFoldersRef.current)
+      : undefined;
+    const resolvedCustomPath = activeConflict.oldPath && expectedTreePath
+      ? activeConflict.path !== expectedTreePath
+        ? true
+        : existingMeta?.customPath
+      : existingMeta?.customPath;
+
     handleUpdateDocFields(activeConflict.docId, {
       githubSync: {
         owner: activeConflict.owner,
@@ -1938,7 +1996,7 @@ export default function App() {
         htmlUrl: res.html_url ?? activeConflict.htmlUrl,
         provider: existingMeta?.provider,
         apiBase: existingMeta?.apiBase,
-        customPath: existingMeta?.customPath,
+        customPath: resolvedCustomPath,
       },
     });
     if (oldCleanupFailed) {
@@ -1961,9 +2019,11 @@ export default function App() {
         docId: activeConflict.docId,
         title: activeConflict.docTitle,
         content: activeConflict.localContent,
+        kind: 'backup',
         note: '远程删除冲突备份（本地未推送修改）',
       });
       setSnapshots(StorageService.getSnapshots());
+      cancelPendingAutoHistory(activeConflict.docId);
       handleUpdateDocFields(activeConflict.docId, {
         trashed: true,
         githubSync: undefined,
@@ -1979,6 +2039,7 @@ export default function App() {
 
     // Case B: Local deleted (trashed / tombstone), remote modified -> keep remote & restore locally
     if (activeConflict.reason === 'remote_modified_local_deleted') {
+      cancelPendingAutoHistory(activeConflict.docId, activeConflict.remoteContent);
       if (activeConflict.tombstoneId) {
         removePendingRemoteDelete(activeConflict.tombstoneId);
         setPendingDeletesVersion((v) => v + 1);
@@ -2022,9 +2083,11 @@ export default function App() {
       docId: activeConflict.docId,
       title: activeConflict.docTitle,
       content: activeConflict.localContent,
+      kind: 'backup',
       note: 'GitHub 冲突备份（本地未推送版本）',
     });
     setSnapshots(StorageService.getSnapshots());
+    cancelPendingAutoHistory(activeConflict.docId, activeConflict.remoteContent);
 
     const existingMeta = latestDocsRef.current.find((d) => d.id === activeConflict.docId)?.githubSync;
     handleUpdateDocFields(activeConflict.docId, {
@@ -2057,6 +2120,7 @@ export default function App() {
 
   const handleKeepBothAsCopy = async () => {
     if (!activeConflict) return;
+    cancelPendingAutoHistory(activeConflict.docId, activeConflict.remoteContent);
     const origDoc = latestDocsRef.current.find((d) => d.id === activeConflict.docId);
     const copyDoc: DocItem = {
       id: 'doc-conflict-' + Date.now(),
@@ -2110,13 +2174,11 @@ export default function App() {
 
   const handleApplyManualMerge = async (mergedContent: string) => {
     if (!activeConflict) return;
-    StorageService.addSnapshot({
-      docId: activeConflict.docId,
-      title: activeConflict.docTitle,
-      content: activeConflict.localContent,
-      note: '手动合并前的本地快照',
-    });
-    setSnapshots(StorageService.getSnapshots());
+    const existingDoc = latestDocsRef.current.find((d) => d.id === activeConflict.docId);
+    const existingMeta = existingDoc?.githubSync;
+    const overrideConfig = existingMeta
+      ? { provider: existingMeta.provider, apiBase: existingMeta.apiBase }
+      : undefined;
 
     const res = await pushGitHubFile({
       token: githubToken || '',
@@ -2127,6 +2189,7 @@ export default function App() {
       content: mergedContent,
       sha: activeConflict.remoteSha,
       message: `Manual merge for ${activeConflict.path} via StackEdit MD Editor`,
+      overrideConfig,
     });
     if (res.status === 'conflict') {
       setConflictQueue((prev) =>
@@ -2134,7 +2197,6 @@ export default function App() {
           idx === 0
             ? {
                 ...c,
-                localContent: mergedContent,
                 remoteSha: res.remoteSha,
                 remoteContent: res.remoteContent,
                 htmlUrl: res.html_url ?? c.htmlUrl,
@@ -2144,6 +2206,16 @@ export default function App() {
       );
       throw new Error('远程仓库在合并期间又发生变化，已为您更新最新远程差异');
     }
+
+    StorageService.addSnapshot({
+      docId: activeConflict.docId,
+      title: activeConflict.docTitle,
+      content: activeConflict.localContent,
+      kind: 'backup',
+      note: '手动合并前的本地快照',
+    });
+    setSnapshots(StorageService.getSnapshots());
+    cancelPendingAutoHistory(activeConflict.docId, mergedContent);
 
     let oldCleanupFailed = false;
     if (activeConflict.oldPath && githubToken) {
@@ -2155,11 +2227,20 @@ export default function App() {
         path: activeConflict.oldPath,
         sha: activeConflict.oldSha,
         message: `Remove moved source ${activeConflict.oldPath} after manual merge`,
+        overrideConfig,
       });
       oldCleanupFailed = !deleted;
     }
 
-    const existingMeta = latestDocsRef.current.find((d) => d.id === activeConflict.docId)?.githubSync;
+    const expectedTreePath = existingDoc
+      ? deriveDocTreePath({ ...existingDoc, title: activeConflict.docTitle }, latestFoldersRef.current)
+      : undefined;
+    const resolvedCustomPath = activeConflict.oldPath && expectedTreePath
+      ? activeConflict.path !== expectedTreePath
+        ? true
+        : existingMeta?.customPath
+      : existingMeta?.customPath;
+
     handleUpdateDocFields(activeConflict.docId, {
       content: mergedContent,
       githubSync: {
@@ -2173,7 +2254,7 @@ export default function App() {
         htmlUrl: res.html_url ?? activeConflict.htmlUrl,
         provider: existingMeta?.provider,
         apiBase: existingMeta?.apiBase,
-        customPath: existingMeta?.customPath,
+        customPath: resolvedCustomPath,
       },
     });
     if (activeDocIdRef.current === activeConflict.docId && editorRef.current) {
@@ -2329,7 +2410,8 @@ export default function App() {
   // Quick save snapshot
   const handleQuickSaveSnapshot = () => {
     if (!currentDoc) return;
-    StorageService.addSnapshot({
+    const prevLatest = StorageService.getSnapshots(currentDoc.id)[0];
+    const saved = StorageService.addSnapshot({
       docId: currentDoc.id,
       title: currentDoc.title,
       content: currentDoc.content,
@@ -2337,11 +2419,22 @@ export default function App() {
       note: '手动保存的版本快照',
     });
     setSnapshots(StorageService.getSnapshots());
+    if (prevLatest && saved.id === prevLatest.id) {
+      showImportToast(
+        'success',
+        prevLatest.kind !== 'manual' || prevLatest.note !== saved.note
+          ? '内容与最新记录一致，已标记为手动快照'
+          : '内容与最新快照完全一致，未重复保存'
+      );
+    } else {
+      showImportToast('success', '已保存手动版本快照');
+    }
   };
 
   const handleManualSnapshot = (note: string) => {
     if (!currentDoc) return;
-    StorageService.addSnapshot({
+    const prevLatest = StorageService.getSnapshots(currentDoc.id)[0];
+    const saved = StorageService.addSnapshot({
       docId: currentDoc.id,
       title: currentDoc.title,
       content: currentDoc.content,
@@ -2349,6 +2442,16 @@ export default function App() {
       note,
     });
     setSnapshots(StorageService.getSnapshots());
+    if (prevLatest && saved.id === prevLatest.id) {
+      showImportToast(
+        'success',
+        prevLatest.note !== saved.note || prevLatest.kind !== 'manual'
+          ? '内容与最新记录一致，已更新快照备注'
+          : '内容与最新快照完全一致，未重复保存'
+      );
+    } else {
+      showImportToast('success', '已保存手动版本快照');
+    }
   };
 
   const handleRestoreSnapshot = (snapshot: SnapshotItem) => {
@@ -2358,6 +2461,17 @@ export default function App() {
       saveTimeoutRef.current = null;
     }
     setIsSaving(false);
+
+    StorageService.addSnapshot({
+      docId: currentDoc.id,
+      title: currentDoc.title,
+      content: currentDoc.content,
+      kind: 'backup',
+      note: '还原快照前自动备份',
+    });
+    setSnapshots(StorageService.getSnapshots());
+    cancelPendingAutoHistory(currentDoc.id, snapshot.content);
+
     if (editorRef.current) {
       editorRef.current.setValue(snapshot.content);
     }
@@ -2371,6 +2485,7 @@ export default function App() {
       StorageService.saveDocs(updated);
       return updated;
     });
+    showImportToast('success', '已还原快照（当前版本已自动备份）');
   };
 
   // Safe restore from Git history or local snapshot:
@@ -2392,6 +2507,7 @@ export default function App() {
       note: '还原历史版本前自动备份',
     });
     setSnapshots(StorageService.getSnapshots());
+    cancelPendingAutoHistory(currentDoc.id, content);
 
     if (editorRef.current) {
       editorRef.current.setValue(content);
@@ -2745,6 +2861,7 @@ export default function App() {
         onSyncDocNow={handleSyncDocNow}
         onSyncAllLinked={handleSyncAllLinked}
         pendingDeletesVersion={pendingDeletesVersion}
+        conflictQueueCount={conflictQueue.length}
         onDiscardPendingDelete={handleDiscardPendingDelete}
       />
 
@@ -2752,7 +2869,7 @@ export default function App() {
         conflict={activeConflict}
         queueTotal={conflictQueue.length}
         onClose={() => setConflictQueue([])}
-        onSkip={conflictQueue.length > 1 ? shiftConflict : undefined}
+        onSkip={conflictQueue.length > 1 ? rotateConflict : undefined}
         onKeepLocalOverwriteRemote={handleKeepLocalOverwriteRemote}
         onAcceptRemoteKeepLocalSnapshot={handleAcceptRemoteKeepLocalSnapshot}
         onKeepBothAsCopy={handleKeepBothAsCopy}
@@ -2767,6 +2884,7 @@ export default function App() {
         folders={folders}
         activeDocId={currentDoc?.id || ''}
         githubConnected={githubConnected}
+        conflictQueueCount={conflictQueue.length}
         syncPrefs={syncPrefs}
         onOpenGitHubSync={() => setIsGitHubModalOpen(true)}
         onCommitFolderScope={handleCommitFolderScope}

@@ -714,8 +714,10 @@ export async function pushGitHubFile(params: {
   content: string;
   message?: string;
   sha?: string;
+  overrideConfig?: Partial<Pick<GitProviderConfig, 'provider' | 'apiBase'>>;
 }): Promise<PushGitHubResult> {
-  const cfg = getSavedGitProviderConfig();
+  const savedCfg = getSavedGitProviderConfig();
+  const provider = params.overrideConfig?.provider || savedCfg.provider;
   const encoded = encodeGitHubPath(params.path);
   const bodyPayload: Record<string, string> = {
     message: params.message || `Update ${params.path} via StackEdit MD Editor`,
@@ -727,7 +729,7 @@ export async function pushGitHubFile(params: {
   }
 
   // Gitea/Forgejo uses POST to create new files and PUT to update existing files
-  const method = cfg.provider === 'gitea' && !params.sha ? 'POST' : 'PUT';
+  const method = provider === 'gitea' && !params.sha ? 'POST' : 'PUT';
 
   const resp = await githubApiFetch(
     params.token,
@@ -736,7 +738,8 @@ export async function pushGitHubFile(params: {
       method,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(bodyPayload),
-    }
+    },
+    params.overrideConfig
   );
 
   const data = await parseJsonSafe<{
@@ -744,13 +747,14 @@ export async function pushGitHubFile(params: {
     message?: string;
   }>(resp);
 
-  if (resp.status === 409 || resp.status === 422 || (cfg.provider === 'gitea' && resp.status === 400)) {
+  if (resp.status === 409 || resp.status === 422 || (provider === 'gitea' && resp.status === 400)) {
     const latest = await fetchGitHubFile(
       params.token,
       params.owner,
       params.repo,
       params.path,
-      params.branch
+      params.branch,
+      params.overrideConfig
     ).catch(() => null);
     if (latest) {
       if (latest.content === params.content) {
@@ -786,7 +790,8 @@ export async function pushGitHubFile(params: {
       params.owner,
       params.repo,
       params.path,
-      params.branch
+      params.branch,
+      params.overrideConfig
     ).catch(() => null);
     if (verified?.sha && verified.content === params.content) {
       resolvedSha = verified.sha;
@@ -815,6 +820,7 @@ export async function deleteGitHubFileSafe(params: {
   path: string;
   sha?: string;
   message?: string;
+  overrideConfig?: Partial<Pick<GitProviderConfig, 'provider' | 'apiBase'>>;
 }): Promise<boolean> {
   try {
     const remote = await fetchGitHubFile(
@@ -822,7 +828,8 @@ export async function deleteGitHubFileSafe(params: {
       params.owner,
       params.repo,
       params.path,
-      params.branch
+      params.branch,
+      params.overrideConfig
     );
     if (!remote) return false;
     if (params.sha && remote.sha !== params.sha) return false;
@@ -837,7 +844,8 @@ export async function deleteGitHubFileSafe(params: {
           sha: remote.sha,
           branch: params.branch,
         }),
-      }
+      },
+      params.overrideConfig
     );
     return resp.ok;
   } catch {
