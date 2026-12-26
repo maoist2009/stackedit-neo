@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   FilePlus,
   FolderPlus,
@@ -188,11 +188,46 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const filesScrollRef = useRef<HTMLDivElement>(null);
+  const snapshotsScrollRef = useRef<HTMLDivElement>(null);
+  const trashScrollRef = useRef<HTMLDivElement>(null);
+  const scrollTopByViewRef = useRef<Record<LeftView, number>>({
+    files: 0,
+    snapshots: 0,
+    trash: 0,
+  });
   const longPressTimerRef = useRef<number | null>(null);
   const longPressStartRef = useRef<{ x: number; y: number } | null>(null);
   const suppressNextClickRef = useRef(false);
   const knownFolderIdsRef = useRef<Set<string>>(new Set(folders.map((f) => f.id)));
   const prevActiveDocIdRef = useRef<string>(activeDocId);
+
+  // Close transient menus on collapse and restore saved scroll position on reopen / tab switch
+  useEffect(() => {
+    if (!isOpen) {
+      setContextMenu(null);
+      setWsMenuOpen(false);
+    }
+  }, [isOpen]);
+
+  useLayoutEffect(() => {
+    if (!isOpen) return;
+    const el =
+      activeView === 'files'
+        ? filesScrollRef.current
+        : activeView === 'snapshots'
+          ? snapshotsScrollRef.current
+          : trashScrollRef.current;
+    if (!el) return;
+    const saved = scrollTopByViewRef.current[activeView];
+    el.scrollTop = saved;
+    const raf = requestAnimationFrame(() => {
+      if (el.scrollTop !== saved) {
+        el.scrollTop = saved;
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [isOpen, activeView]);
 
   const activeDocs = useMemo(() => docs.filter((d) => !d.trashed), [docs]);
   const trashedDocs = useMemo(() => docs.filter((d) => d.trashed), [docs]);
@@ -269,9 +304,11 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     return memo;
   }, [activeDocs, folders, folderById, childrenByParentId]);
 
-  const allFoldersExpanded = useMemo(
-    () => folders.length > 0 && folders.every((f) => Boolean(openFolders[f.id])),
-    [folders, openFolders]
+  const hasAnyExpanded = useMemo(
+    () =>
+      folders.some((f) => Boolean(openFolders[f.id])) ||
+      (starredDocs.length > 0 && starredExpanded),
+    [folders, openFolders, starredDocs.length, starredExpanded]
   );
 
   // Auto-expand newly imported/created folders & ancestor folders when activeDocId switches
@@ -431,12 +468,15 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   };
 
   const handleToggleAllFolders = () => {
-    const nextState = !allFoldersExpanded;
+    const nextState = !hasAnyExpanded;
     const next: Record<string, boolean> = {};
     for (const f of folders) {
       next[f.id] = nextState;
     }
     setOpenFolders(next);
+    if (starredDocs.length > 0) {
+      setStarredExpanded(nextState);
+    }
   };
 
   const handleCreateFolderSubmit = (e: React.FormEvent) => {
@@ -802,26 +842,29 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     );
   };
 
-  if (!isOpen) return null;
-
   const contextDoc =
-    contextMenu?.type === 'doc' ? docs.find((d) => d.id === contextMenu.docId) || null : null;
+    isOpen && contextMenu?.type === 'doc' ? docs.find((d) => d.id === contextMenu.docId) || null : null;
   const contextFolder =
-    contextMenu?.type === 'folder'
+    isOpen && contextMenu?.type === 'folder'
       ? folders.find((f) => f.id === contextMenu.folderId) || null
       : null;
 
   return (
     <>
       {/* Mobile Backdrop */}
-      <div
-        className="absolute inset-0 bg-black/40 z-20 md:hidden backdrop-blur-[1px]"
-        onClick={onClose}
-      />
+      {isOpen && (
+        <div
+          className="absolute inset-0 bg-black/40 z-20 md:hidden backdrop-blur-[1px]"
+          onClick={onClose}
+        />
+      )}
 
       <aside
         id="left-sidebar"
-        className="absolute md:relative inset-y-0 left-0 z-20 w-72 md:w-64 bg-slate-950 theme-light:bg-slate-50 border-r border-slate-800/90 theme-light:border-slate-200 flex flex-col select-none min-h-0 overflow-hidden shrink-0"
+        aria-hidden={!isOpen}
+        className={`${
+          isOpen ? 'flex' : 'hidden'
+        } absolute md:relative inset-y-0 left-0 z-20 w-72 md:w-64 bg-slate-950 theme-light:bg-slate-50 border-r border-slate-800/90 theme-light:border-slate-200 flex-col select-none min-h-0 overflow-hidden shrink-0`}
       >
         {/* Multi-Workspace Switcher Bar */}
         {activeWorkspace && (
@@ -983,14 +1026,15 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 >
                   <Search className="w-4 h-4" />
                 </button>
-                {folders.length > 0 && (
+                {(folders.length > 0 || starredDocs.length > 0) && (
                   <button
+                    id="btn-toggle-all-folders"
                     type="button"
                     onClick={handleToggleAllFolders}
-                    title={allFoldersExpanded ? '全部收起' : '全部展开'}
+                    title={hasAnyExpanded ? '一键全部收起' : '一键全部展开'}
                     className="p-1.5 rounded text-slate-400 hover:text-slate-100 theme-light:text-slate-500 theme-light:hover:text-slate-900 hover:bg-slate-800 theme-light:hover:bg-slate-200/70 transition-colors"
                   >
-                    {allFoldersExpanded ? (
+                    {hasAnyExpanded ? (
                       <ChevronsDownUp className="w-4 h-4" />
                     ) : (
                       <ChevronsUpDown className="w-4 h-4" />
@@ -1069,7 +1113,14 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             )}
 
             {/* Tree Scroll Area */}
-            <div className="flex-1 overflow-y-auto py-1.5">
+            <div
+              ref={filesScrollRef}
+              onScroll={(e) => {
+                if (!isOpen) return;
+                scrollTopByViewRef.current.files = e.currentTarget.scrollTop;
+              }}
+              className="flex-1 overflow-y-auto py-1.5"
+            >
               {searchQuery ? (
                 <div>
                   <div className="px-3 py-1 text-[11px] text-slate-500 tabular-nums">
@@ -1403,7 +1454,14 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               </button>
             </form>
 
-            <div className="flex-1 overflow-y-auto pb-[max(0.5rem,env(safe-area-inset-bottom))] divide-y divide-slate-800/70 theme-light:divide-slate-200">
+            <div
+              ref={snapshotsScrollRef}
+              onScroll={(e) => {
+                if (!isOpen) return;
+                scrollTopByViewRef.current.snapshots = e.currentTarget.scrollTop;
+              }}
+              className="flex-1 overflow-y-auto pb-[max(0.5rem,env(safe-area-inset-bottom))] divide-y divide-slate-800/70 theme-light:divide-slate-200"
+            >
               {snapshots.length === 0 ? (
                 <div className="text-center py-12 px-4 text-slate-500 text-xs">
                   当前文档暂无快照记录
@@ -1519,7 +1577,14 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               </div>
             )}
 
-            <div className="flex-1 overflow-y-auto pb-[max(0.5rem,env(safe-area-inset-bottom))] divide-y divide-slate-800/70 theme-light:divide-slate-200">
+            <div
+              ref={trashScrollRef}
+              onScroll={(e) => {
+                if (!isOpen) return;
+                scrollTopByViewRef.current.trash = e.currentTarget.scrollTop;
+              }}
+              className="flex-1 overflow-y-auto pb-[max(0.5rem,env(safe-area-inset-bottom))] divide-y divide-slate-800/70 theme-light:divide-slate-200"
+            >
               {trashedDocs.length === 0 ? (
                 <div className="text-center py-12 px-4 text-slate-500 text-xs">
                   回收站为空
