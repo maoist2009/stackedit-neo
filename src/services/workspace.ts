@@ -1,0 +1,233 @@
+import { WorkspaceGitBinding, WorkspaceKind, WorkspaceMeta, VaultMetaEnvelope } from '../types';
+
+export const DEFAULT_WORKSPACE_ID = 'default';
+const WORKSPACES_KEY = 'stackedit_workspaces_v1';
+const ACTIVE_WORKSPACE_KEY = 'stackedit_active_workspace_id_v1';
+
+const DEFAULT_DOCS_DB_NAME = 'stackedit-md-storage';
+const DEFAULT_SEARCH_DB_NAME = 'stackedit-search-index';
+
+function createDefaultWorkspace(): WorkspaceMeta {
+  const now = Date.now();
+  return {
+    id: DEFAULT_WORKSPACE_ID,
+    name: '个人知识库',
+    kind: 'personal',
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+function readRawWorkspaces(): WorkspaceMeta[] {
+  try {
+    const raw = localStorage.getItem(WORKSPACES_KEY);
+    if (!raw) return [createDefaultWorkspace()];
+    const parsed = JSON.parse(raw) as WorkspaceMeta[];
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      return [createDefaultWorkspace()];
+    }
+    const hasDefault = parsed.some((w) => w && w.id === DEFAULT_WORKSPACE_ID);
+    return hasDefault ? parsed : [createDefaultWorkspace(), ...parsed];
+  } catch {
+    return [createDefaultWorkspace()];
+  }
+}
+
+function writeRawWorkspaces(list: WorkspaceMeta[]): void {
+  try {
+    localStorage.setItem(WORKSPACES_KEY, JSON.stringify(list));
+  } catch (e) {
+    console.error('Failed to persist workspaces metadata', e);
+  }
+}
+
+// Resolve active workspace ID once per page load so all storage/index/sidebar modules stay
+// 100% consistent with zero cross-workspace leakage. Switching triggers flush + reload.
+let resolvedActiveWorkspaceId: string | null = null;
+
+export function getActiveWorkspaceId(): string {
+  if (resolvedActiveWorkspaceId) return resolvedActiveWorkspaceId;
+  try {
+    const list = readRawWorkspaces();
+    const rawId = localStorage.getItem(ACTIVE_WORKSPACE_KEY);
+    if (rawId && list.some((w) => w.id === rawId)) {
+      resolvedActiveWorkspaceId = rawId;
+      return rawId;
+    }
+  } catch {
+    // ignore
+  }
+  resolvedActiveWorkspaceId = DEFAULT_WORKSPACE_ID;
+  return DEFAULT_WORKSPACE_ID;
+}
+
+export function getWorkspaces(): WorkspaceMeta[] {
+  return readRawWorkspaces();
+}
+
+export function getActiveWorkspace(): WorkspaceMeta {
+  const id = getActiveWorkspaceId();
+  const list = readRawWorkspaces();
+  return list.find((w) => w.id === id) || list[0] || createDefaultWorkspace();
+}
+
+export function isVaultWorkspace(ws?: WorkspaceMeta): boolean {
+  return (ws ?? getActiveWorkspace()).kind === 'vault';
+}
+
+export function isCollabWorkspace(ws?: WorkspaceMeta): boolean {
+  return (ws ?? getActiveWorkspace()).kind === 'collab';
+}
+
+/**
+ * Return workspace-namespaced localStorage key.
+ * Default workspace keeps legacy exact key names for zero-migration backwards compatibility.
+ */
+export function getWorkspaceStorageKey(baseKey: string, wsId: string = getActiveWorkspaceId()): string {
+  if (wsId === DEFAULT_WORKSPACE_ID) return baseKey;
+  return `stackedit_ws_${wsId}_${baseKey}`;
+}
+
+/**
+ * Return physically isolated IndexedDB database name for documents & snapshots.
+ * Default workspace keeps `stackedit-md-storage` (zero migration risk).
+ */
+export function getWorkspaceDocsDbName(wsId: string = getActiveWorkspaceId()): string {
+  if (wsId === DEFAULT_WORKSPACE_ID) return DEFAULT_DOCS_DB_NAME;
+  return `stackedit-ws-${wsId}`;
+}
+
+/**
+ * Return physically isolated IndexedDB database name for the n-gram search index.
+ * Default workspace keeps `stackedit-search-index`.
+ */
+export function getWorkspaceSearchDbName(wsId: string = getActiveWorkspaceId()): string {
+  if (wsId === DEFAULT_WORKSPACE_ID) return DEFAULT_SEARCH_DB_NAME;
+  return `stackedit-search-${wsId}`;
+}
+
+export function normalizeRootPath(raw?: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/\\/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+    .trim();
+}
+
+export function createWorkspace(input: {
+  name: string;
+  kind: WorkspaceKind;
+  gitBinding?: WorkspaceGitBinding;
+  readOnlyDefault?: boolean;
+  vaultMeta?: VaultMetaEnvelope;
+}): WorkspaceMeta {
+  const list = readRawWorkspaces();
+  const now = Date.now();
+  const id = `ws_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const cleanedBinding = input.gitBinding
+    ? {
+        ...input.gitBinding,
+        rootPath: normalizeRootPath(input.gitBinding.rootPath) || undefined,
+      }
+    : undefined;
+  const meta: WorkspaceMeta = {
+    id,
+    name: input.name.trim() || (input.kind === 'vault' ? '加密空间' : input.kind === 'collab' ? '协作文档' : '新知识库'),
+    kind: input.kind,
+    createdAt: now,
+    updatedAt: now,
+    gitBinding: cleanedBinding,
+    readOnlyDefault: input.readOnlyDefault ?? input.kind === 'collab',
+    vaultMeta: input.vaultMeta,
+  };
+  writeRawWorkspaces([...list, meta]);
+  return meta;
+}
+
+export function updateWorkspace(
+  id: string,
+  patch: Partial<Omit<WorkspaceMeta, 'id' | 'createdAt'>>
+): WorkspaceMeta | null {
+  const list = readRawWorkspaces();
+  let updated: WorkspaceMeta | null = null;
+  const next = list.map((w) => {
+    if (w.id !== id) return w;
+    const mergedBinding =
+      patch.gitBinding !== undefined
+        ? patch.gitBinding
+          ? {
+              ...patch.gitBinding,
+              rootPath: normalizeRootPath(patch.gitBinding.rootPath) || undefined,
+            }
+          : undefined
+        : w.gitBinding;
+    updated = {
+      ...w,
+      ...patch,
+      gitBinding: mergedBinding,
+      updatedAt: Date.now(),
+    };
+    return updated;
+  });
+  if (updated) writeRawWorkspaces(next);
+  return updated;
+}
+
+function deleteIndexedDb(name: string): Promise<void> {
+  if (typeof window === 'undefined' || !('indexedDB' in window)) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.deleteDatabase(name);
+      req.onsuccess = () => resolve();
+      req.onerror = () => resolve();
+      req.onblocked = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function clearWorkspaceLocalStorage(wsId: string): void {
+  if (wsId === DEFAULT_WORKSPACE_ID) return;
+  const prefix = `stackedit_ws_${wsId}_`;
+  try {
+    const toRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(prefix)) toRemove.push(key);
+    }
+    for (const key of toRemove) localStorage.removeItem(key);
+  } catch {
+    // ignore
+  }
+}
+
+export async function deleteWorkspace(id: string): Promise<{ deleted: boolean; nextActiveId: string }> {
+  if (id === DEFAULT_WORKSPACE_ID) {
+    return { deleted: false, nextActiveId: getActiveWorkspaceId() };
+  }
+  const list = readRawWorkspaces();
+  const next = list.filter((w) => w.id !== id);
+  writeRawWorkspaces(next);
+  clearWorkspaceLocalStorage(id);
+  await Promise.all([
+    deleteIndexedDb(getWorkspaceDocsDbName(id)),
+    deleteIndexedDb(getWorkspaceSearchDbName(id)),
+  ]);
+  const activeId = getActiveWorkspaceId();
+  if (activeId === id) {
+    setActiveWorkspaceId(DEFAULT_WORKSPACE_ID);
+    return { deleted: true, nextActiveId: DEFAULT_WORKSPACE_ID };
+  }
+  return { deleted: true, nextActiveId: activeId };
+}
+
+export function setActiveWorkspaceId(id: string): void {
+  try {
+    localStorage.setItem(ACTIVE_WORKSPACE_KEY, id);
+  } catch {
+    // ignore
+  }
+}

@@ -10,8 +10,17 @@ import {
   GitSyncPreferences,
   GitHubSyncMeta,
   SyncConflictInfo,
+  WorkspaceMeta,
 } from './types';
 import { StorageService } from './services/storage';
+import {
+  getActiveWorkspace,
+  getWorkspaces,
+  isVaultWorkspace,
+  normalizeRootPath,
+  setActiveWorkspaceId,
+} from './services/workspace';
+import { vaultSession } from './services/vaultCrypto';
 import {
   calculateDocumentStats,
   exportAsMarkdown,
@@ -38,6 +47,7 @@ import {
   getSavedGitProviderConfig,
   getSavedGitSyncPrefs,
   GitAuthError,
+  isVaultLockedError,
   moveOrRenameGitHubFileAtomic,
   pullWorkspaceTreeFromGitHub,
   pushGitHubFile,
@@ -54,13 +64,19 @@ import { LeftSidebar } from './components/LeftSidebar';
 import { RightSidebar } from './components/RightSidebar';
 import { VditorEditor, VditorEditorRef } from './components/VditorEditor';
 import { StatusBar } from './components/StatusBar';
-import { SearchModal, ShortcutsModal, ResetConfirmModal } from './components/Modals';
+import { ShortcutsModal, ResetConfirmModal } from './components/Modals';
+import { SearchReplaceBar } from './components/SearchReplaceBar';
+import { SearchOptions, SearchScope } from './services/searchEngine';
+import { searchIndex } from './services/searchIndex';
 import { GitHubSyncModal } from './components/GitHubSyncModal';
 import { GitHubConflictModal } from './components/GitHubConflictModal';
 import { MasterTocModal } from './components/MasterTocModal';
 import { MoveCopyDocModal, MoveCopyMode } from './components/MoveCopyDocModal';
+import { MoveCopyFolderModal } from './components/MoveCopyFolderModal';
 import { AgentPeekTarget, AgentReplaceModal } from './components/AgentReplaceModal';
 import { GitHistoryDiffModal, HistoryViewerTarget } from './components/GitHistoryDiffModal';
+import { WorkspaceModal } from './components/WorkspaceModal';
+import { VaultModalMode, VaultPassphraseModal } from './components/VaultPassphraseModal';
 
 export default function App() {
   // Persistence state
@@ -73,6 +89,39 @@ export default function App() {
   const [settings, setSettings] = useState<EditorSettings>(() => StorageService.getSettings());
   const [snapshots, setSnapshots] = useState<SnapshotItem[]>(() => StorageService.getSnapshots());
 
+  // Multi-workspace & cloud E2EE vault state
+  const [workspaces, setWorkspaces] = useState<WorkspaceMeta[]>(() => getWorkspaces());
+  const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceMeta>(() => getActiveWorkspace());
+  const [vaultUnlocked, setVaultUnlocked] = useState<boolean>(() =>
+    vaultSession.isUnlocked(getActiveWorkspace().id)
+  );
+  const [readOnly, setReadOnly] = useState<boolean>(() =>
+    Boolean(getActiveWorkspace().readOnlyDefault)
+  );
+  const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
+  const [workspaceModalTab, setWorkspaceModalTab] = useState<'list' | 'create'>('list');
+  const [vaultModalState, setVaultModalState] = useState<{
+    open: boolean;
+    mode: VaultModalMode;
+    targetWorkspace: WorkspaceMeta;
+  } | null>(null);
+
+  useEffect(() => {
+    return vaultSession.subscribe(() => {
+      setVaultUnlocked(vaultSession.isUnlocked(activeWorkspace.id));
+    });
+  }, [activeWorkspace.id]);
+
+  const refreshWorkspaces = useCallback(() => {
+    setWorkspaces(getWorkspaces());
+    setActiveWorkspace(getActiveWorkspace());
+    setVaultUnlocked(vaultSession.isUnlocked(getActiveWorkspace().id));
+  }, []);
+
+  const openVaultModalFor = useCallback((ws: WorkspaceMeta, mode: VaultModalMode) => {
+    setVaultModalState({ open: true, mode, targetWorkspace: ws });
+  }, []);
+
   // UI layout state
   const [isLeftSidebarOpen, setIsLeftSidebarOpen] = useState(true);
   const [isRightSidebarOpen, setIsRightSidebarOpen] = useState(() =>
@@ -80,9 +129,14 @@ export default function App() {
   );
   const [isSaving, setIsSaving] = useState(false);
   const [headings, setHeadings] = useState<TOCHeading[]>([]);
+  const [pendingRenameDocId, setPendingRenameDocId] = useState<string | null>(null);
 
-  // Modals state
-  const [isSearchModalOpen, setIsSearchModalOpen] = useState(false);
+  // Modals & floating search/replace bar state
+  const [isSearchBarOpen, setIsSearchBarOpen] = useState(false);
+  const [searchScope, setSearchScope] = useState<SearchScope>('doc');
+  const [searchShowReplace, setSearchShowReplace] = useState(false);
+  const [searchInitialQuery, setSearchInitialQuery] = useState('');
+  const [searchQuerySeed, setSearchQuerySeed] = useState(0);
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
   const [isResetModalOpen, setIsResetModalOpen] = useState(false);
   const [isGitHubModalOpen, setIsGitHubModalOpen] = useState(false);
@@ -95,6 +149,10 @@ export default function App() {
   const [moveCopyModalState, setMoveCopyModalState] = useState<{
     mode: MoveCopyMode;
     docId: string;
+  } | null>(null);
+  const [moveCopyFolderModalState, setMoveCopyFolderModalState] = useState<{
+    mode: MoveCopyMode;
+    folderId: string;
   } | null>(null);
   const [historyViewerTarget, setHistoryViewerTarget] = useState<HistoryViewerTarget | null>(null);
 
@@ -244,6 +302,13 @@ export default function App() {
         });
         lastAutoHistoryContentRef.current.set(docId, prevContent);
         lastAutoHistoryAtRef.current.set(docId, now);
+        if (lastAutoHistoryContentRef.current.size > 20) {
+          const oldestKey = lastAutoHistoryContentRef.current.keys().next().value;
+          if (oldestKey !== undefined) {
+            lastAutoHistoryContentRef.current.delete(oldestKey);
+            lastAutoHistoryAtRef.current.delete(oldestKey);
+          }
+        }
         return true;
       }
       if (!lastAutoHistoryAtRef.current.has(docId)) {
@@ -251,6 +316,13 @@ export default function App() {
         if (latest) {
           lastAutoHistoryAtRef.current.set(docId, latest.timestamp);
           lastAutoHistoryContentRef.current.set(docId, latest.content);
+          if (lastAutoHistoryContentRef.current.size > 20) {
+            const oldestKey = lastAutoHistoryContentRef.current.keys().next().value;
+            if (oldestKey !== undefined) {
+              lastAutoHistoryContentRef.current.delete(oldestKey);
+              lastAutoHistoryAtRef.current.delete(oldestKey);
+            }
+          }
         }
       }
       return false;
@@ -285,7 +357,15 @@ export default function App() {
         note: '自动修改历史',
       });
       lastAutoHistoryAtRef.current.set(pending.docId, now);
+      lastAutoHistoryContentRef.current.delete(pending.docId);
       lastAutoHistoryContentRef.current.set(pending.docId, pending.content);
+      if (lastAutoHistoryContentRef.current.size > 20) {
+        const oldestKey = lastAutoHistoryContentRef.current.keys().next().value;
+        if (oldestKey !== undefined) {
+          lastAutoHistoryContentRef.current.delete(oldestKey);
+          lastAutoHistoryAtRef.current.delete(oldestKey);
+        }
+      }
       setSnapshots(StorageService.getSnapshots());
     }
   }, []);
@@ -300,8 +380,16 @@ export default function App() {
     }
     if (docId) {
       if (nextContent !== undefined) {
+        lastAutoHistoryContentRef.current.delete(docId);
         lastAutoHistoryContentRef.current.set(docId, nextContent);
         lastAutoHistoryAtRef.current.set(docId, Date.now());
+        if (lastAutoHistoryContentRef.current.size > 20) {
+          const oldestKey = lastAutoHistoryContentRef.current.keys().next().value;
+          if (oldestKey !== undefined) {
+            lastAutoHistoryContentRef.current.delete(oldestKey);
+            lastAutoHistoryAtRef.current.delete(oldestKey);
+          }
+        }
       } else {
         lastAutoHistoryContentRef.current.delete(docId);
         lastAutoHistoryAtRef.current.delete(docId);
@@ -319,6 +407,21 @@ export default function App() {
       flushPendingAutoHistory();
     };
   }, [activeDocId, docsHydrated, flushPendingAutoHistory]);
+
+  // Keep the persistent n-gram search index synchronized with the user's storage preference.
+  // Disabling immediately frees memory & IndexedDB; re-enabling incrementally backfills missing docs.
+  useEffect(() => {
+    const enabled = settings.searchIndexEnabled !== false;
+    if (!enabled) {
+      searchIndex.setEnabled(false, docs);
+      return;
+    }
+    if (!docsHydrated) return;
+    const timer = window.setTimeout(() => {
+      searchIndex.setEnabled(true, docs);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [docs, docsHydrated, settings.searchIndexEnabled]);
 
   // Execute queued cross-doc heading scroll after Vditor mounts the new doc
   useEffect(() => {
@@ -347,21 +450,51 @@ export default function App() {
     }
   }, [settings]);
 
+  const openSearchBar = useCallback((scope: SearchScope, showReplace: boolean) => {
+    const selText = editorRef.current?.getSelectionText?.() || '';
+    setSearchScope(scope);
+    setSearchShowReplace(showReplace);
+    if (selText) {
+      setSearchInitialQuery(selText);
+    } else {
+      setSearchInitialQuery('');
+    }
+    setSearchQuerySeed((s) => s + 1);
+    setIsSearchBarOpen(true);
+  }, []);
+
   // Keyboard shortcuts listener
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const isCmdOrCtrl = e.metaKey || e.ctrlKey;
+      const lowerKey = e.key.toLowerCase();
 
-      if (isCmdOrCtrl && e.key.toLowerCase() === 's') {
+      if (isCmdOrCtrl && lowerKey === 's') {
         e.preventDefault();
         handleQuickSaveSnapshot();
-      } else if (isCmdOrCtrl && e.key.toLowerCase() === 'k') {
+      } else if (isCmdOrCtrl && e.shiftKey && lowerKey === 'f') {
         e.preventDefault();
-        setIsSearchModalOpen((prev) => !prev);
+        openSearchBar('global', false);
+      } else if (isCmdOrCtrl && e.shiftKey && lowerKey === 'h') {
+        e.preventDefault();
+        openSearchBar('global', true);
+      } else if (isCmdOrCtrl && lowerKey === 'f') {
+        e.preventDefault();
+        openSearchBar('doc', false);
+      } else if (isCmdOrCtrl && lowerKey === 'h') {
+        e.preventDefault();
+        openSearchBar('doc', true);
+      } else if (isCmdOrCtrl && lowerKey === 'k') {
+        e.preventDefault();
+        if (isSearchBarOpen && searchScope === 'global') {
+          setIsSearchBarOpen(false);
+        } else {
+          openSearchBar('global', false);
+        }
       } else if (isCmdOrCtrl && e.key === '/') {
         e.preventDefault();
         setIsShortcutsModalOpen((prev) => !prev);
-      } else if (isCmdOrCtrl && e.shiftKey && e.key.toLowerCase() === 'e') {
+      } else if (isCmdOrCtrl && e.shiftKey && lowerKey === 'e') {
         e.preventDefault();
         setIsLeftSidebarOpen((prev) => !prev);
       }
@@ -369,7 +502,7 @@ export default function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [currentDoc]);
+  }, [currentDoc, isSearchBarOpen, searchScope, openSearchBar]);
 
   // Auto-save content handler (with debounce + VSCode-style automatic local history)
   const handleContentChange = useCallback(
@@ -490,7 +623,7 @@ export default function App() {
     });
   }, []);
 
-  // Create new document
+  // Create new document and request inline rename focus in the sidebar
   const handleCreateDoc = (folderId?: string) => {
     const newDoc: DocItem = {
       id: 'doc-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
@@ -505,6 +638,7 @@ export default function App() {
     setDocs(updated);
     StorageService.saveDocs(updated);
     setActiveDocId(newDoc.id);
+    setPendingRenameDocId(newDoc.id);
   };
 
   // Create new folder (optionally nested under parentId)
@@ -570,6 +704,111 @@ export default function App() {
       StorageService.saveDocs(updated);
       return updated;
     });
+  };
+
+  // Direct folder move via drag-and-drop with strict cycle prevention
+  const handleDirectMoveFolder = (folderId: string, targetParentId?: string) => {
+    if (folderId === targetParentId) return;
+    setFolders((prev) => {
+      const moving = prev.find((f) => f.id === folderId);
+      if (!moving) return prev;
+      if ((moving.parentId || undefined) === (targetParentId || undefined)) return prev;
+
+      if (targetParentId) {
+        const byId = new Map<string, FolderItem>(prev.map((f) => [f.id, f]));
+        const visited = new Set<string>();
+        let curr: string | undefined = targetParentId;
+        while (curr && !visited.has(curr)) {
+          if (curr === folderId) return prev; // Prevent dropping a folder into its own descendant
+          visited.add(curr);
+          curr = byId.get(curr)?.parentId;
+        }
+      }
+
+      const updated = prev.map((f) =>
+        f.id === folderId ? { ...f, parentId: targetParentId } : f
+      );
+      latestFoldersRef.current = updated;
+      StorageService.saveFolders(updated);
+      return updated;
+    });
+  };
+
+  // Recursive folder copy (clones subtree folders + non-trashed docs with fresh IDs & stripped Git bindings)
+  const handleConfirmCopyFolder = (params: {
+    folderId: string;
+    targetParentId?: string;
+    newName: string;
+  }) => {
+    const flushedDocs = flushActiveEditorContent();
+    const allFolders = latestFoldersRef.current;
+    const sourceRoot = allFolders.find((f) => f.id === params.folderId);
+    if (!sourceRoot) return;
+
+    const childrenMap = new Map<string, FolderItem[]>();
+    for (const f of allFolders) {
+      if (f.parentId && f.parentId !== f.id) {
+        const list = childrenMap.get(f.parentId) || [];
+        list.push(f);
+        childrenMap.set(f.parentId, list);
+      }
+    }
+
+    const now = Date.now();
+    const suffix = () => Math.random().toString(36).slice(2, 7);
+    const idMap = new Map<string, string>();
+    const clonedFolders: FolderItem[] = [];
+    const visited = new Set<string>();
+
+    const walkClone = (src: FolderItem, newParentId: string | undefined, isRoot: boolean) => {
+      if (visited.has(src.id)) return;
+      visited.add(src.id);
+      const newId = `folder-${now.toString(36)}-${suffix()}`;
+      idMap.set(src.id, newId);
+      clonedFolders.push({
+        id: newId,
+        name: isRoot ? params.newName : src.name,
+        parentId: newParentId,
+        createdAt: now,
+      });
+      for (const child of childrenMap.get(src.id) || []) {
+        walkClone(child, newId, false);
+      }
+    };
+    walkClone(sourceRoot, params.targetParentId, true);
+
+    const clonedDocs: DocItem[] = [];
+    for (const d of flushedDocs) {
+      if (d.trashed || !d.folderId) continue;
+      const mappedFolderId = idMap.get(d.folderId);
+      if (!mappedFolderId) continue;
+      clonedDocs.push({
+        id: `doc-${now.toString(36)}-${suffix()}`,
+        title: d.title,
+        content: d.content,
+        createdAt: now,
+        updatedAt: now,
+        folderId: mappedFolderId,
+        starred: false,
+      });
+    }
+
+    const nextFolders = [...allFolders, ...clonedFolders];
+    latestFoldersRef.current = nextFolders;
+    setFolders(nextFolders);
+    StorageService.saveFolders(nextFolders);
+
+    if (clonedDocs.length > 0) {
+      const nextDocs = [...clonedDocs, ...flushedDocs];
+      latestDocsRef.current = nextDocs;
+      setDocs(nextDocs);
+      StorageService.saveDocs(nextDocs);
+    }
+
+    showImportToast(
+      'success',
+      `已复制目录「${params.newName}」（${clonedFolders.length} 个目录，${clonedDocs.length} 篇文档）`
+    );
   };
 
   // Confirmed Move from MoveCopyDocModal (in-place local move + optional atomic GitHub rename/move)
@@ -1521,11 +1760,17 @@ export default function App() {
         });
         processCommitResult('整棵树 Commit ', res, isAuto);
         return res;
+      } catch (err) {
+        if (isVaultLockedError(err)) {
+          const ws = getActiveWorkspace();
+          openVaultModalFor(ws, ws.vaultMeta ? 'unlock' : 'setup');
+        }
+        throw err;
       } finally {
         setGithubSyncing(false);
       }
     },
-    [flushActiveEditorContent, processCommitResult]
+    [flushActiveEditorContent, openVaultModalFor, processCommitResult]
   );
 
   // Single-Doc Commit & Push (commits only the selected/active doc via the unified state machine)
@@ -1555,11 +1800,17 @@ export default function App() {
         });
         processCommitResult('单篇 Commit ', res, false);
         return res;
+      } catch (err) {
+        if (isVaultLockedError(err)) {
+          const ws = getActiveWorkspace();
+          openVaultModalFor(ws, ws.vaultMeta ? 'unlock' : 'setup');
+        }
+        throw err;
       } finally {
         setGithubSyncing(false);
       }
     },
-    [flushActiveEditorContent, processCommitResult]
+    [flushActiveEditorContent, openVaultModalFor, processCommitResult]
   );
 
   // Scoped Folder Add & Commit (from folder long-press menu or MasterTocModal)
@@ -1596,11 +1847,17 @@ export default function App() {
         });
         processCommitResult(`目录「${folderName}」Add & Commit `, res, false);
         return res;
+      } catch (err) {
+        if (isVaultLockedError(err)) {
+          const ws = getActiveWorkspace();
+          openVaultModalFor(ws, ws.vaultMeta ? 'unlock' : 'setup');
+        }
+        throw err;
       } finally {
         setGithubSyncing(false);
       }
     },
-    [flushActiveEditorContent, processCommitResult, showImportToast]
+    [flushActiveEditorContent, openVaultModalFor, processCommitResult, showImportToast]
   );
 
   // Pull full remote Markdown tree into matching local workspace folder tree
@@ -1635,9 +1892,10 @@ export default function App() {
 
         const nextFolders = [...latestFoldersRef.current];
         let foldersAdded = false;
+        const wsNow = getActiveWorkspace();
+        const wsRootPrefix = normalizeRootPath(wsNow.gitBinding?.rootPath);
 
-        const resolveFolderPath = (path: string): string | undefined => {
-          const dirSegments = path.split('/').slice(0, -1).filter(Boolean);
+        const resolveFolderSegments = (dirSegments: string[]): string | undefined => {
           let parentId: string | undefined = undefined;
           for (const rawSeg of dirSegments) {
             const cleanSeg = rawSeg.trim();
@@ -1666,6 +1924,19 @@ export default function App() {
           return parentId;
         };
 
+        const resolveFolderPath = (path: string, explicitFolderPath?: string): string | undefined => {
+          if (explicitFolderPath !== undefined) {
+            const segs = explicitFolderPath.split('/').map((s) => s.trim()).filter(Boolean);
+            return segs.length > 0 ? resolveFolderSegments(segs) : undefined;
+          }
+          let relPath = path;
+          if (wsRootPrefix && relPath.startsWith(`${wsRootPrefix}/`)) {
+            relPath = relPath.slice(wsRootPrefix.length + 1);
+          }
+          const dirSegments = relPath.split('/').slice(0, -1).filter(Boolean);
+          return resolveFolderSegments(dirSegments);
+        };
+
         const updatedById = new Map(res.updatedDocs.map((u) => [u.docId, u]));
         const newDocsToAdd: DocItem[] = res.importedDocs.map((imp) => ({
           id:
@@ -1675,7 +1946,7 @@ export default function App() {
             Math.random().toString(36).substring(2, 7),
           title: imp.title,
           content: imp.content,
-          folderId: resolveFolderPath(imp.path),
+          folderId: resolveFolderPath(imp.path, imp.folderPath),
           createdAt: Date.now(),
           updatedAt: Date.now(),
           githubSync: {
@@ -1689,6 +1960,7 @@ export default function App() {
             htmlUrl: imp.htmlUrl,
             provider: imp.provider,
             apiBase: imp.apiBase,
+            vaultPayloadSig: imp.vaultPayloadSig,
           },
         }));
 
@@ -1747,6 +2019,11 @@ export default function App() {
               if (!upd) return d;
               return {
                 ...d,
+                title: upd.title || d.title,
+                folderId:
+                  upd.folderPath !== undefined
+                    ? resolveFolderPath(upd.githubSync.path, upd.folderPath)
+                    : d.folderId,
                 content: upd.content,
                 githubSync: upd.githubSync,
                 updatedAt: Date.now(),
@@ -1820,11 +2097,18 @@ export default function App() {
           conflicts: res.conflicts.length,
           upToDate: res.upToDateCount,
         };
+      } catch (err) {
+        if (isVaultLockedError(err)) {
+          const ws = getActiveWorkspace();
+          refreshWorkspaces();
+          openVaultModalFor(ws, ws.vaultMeta ? 'unlock' : 'setup');
+        }
+        throw err;
       } finally {
         setGithubSyncing(false);
       }
     },
-    [currentDoc?.id, enqueueConflicts, flushActiveEditorContent, showImportToast]
+    [currentDoc?.id, enqueueConflicts, flushActiveEditorContent, openVaultModalFor, refreshWorkspaces, showImportToast]
   );
 
   // Optional timed interval auto-commit worker (manual Commit remains default)
@@ -2566,6 +2850,7 @@ export default function App() {
   // Reset workspace
   const handleResetWorkspace = () => {
     StorageService.resetAllData();
+    void searchIndex.clear();
     setDocs(StorageService.getDocs());
     setDocsHydrated(true);
     setFolders(StorageService.getFolders());
@@ -2686,6 +2971,21 @@ export default function App() {
     setIsAgentModalOpen(true);
   }, [restoreMainUiShell]);
 
+  // Physically isolated workspace switch: flush pending IDB writes, persist ID, reload for full memory release
+  const handleSwitchWorkspace = useCallback(
+    async (nextWorkspaceId: string) => {
+      try {
+        flushActiveEditorContent();
+        await StorageService.flushPendingWrites();
+      } catch {
+        // proceed cleanly even if flush encountered a non-fatal error
+      }
+      setActiveWorkspaceId(nextWorkspaceId);
+      window.location.reload();
+    },
+    [flushActiveEditorContent]
+  );
+
   return (
     <div
       id="stackedit-app"
@@ -2706,7 +3006,7 @@ export default function App() {
           setSettings((s) => ({ ...s, theme: s.theme === 'dark' ? 'light' : 'dark' }))
         }
         isSaving={isSaving}
-        onOpenSearch={() => setIsSearchModalOpen(true)}
+        onOpenSearch={() => openSearchBar('global', false)}
         onOpenAgentReplace={() => {
           setAgentPeekState(null);
           setIsAgentModalOpen(true);
@@ -2719,6 +3019,16 @@ export default function App() {
         pendingCommitCount={pendingCommitDocs.length}
         commitMode={syncPrefs.commitMode}
         onOpenGitHubSync={() => setIsGitHubModalOpen(true)}
+        readOnly={readOnly}
+        onToggleReadOnly={() => setReadOnly((v) => !v)}
+        isVault={isVaultWorkspace(activeWorkspace)}
+        vaultUnlocked={vaultUnlocked}
+        onOpenVaultAction={() =>
+          openVaultModalFor(
+            activeWorkspace,
+            activeWorkspace.vaultMeta ? (vaultUnlocked ? 'change' : 'unlock') : 'setup'
+          )
+        }
       />
 
       {/* Main Workspace Body */}
@@ -2735,14 +3045,25 @@ export default function App() {
           onRenameFolder={handleRenameFolder}
           onDeleteFolder={handleDeleteFolder}
           onRenameDoc={(id, title) => {
-            const updated = docs.map((d) => (d.id === id ? { ...d, title } : d));
-            latestDocsRef.current = updated;
-            setDocs(updated);
-            StorageService.saveDocs(updated);
+            setDocs((prev) => {
+              const updated = prev.map((d) => (d.id === id ? { ...d, title } : d));
+              latestDocsRef.current = updated;
+              StorageService.saveDocs(updated);
+              return updated;
+            });
           }}
           onRequestMoveDoc={(docId) => setMoveCopyModalState({ mode: 'move', docId })}
           onRequestCopyDoc={(docId) => setMoveCopyModalState({ mode: 'copy', docId })}
+          onRequestMoveFolder={(folderId) =>
+            setMoveCopyFolderModalState({ mode: 'move', folderId })
+          }
+          onRequestCopyFolder={(folderId) =>
+            setMoveCopyFolderModalState({ mode: 'copy', folderId })
+          }
           onDirectMoveDoc={handleDirectMoveDoc}
+          onDirectMoveFolder={handleDirectMoveFolder}
+          pendingRenameDocId={pendingRenameDocId}
+          onClearPendingRenameDoc={() => setPendingRenameDocId(null)}
           onToggleStarDoc={handleToggleStarDoc}
           onTrashDoc={handleTrashDoc}
           onRestoreDoc={handleRestoreDoc}
@@ -2771,6 +3092,20 @@ export default function App() {
               currentContent: currentDoc.content,
             });
           }}
+          workspaces={workspaces}
+          activeWorkspace={activeWorkspace}
+          vaultUnlocked={vaultUnlocked}
+          onSwitchWorkspace={(id) => void handleSwitchWorkspace(id)}
+          onOpenWorkspaceModal={(tab) => {
+            setWorkspaceModalTab(tab || 'list');
+            setWorkspaceModalOpen(true);
+          }}
+          onOpenVaultUnlock={() =>
+            openVaultModalFor(
+              activeWorkspace,
+              activeWorkspace.vaultMeta ? (vaultUnlocked ? 'change' : 'unlock') : 'setup'
+            )
+          }
         />
 
         {/* Center Editor (Vditor core + TikZJax) */}
@@ -2778,6 +3113,143 @@ export default function App() {
           id="editor-workspace"
           className="flex-1 h-full overflow-hidden flex flex-col relative bg-slate-900 theme-light:bg-white min-w-0"
         >
+          <SearchReplaceBar
+            isOpen={isSearchBarOpen}
+            onClose={() => setIsSearchBarOpen(false)}
+            scope={searchScope}
+            onChangeScope={setSearchScope}
+            showReplace={searchShowReplace}
+            onToggleReplace={setSearchShowReplace}
+            initialQuery={searchInitialQuery}
+            querySeed={searchQuerySeed}
+            docs={docs}
+            folders={folders}
+            activeDoc={currentDoc}
+            getLiveActiveContent={() => {
+              if (!currentDoc) return '';
+              if (editorRef.current?.hasPendingEdit?.()) {
+                const live = editorRef.current.getValue();
+                if (typeof live === 'string') return live;
+              }
+              return latestDocsRef.current.find((d) => d.id === currentDoc.id)?.content ?? currentDoc.content;
+            }}
+            onHighlightActiveDoc={(params: {
+              query: string;
+              options: SearchOptions;
+              activeIndex: number;
+              scroll: boolean;
+              fallbackLine?: number;
+              fallbackSnippet?: string;
+            }) => {
+              editorRef.current?.highlightSearchMatches?.(params);
+            }}
+            onClearHighlights={() => {
+              editorRef.current?.clearSearchHighlights?.();
+            }}
+            onJumpToMatch={({ docId, query, options, occurrenceIndex, line, snippet }) => {
+              const runHighlight = () => {
+                if (!editorRef.current) return;
+                if (query) {
+                  const found = editorRef.current.highlightSearchMatches({
+                    query,
+                    options,
+                    activeIndex: occurrenceIndex,
+                    scroll: true,
+                    fallbackLine: line,
+                    fallbackSnippet: snippet,
+                  });
+                  if (found === 0 && (line || snippet)) {
+                    editorRef.current.scrollToLineOrSnippet({ line, snippet });
+                  }
+                } else {
+                  editorRef.current.scrollToLineOrSnippet({ line, snippet });
+                }
+              };
+              if (docId === activeDocIdRef.current) {
+                runHighlight();
+              } else {
+                setActiveDocId(docId);
+                window.setTimeout(runHighlight, 200);
+                window.setTimeout(runHighlight, 480);
+              }
+            }}
+            onApplyDocContent={(docId, nextContent, backupNote) => {
+              const target = latestDocsRef.current.find((d) => d.id === docId);
+              if (!target || target.content === nextContent) return;
+              if (docId === activeDocIdRef.current && saveTimeoutRef.current) {
+                clearTimeout(saveTimeoutRef.current);
+                saveTimeoutRef.current = null;
+                setIsSaving(false);
+              }
+              if (backupNote) {
+                StorageService.addSnapshot({
+                  docId: target.id,
+                  title: target.title,
+                  content: target.content,
+                  kind: 'backup',
+                  note: backupNote,
+                });
+                setSnapshots(StorageService.getSnapshots());
+              }
+              cancelPendingAutoHistory(target.id, nextContent);
+              const now = Date.now();
+              const updated = latestDocsRef.current.map((d) =>
+                d.id === docId ? { ...d, content: nextContent, updatedAt: now } : d
+              );
+              latestDocsRef.current = updated;
+              StorageService.saveDocs(updated);
+              setDocs(updated);
+              if (docId === activeDocIdRef.current && editorRef.current) {
+                editorRef.current.setValue(nextContent);
+              }
+            }}
+            onApplyGlobalReplacements={(updates, summaryLabel) => {
+              if (updates.length === 0) return;
+              const updateMap = new Map<string, (typeof updates)[number]>();
+              for (const u of updates) updateMap.set(u.docId, u);
+              if (
+                activeDocIdRef.current &&
+                updateMap.has(activeDocIdRef.current) &&
+                saveTimeoutRef.current
+              ) {
+                clearTimeout(saveTimeoutRef.current);
+                saveTimeoutRef.current = null;
+                setIsSaving(false);
+              }
+              for (const u of updates) {
+                const target = latestDocsRef.current.find((d) => d.id === u.docId);
+                if (target && target.content !== u.nextContent) {
+                  StorageService.addSnapshot({
+                    docId: target.id,
+                    title: target.title,
+                    content: target.content,
+                    kind: 'backup',
+                    note: `全局替换前自动备份（${u.count} 处）`,
+                  });
+                  cancelPendingAutoHistory(target.id, u.nextContent);
+                }
+              }
+              setSnapshots(StorageService.getSnapshots());
+              const now = Date.now();
+              const updated = latestDocsRef.current.map((d) => {
+                const u = updateMap.get(d.id);
+                return u && d.content !== u.nextContent
+                  ? { ...d, content: u.nextContent, updatedAt: now }
+                  : d;
+              });
+              latestDocsRef.current = updated;
+              StorageService.saveDocs(updated);
+              setDocs(updated);
+              const activeUpdate = activeDocIdRef.current
+                ? updateMap.get(activeDocIdRef.current)
+                : undefined;
+              if (activeUpdate && editorRef.current) {
+                editorRef.current.setValue(activeUpdate.nextContent);
+              }
+              showImportToast('success', summaryLabel);
+            }}
+            onNotify={showImportToast}
+          />
           {!docsHydrated ? (
             <div className="flex-1 flex flex-col items-center justify-center text-slate-500 gap-2">
               <p className="text-xs">正在从本地数据库加载文档...</p>
@@ -2791,18 +3263,49 @@ export default function App() {
               mode={settings.mode}
               settings={settings}
               theme={settings.theme}
+              readOnly={readOnly}
               onChange={handleContentChange}
               onHeadingsChange={setHeadings}
             />
           ) : (
-            <div className="flex-1 flex flex-col items-center justify-center text-slate-500 gap-3">
-              <p className="text-sm">暂无打开的文档</p>
-              <button
-                onClick={() => handleCreateDoc()}
-                className="px-4 py-2 bg-sky-500 text-white rounded-xl text-xs font-semibold hover:bg-sky-600 transition-colors"
-              >
-                新建文档
-              </button>
+            <div className="flex-1 flex flex-col items-center justify-center text-slate-400 gap-3 px-6 text-center">
+              <p className="text-sm font-medium text-slate-300 theme-light:text-slate-700">
+                「{activeWorkspace.name}」暂无打开的文档
+              </p>
+              <p className="text-xs text-slate-500 max-w-sm">
+                {activeWorkspace.kind === 'vault'
+                  ? '加密空间本地保持明文以便极速检索；同步到 Git 时自动使用口令派生密钥进行 AES-256-GCM 加密。'
+                  : activeWorkspace.kind === 'collab'
+                    ? '协作文档工作区支持默认只读浏览与子目录同步，避免编辑器误触改写引发多余 diff。'
+                    : '您可以新建本地文档，或通过 Git 同步拉取已有仓库。'}
+              </p>
+              <div className="flex items-center gap-2 mt-1 flex-wrap justify-center">
+                <button
+                  onClick={() => handleCreateDoc()}
+                  className="px-4 py-2 bg-sky-500 text-white rounded-xl text-xs font-semibold hover:bg-sky-600 transition-colors"
+                >
+                  新建文档
+                </button>
+                <button
+                  onClick={() => setIsGitHubModalOpen(true)}
+                  className="px-4 py-2 bg-slate-800 theme-light:bg-slate-100 text-slate-200 theme-light:text-slate-700 border border-slate-700 theme-light:border-slate-300 rounded-xl text-xs font-semibold hover:bg-slate-700 theme-light:hover:bg-slate-200 transition-colors"
+                >
+                  连接 Git 并拉取
+                </button>
+                {activeWorkspace.kind === 'vault' && !vaultUnlocked && (
+                  <button
+                    onClick={() =>
+                      openVaultModalFor(
+                        activeWorkspace,
+                        activeWorkspace.vaultMeta ? 'unlock' : 'setup'
+                      )
+                    }
+                    className="px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-semibold hover:bg-emerald-500 transition-colors"
+                  >
+                    {activeWorkspace.vaultMeta ? '解锁云端密钥' : '初始化加密口令'}
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </main>
@@ -2856,13 +3359,6 @@ export default function App() {
       />
 
       {/* Global Modals */}
-      <SearchModal
-        isOpen={isSearchModalOpen}
-        onClose={() => setIsSearchModalOpen(false)}
-        docs={docs}
-        onSelectDoc={(id) => setActiveDocId(id)}
-      />
-
       <ShortcutsModal
         isOpen={isShortcutsModalOpen}
         onClose={() => setIsShortcutsModalOpen(false)}
@@ -2987,6 +3483,23 @@ export default function App() {
         onConfirmCopy={handleConfirmCopyDoc}
       />
 
+      <MoveCopyFolderModal
+        isOpen={moveCopyFolderModalState !== null}
+        mode={moveCopyFolderModalState?.mode || 'move'}
+        folder={
+          moveCopyFolderModalState
+            ? folders.find((f) => f.id === moveCopyFolderModalState.folderId) || null
+            : null
+        }
+        folders={folders}
+        docs={docs}
+        onClose={() => setMoveCopyFolderModalState(null)}
+        onConfirmMove={({ folderId, targetParentId }) =>
+          handleDirectMoveFolder(folderId, targetParentId)
+        }
+        onConfirmCopy={handleConfirmCopyFolder}
+      />
+
       {importToast && (
         <div
           className={`fixed bottom-10 right-4 z-50 max-w-sm px-4 py-3 rounded-xl border shadow-2xl text-xs flex items-start gap-2.5 backdrop-blur-md ${
@@ -3004,6 +3517,37 @@ export default function App() {
             ×
           </button>
         </div>
+      )}
+      <WorkspaceModal
+        isOpen={workspaceModalOpen}
+        initialTab={workspaceModalTab}
+        activeWorkspaceId={activeWorkspace.id}
+        theme={settings.theme}
+        onClose={() => setWorkspaceModalOpen(false)}
+        onSwitchWorkspace={(id) => void handleSwitchWorkspace(id)}
+        onWorkspacesChanged={refreshWorkspaces}
+        onOpenVaultModal={(ws, mode) => openVaultModalFor(ws, mode)}
+      />
+
+      {vaultModalState && (
+        <VaultPassphraseModal
+          isOpen={vaultModalState.open}
+          mode={vaultModalState.mode}
+          workspace={vaultModalState.targetWorkspace}
+          theme={settings.theme}
+          onClose={() => setVaultModalState(null)}
+          onSuccess={() => {
+            refreshWorkspaces();
+            showImportToast(
+              'success',
+              vaultModalState.mode === 'unlock'
+                ? '加密空间云端密钥已解锁（仅保存在当前会话内存中）'
+                : vaultModalState.mode === 'change'
+                  ? '云端加密口令已更新'
+                  : '云端加密口令与密钥已初始化'
+            );
+          }}
+        />
       )}
     </div>
   );

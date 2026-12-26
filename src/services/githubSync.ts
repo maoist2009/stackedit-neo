@@ -8,7 +8,26 @@ import {
   GitProviderType,
   GitSyncPreferences,
   PendingRemoteDelete,
+  VaultMetaEnvelope,
 } from '../types';
+import {
+  getActiveWorkspace,
+  getWorkspaceStorageKey,
+  isVaultWorkspace,
+  normalizeRootPath,
+  updateWorkspace,
+} from './workspace';
+import {
+  buildOpaqueObjectPath,
+  buildVaultMetaPath,
+  computeOpaqueObjectId,
+  decryptVaultObject,
+  encryptVaultObject,
+  extractObjectIdFromPath,
+  isVaultEnvelope,
+  parseVaultMetaJson,
+  vaultSession,
+} from './vaultCrypto';
 
 const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
 const DEFAULT_GITHUB_WEB_BASE = 'https://github.com';
@@ -16,8 +35,34 @@ const TOKEN_STORAGE_KEY = 'stackedit_github_token_v1';
 const AUTH_MODE_KEY = 'stackedit_github_auth_mode_v1';
 const PROVIDER_STORAGE_KEY = 'stackedit_git_provider_v1';
 const SERVER_URL_STORAGE_KEY = 'stackedit_git_server_url_v1';
-const SYNC_PREFS_STORAGE_KEY = 'stackedit_git_sync_prefs_v1';
-const PENDING_DELETES_STORAGE_KEY = 'stackedit_git_pending_deletes_v1';
+const SYNC_PREFS_STORAGE_KEY = getWorkspaceStorageKey('stackedit_git_sync_prefs_v1');
+const PENDING_DELETES_STORAGE_KEY = getWorkspaceStorageKey('stackedit_git_pending_deletes_v1');
+
+export const VAULT_LOCKED_PREFIX = 'VAULT_LOCKED:';
+
+export function isVaultLockedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return msg.startsWith(VAULT_LOCKED_PREFIX);
+}
+
+export function deriveVaultFolderPath(doc: DocItem, folders: FolderItem[]): string {
+  const folderById = new Map(folders.map((f) => [f.id, f]));
+  const segments: string[] = [];
+  const seen = new Set<string>();
+  let currId = doc.folderId;
+  while (currId && !seen.has(currId)) {
+    seen.add(currId);
+    const f = folderById.get(currId);
+    if (!f) break;
+    segments.unshift(f.name.trim() || 'folder');
+    currId = f.parentId;
+  }
+  return segments.join('/');
+}
+
+function buildVaultPayloadSig(title: string, folderPath: string): string {
+  return JSON.stringify([title, folderPath]);
+}
 
 export function getPendingRemoteDeletes(): PendingRemoteDelete[] {
   try {
@@ -158,13 +203,26 @@ const DEFAULT_SYNC_PREFS: GitSyncPreferences = {
 };
 
 export function getSavedGitSyncPrefs(): GitSyncPreferences {
+  const ws = getActiveWorkspace();
+  const bindingRepo = ws.gitBinding?.owner && ws.gitBinding?.repo
+    ? `${ws.gitBinding.owner}/${ws.gitBinding.repo}`
+    : '';
+  const bindingBranch = ws.gitBinding?.branch || 'main';
   try {
     const raw = localStorage.getItem(SYNC_PREFS_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_SYNC_PREFS };
+    if (!raw) {
+      return {
+        ...DEFAULT_SYNC_PREFS,
+        defaultRepoFull: bindingRepo,
+        defaultBranch: bindingBranch,
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<GitSyncPreferences>;
+    const savedRepo = typeof parsed.defaultRepoFull === 'string' ? parsed.defaultRepoFull : '';
+    const savedBranch = typeof parsed.defaultBranch === 'string' && parsed.defaultBranch ? parsed.defaultBranch : '';
     return {
-      defaultRepoFull: typeof parsed.defaultRepoFull === 'string' ? parsed.defaultRepoFull : '',
-      defaultBranch: typeof parsed.defaultBranch === 'string' && parsed.defaultBranch ? parsed.defaultBranch : 'main',
+      defaultRepoFull: savedRepo || bindingRepo,
+      defaultBranch: savedBranch || bindingBranch || 'main',
       commitMode: parsed.commitMode === 'interval' ? 'interval' : 'manual',
       autoCommitMinutes:
         typeof parsed.autoCommitMinutes === 'number' && parsed.autoCommitMinutes >= 1
@@ -174,7 +232,11 @@ export function getSavedGitSyncPrefs(): GitSyncPreferences {
       lastAutoCommitAt: typeof parsed.lastAutoCommitAt === 'number' ? parsed.lastAutoCommitAt : undefined,
     };
   } catch {
-    return { ...DEFAULT_SYNC_PREFS };
+    return {
+      ...DEFAULT_SYNC_PREFS,
+      defaultRepoFull: bindingRepo,
+      defaultBranch: bindingBranch,
+    };
   }
 }
 
@@ -200,7 +262,7 @@ function sanitizeGitSegment(name: string, fallback: string): string {
  * Derives the canonical workspace tree path (e.g. "Folder/Subfolder/Title.md")
  * matching the folder hierarchy instead of a flat hardcoded prefix.
  */
-export function deriveDocTreePath(doc: DocItem, folders: FolderItem[]): string {
+export function deriveDocTreePath(doc: DocItem, folders: FolderItem[], rootPath?: string): string {
   const folderById = new Map(folders.map((f) => [f.id, f]));
   const segments: string[] = [];
   const seen = new Set<string>();
@@ -219,7 +281,9 @@ export function deriveDocTreePath(doc: DocItem, folders: FolderItem[]): string {
     const ext = existingExtMatch ? existingExtMatch[0] : '.md';
     baseTitle = `${baseTitle}${ext}`;
   }
-  return segments.length > 0 ? `${segments.join('/')}/${baseTitle}` : baseTitle;
+  const relPath = segments.length > 0 ? `${segments.join('/')}/${baseTitle}` : baseTitle;
+  const prefix = normalizeRootPath(rootPath);
+  return prefix ? `${prefix}/${relPath}` : relPath;
 }
 
 export interface AuthConfigStatus {
@@ -500,6 +564,95 @@ export async function fetchGitHubTree(
     }));
 }
 
+export async function fetchGitVaultTree(
+  token: string,
+  owner: string,
+  repo: string,
+  branch: string,
+  rootPath?: string
+): Promise<GitHubTreeFile[]> {
+  const resp = await githubApiFetch(
+    token,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1&t=${Date.now()}`
+  );
+  const data = await parseJsonSafe<{
+    tree?: Array<{ path: string; type: string; sha: string; size?: number }>;
+    truncated?: boolean;
+    message?: string;
+  }>(resp);
+  if (resp.status === 409 && /empty/i.test(data?.message || '')) {
+    throw new Error('EMPTY_REPO: 该仓库当前为空，尚无提交历史');
+  }
+  if (!resp.ok || !data) {
+    throw new Error(data?.message || `获取加密仓库目录树失败 (HTTP ${resp.status})`);
+  }
+  if (data.truncated) {
+    throw new Error('仓库文件树过大且已被 API 截断，已中止拉取以防止遗漏');
+  }
+  const prefix = normalizeRootPath(rootPath);
+  const objectsPrefix = prefix ? `${prefix}/objects/` : 'objects/';
+  return (data.tree || [])
+    .filter(
+      (item) =>
+        item.type === 'blob' &&
+        item.path.startsWith(objectsPrefix) &&
+        /\.enc$/i.test(item.path)
+    )
+    .map((item) => ({
+      path: item.path,
+      sha: item.sha,
+      size: item.size ?? 0,
+    }));
+}
+
+export async function fetchRemoteVaultMeta(params: {
+  token: string;
+  owner: string;
+  repo: string;
+  branch: string;
+  rootPath?: string;
+}): Promise<{ exists: boolean; meta: VaultMetaEnvelope | null; sha?: string; path: string }> {
+  const metaPath = buildVaultMetaPath(params.rootPath);
+  const file = await fetchGitHubFile(
+    params.token,
+    params.owner,
+    params.repo,
+    metaPath,
+    params.branch
+  );
+  if (!file) {
+    return { exists: false, meta: null, path: metaPath };
+  }
+  const meta = parseVaultMetaJson(file.content);
+  return { exists: true, meta, sha: file.sha, path: metaPath };
+}
+
+export async function pushRemoteVaultMeta(params: {
+  token: string;
+  owner: string;
+  repo: string;
+  branch: string;
+  rootPath?: string;
+  meta: VaultMetaEnvelope;
+  sha?: string;
+}): Promise<{ sha: string; path: string }> {
+  const metaPath = buildVaultMetaPath(params.rootPath);
+  const pushed = await pushGitHubFile({
+    token: params.token,
+    owner: params.owner,
+    repo: params.repo,
+    branch: params.branch,
+    path: metaPath,
+    content: JSON.stringify(params.meta, null, 2),
+    sha: params.sha,
+    message: 'vault meta update',
+  });
+  if (pushed.status === 'conflict') {
+    throw new Error('远端 vault-meta.json 已被修改，请先拉取同步后再重试');
+  }
+  return { sha: pushed.sha, path: pushed.path };
+}
+
 export async function fetchGitHubFile(
   token: string,
   owner: string,
@@ -576,10 +729,13 @@ export interface GitFileCommitItem {
   htmlUrl?: string;
 }
 
+const MAX_HIST_CACHE_ENTRIES = 24;
+const MAX_HIST_CACHE_CHARS = 2 * 1024 * 1024; // ~4 MB UTF-16 cap
 const historicalFileCache = new Map<
   string,
   { path: string; sha: string; content: string; html_url?: string }
 >();
+let historicalFileCacheChars = 0;
 
 /**
  * Fetches commit history for a specific file path on a branch (works for GitHub & Gitea).
@@ -675,7 +831,12 @@ export async function fetchGitFileAtCommit(params: {
   const apiBase = (params.overrideConfig?.apiBase || saved.apiBase).replace(/\/+$/, '');
   const cacheKey = `${provider}:${apiBase}:${params.owner}/${params.repo}@${params.commitSha}:${params.path}`;
   const cached = historicalFileCache.get(cacheKey);
-  if (cached) return cached;
+  if (cached) {
+    // Refresh LRU order
+    historicalFileCache.delete(cacheKey);
+    historicalFileCache.set(cacheKey, cached);
+    return cached;
+  }
 
   const file = await fetchGitHubFile(
     params.token,
@@ -686,7 +847,40 @@ export async function fetchGitFileAtCommit(params: {
     params.overrideConfig
   );
   if (file) {
-    historicalFileCache.set(cacheKey, file);
+    let resolvedFile = file;
+    const ws = getActiveWorkspace();
+    if (isVaultWorkspace(ws) && isVaultEnvelope(file.content)) {
+      const dek = vaultSession.getDek(ws.id);
+      if (dek) {
+        try {
+          const payload = await decryptVaultObject(
+            dek,
+            extractObjectIdFromPath(params.path),
+            file.content
+          );
+          resolvedFile = { ...file, content: payload.content };
+        } catch {
+          // leave raw envelope if decryption fails for a historical commit
+        }
+      }
+    }
+    const fileChars = resolvedFile.content.length;
+    if (fileChars <= MAX_HIST_CACHE_CHARS) {
+      while (
+        historicalFileCache.size >= MAX_HIST_CACHE_ENTRIES ||
+        (historicalFileCacheChars + fileChars > MAX_HIST_CACHE_CHARS &&
+          historicalFileCache.size > 0)
+      ) {
+        const oldestKey = historicalFileCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = historicalFileCache.get(oldestKey);
+        if (oldest) historicalFileCacheChars -= oldest.content.length;
+        historicalFileCache.delete(oldestKey);
+      }
+      historicalFileCache.set(cacheKey, resolvedFile);
+      historicalFileCacheChars += fileChars;
+    }
+    return resolvedFile;
   }
   return file;
 }
@@ -879,6 +1073,9 @@ export async function syncLinkedDocWithGitHub(
   const cfg = getSavedGitProviderConfig();
   if (meta.apiBase && meta.apiBase !== cfg.apiBase) {
     throw new Error(`该文档绑定于 ${meta.apiBase}，请先切换回对应 Git 服务器后再同步`);
+  }
+  if (isVaultWorkspace()) {
+    throw new Error('加密空间禁止明文单文件同步，请使用工作区同步（自动云端加密）');
   }
 
   const remote = await fetchGitHubFile(token, meta.owner, meta.repo, meta.path, meta.branch);
@@ -1451,6 +1648,111 @@ export function getPendingCommitDocs(
   const movingBoundDocs: Array<{ doc: DocItem; desiredPath: string }> = [];
   const fixedPending: PendingCommitDocItem[] = [];
 
+  const ws = getActiveWorkspace();
+  const isVault = isVaultWorkspace(ws);
+  const wsRootPath = normalizeRootPath(ws.gitBinding?.rootPath);
+
+  if (isVault) {
+    const boundPending: PendingCommitDocItem[] = [];
+    for (const doc of boundActive) {
+      const sync = doc.githubSync!;
+      const folderPath = deriveVaultFolderPath(doc, folders);
+      const sig = buildVaultPayloadSig(doc.title, folderPath);
+      const metaChanged = sync.vaultPayloadSig !== undefined && sync.vaultPayloadSig !== sig;
+      if (doc.content !== sync.lastSyncedContent || metaChanged || forceSet?.has(doc.id)) {
+        boundPending.push({
+          doc,
+          owner: sync.owner,
+          repo: sync.repo,
+          branch: sync.branch,
+          path: normalizeRepoFilePath(sync.path),
+          isUnbound: false,
+          isPathMoved: false,
+        });
+      }
+    }
+    const unboundVaultPending: PendingCommitDocItem[] = [];
+    if ((prefs.autoBindTree || options?.includeUnboundEvenIfDisabled) && hasDefaultRepo) {
+      for (const doc of activeDocs) {
+        if (doc.githubSync) continue;
+        unboundVaultPending.push({
+          doc,
+          owner: defOwner,
+          repo: defRepo,
+          branch: effectiveBranch,
+          path: buildOpaqueObjectPath('pending', wsRootPath),
+          isUnbound: true,
+          isPathMoved: false,
+        });
+      }
+    }
+    const deletedVaultPending: PendingCommitDocItem[] = [];
+    const seenDelKeys = new Set<string>();
+    for (const doc of docs) {
+      if (
+        !doc.trashed ||
+        !doc.githubSync ||
+        (doc.githubSync.apiBase && doc.githubSync.apiBase !== activeApiBase)
+      ) {
+        continue;
+      }
+      const sync = doc.githubSync;
+      const cleanPath = normalizeRepoFilePath(sync.path);
+      const delKey = `${sync.owner}/${sync.repo}::${sync.branch}::${cleanPath}`.toLowerCase();
+      if (seenDelKeys.has(delKey)) continue;
+      seenDelKeys.add(delKey);
+      deletedVaultPending.push({
+        doc,
+        owner: sync.owner,
+        repo: sync.repo,
+        branch: sync.branch,
+        path: cleanPath,
+        isUnbound: false,
+        isPathMoved: false,
+        isDeleted: true,
+      });
+    }
+    const vaultTombstones = getPendingRemoteDeletes().filter(
+      (t) => !t.apiBase || t.apiBase === activeApiBase
+    );
+    for (const t of vaultTombstones) {
+      const cleanPath = normalizeRepoFilePath(t.path);
+      const delKey = `${t.owner}/${t.repo}::${t.branch}::${cleanPath}`.toLowerCase();
+      if (seenDelKeys.has(delKey)) continue;
+      seenDelKeys.add(delKey);
+      deletedVaultPending.push({
+        doc: {
+          id: t.id,
+          title: t.title,
+          content: '',
+          createdAt: t.deletedAt,
+          updatedAt: t.deletedAt,
+          trashed: true,
+          githubSync: {
+            owner: t.owner,
+            repo: t.repo,
+            branch: t.branch,
+            path: cleanPath,
+            lastSyncedSha: t.lastSyncedSha,
+            lastSyncedContent: '',
+            lastSyncedAt: t.deletedAt,
+            provider: t.provider,
+            apiBase: t.apiBase,
+          },
+        },
+        owner: t.owner,
+        repo: t.repo,
+        branch: t.branch,
+        path: cleanPath,
+        isUnbound: false,
+        isPathMoved: false,
+        isDeleted: true,
+        tombstoneId: t.id,
+      });
+    }
+    return [...boundPending, ...unboundVaultPending, ...deletedVaultPending];
+  }
+
   for (const doc of boundActive) {
     const sync = doc.githubSync!;
     const currentPath = normalizeRepoFilePath(sync.path);
@@ -1466,7 +1768,7 @@ export function getPendingCommitDocs(
     const canonicalTreePath = explicitOverride
       ? explicitOverride
       : shouldFollowTree
-        ? normalizeRepoFilePath(deriveDocTreePath(doc, folders))
+        ? normalizeRepoFilePath(deriveDocTreePath(doc, folders, wsRootPath))
         : currentPath;
 
     if ((explicitOverride || shouldFollowTree) && canonicalTreePath && canonicalTreePath !== currentPath) {
@@ -1516,7 +1818,7 @@ export function getPendingCommitDocs(
       const explicitOverride = options?.customPathByDocId?.[doc.id]
         ? normalizeRepoFilePath(options.customPathByDocId[doc.id])
         : '';
-      const rawCandidate = explicitOverride || deriveDocTreePath(doc, folders);
+      const rawCandidate = explicitOverride || deriveDocTreePath(doc, folders, wsRootPath);
       const finalPath = explicitOverride
         ? rawCandidate
         : deduplicateTreePath(rawCandidate, usedPaths);
@@ -1661,6 +1963,426 @@ export interface WorkspaceTreeCommitResult {
  * - On Gitea / Forgejo: pushes safely per file via Contents API with SHA checks.
  * - Always records partial successes cleanly and never silently overwrites diverged remote files.
  */
+export async function commitVaultWorkspaceChanges(params: {
+  token: string;
+  docs: DocItem[];
+  folders: FolderItem[];
+  prefs: GitSyncPreferences;
+  onlyDocIds?: string[];
+  includeUnboundEvenIfDisabled?: boolean;
+  targetRepoFull?: string;
+  targetBranch?: string;
+  forceDocIds?: string[];
+}): Promise<WorkspaceTreeCommitResult> {
+  const ws = getActiveWorkspace();
+  const dek = vaultSession.getDek(ws.id);
+  if (!dek) {
+    throw new Error(`${VAULT_LOCKED_PREFIX} 请先输入加密口令解锁加密空间`);
+  }
+  const cfg = getSavedGitProviderConfig();
+  const wsRootPath = normalizeRootPath(ws.gitBinding?.rootPath);
+
+  let pending = getPendingCommitDocs(params.docs, params.folders, params.prefs, cfg.apiBase, {
+    includeUnboundEvenIfDisabled: params.includeUnboundEvenIfDisabled,
+    targetRepoFull: params.targetRepoFull,
+    targetBranch: params.targetBranch,
+    forceDocIds: params.forceDocIds,
+  });
+  if (params.onlyDocIds) {
+    const idSet = new Set(params.onlyDocIds);
+    pending = pending.filter((p) => idSet.has(p.doc.id));
+  }
+
+  const result: WorkspaceTreeCommitResult = {
+    committed: [],
+    deleted: [],
+    conflicts: [],
+    errors: [],
+    upToDateCount: 0,
+  };
+  if (pending.length === 0) return result;
+
+  const groups = new Map<string, PendingCommitDocItem[]>();
+  for (const item of pending) {
+    const key = `${item.owner}/${item.repo}::${item.branch}`;
+    const list = groups.get(key) || [];
+    list.push(item);
+    groups.set(key, list);
+  }
+
+  for (const [, items] of groups.entries()) {
+    const { owner, repo, branch } = items[0];
+    // Neutral commit message — never leaks titles, paths, or folder names
+    const commitMsg = `vault sync (${items.length} file${items.length > 1 ? 's' : ''})`;
+
+    // Ensure vault-meta.json exists on remote before pushing ciphertext objects
+    if (ws.vaultMeta) {
+      try {
+        const remoteMeta = await fetchRemoteVaultMeta({
+          token: params.token,
+          owner,
+          repo,
+          branch,
+          rootPath: wsRootPath,
+        });
+        if (!remoteMeta.exists) {
+          await pushRemoteVaultMeta({
+            token: params.token,
+            owner,
+            repo,
+            branch,
+            rootPath: wsRootPath,
+            meta: ws.vaultMeta,
+          });
+        }
+      } catch (err) {
+        result.errors.push({
+          path: buildVaultMetaPath(wsRootPath),
+          message: err instanceof Error ? err.message : '同步 vault-meta.json 失败',
+        });
+        continue;
+      }
+    }
+
+    const useAtomicGitData = cfg.provider !== 'gitea';
+    let branchReady = false;
+    let headCommitSha = '';
+    let baseTreeSha = '';
+    let entryByPath = new Map<string, GitTreeEntry>();
+
+    if (useAtomicGitData) {
+      try {
+        const branchState = await getBranchHeadAndTree(params.token, owner, repo, branch);
+        headCommitSha = branchState.headCommitSha;
+        baseTreeSha = branchState.baseTreeSha;
+        entryByPath = new Map(
+          branchState.treeEntries.filter((e) => e.type === 'blob' && e.sha).map((e) => [e.path, e])
+        );
+        branchReady = true;
+      } catch {
+        branchReady = false;
+      }
+    }
+
+    const treeUpdates: GitTreeEntry[] = [];
+    const preparedCommits: Array<{
+      docId: string;
+      path: string;
+      sha: string;
+      content: string;
+      vaultPayloadSig: string;
+    }> = [];
+    const preparedDeletes: Array<{ docId?: string; tombstoneId?: string; path: string }> = [];
+
+    for (const item of items) {
+      try {
+        if (item.isDeleted) {
+          const cleanPath = normalizeRepoFilePath(item.path);
+          if (branchReady) {
+            const remoteEntry = entryByPath.get(cleanPath);
+            if (!remoteEntry?.sha) {
+              result.deleted.push({
+                docId: item.tombstoneId ? undefined : item.doc.id,
+                tombstoneId: item.tombstoneId,
+                owner,
+                repo,
+                branch,
+                path: cleanPath,
+              });
+              continue;
+            }
+            if (item.doc.githubSync && remoteEntry.sha !== item.doc.githubSync.lastSyncedSha) {
+              const remoteFile = await fetchGitHubFile(params.token, owner, repo, cleanPath, branch);
+              let remotePlain = remoteFile?.content || '';
+              if (remoteFile && isVaultEnvelope(remoteFile.content)) {
+                try {
+                  const decoded = await decryptVaultObject(
+                    dek,
+                    extractObjectIdFromPath(cleanPath),
+                    remoteFile.content
+                  );
+                  remotePlain = decoded.content;
+                } catch {
+                  // leave raw envelope if decrypt fails
+                }
+              }
+              if (remoteFile && remotePlain !== item.doc.githubSync.lastSyncedContent) {
+                result.conflicts.push({
+                  doc: item.doc,
+                  owner,
+                  repo,
+                  branch,
+                  path: cleanPath,
+                  remoteSha: remoteFile.sha,
+                  remoteContent: remotePlain,
+                  htmlUrl: remoteFile.html_url,
+                  reason: 'remote_modified_local_deleted',
+                  tombstoneId: item.tombstoneId,
+                });
+                continue;
+              }
+            }
+            treeUpdates.push({
+              path: cleanPath,
+              mode: remoteEntry.mode || '100644',
+              type: 'blob',
+              sha: null,
+            });
+            preparedDeletes.push({
+              docId: item.tombstoneId ? undefined : item.doc.id,
+              tombstoneId: item.tombstoneId,
+              path: cleanPath,
+            });
+          } else {
+            const remoteDel = await fetchGitHubFile(params.token, owner, repo, cleanPath, branch);
+            if (!remoteDel) {
+              result.deleted.push({
+                docId: item.tombstoneId ? undefined : item.doc.id,
+                tombstoneId: item.tombstoneId,
+                owner,
+                repo,
+                branch,
+                path: cleanPath,
+              });
+              continue;
+            }
+            const delResp = await githubApiFetch(
+              params.token,
+              `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/contents/${encodeGitHubPath(cleanPath)}`,
+              {
+                method: 'DELETE',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  message: commitMsg,
+                  sha: remoteDel.sha,
+                  branch,
+                }),
+              }
+            );
+            if (!delResp.ok) {
+              throw new Error(`删除云端密文失败 (HTTP ${delResp.status})`);
+            }
+            result.deleted.push({
+              docId: item.tombstoneId ? undefined : item.doc.id,
+              tombstoneId: item.tombstoneId,
+              owner,
+              repo,
+              branch,
+              path: cleanPath,
+            });
+          }
+          continue;
+        }
+
+        const isExistingBound = Boolean(item.doc.githubSync && !item.isUnbound);
+        const objectId = isExistingBound
+          ? extractObjectIdFromPath(item.doc.githubSync!.path)
+          : await computeOpaqueObjectId(item.doc.id);
+        const targetPath = isExistingBound
+          ? normalizeRepoFilePath(item.doc.githubSync!.path)
+          : buildOpaqueObjectPath(objectId, wsRootPath);
+
+        // Conflict check against remote `.enc` SHA before encrypting & uploading
+        let existingRemoteSha: string | undefined;
+        if (branchReady) {
+          const remoteEntry = entryByPath.get(targetPath);
+          existingRemoteSha = remoteEntry?.sha;
+          if (
+            isExistingBound &&
+            remoteEntry?.sha &&
+            remoteEntry.sha !== item.doc.githubSync!.lastSyncedSha
+          ) {
+            const remoteFile = await fetchGitHubFile(params.token, owner, repo, targetPath, branch);
+            if (remoteFile && isVaultEnvelope(remoteFile.content)) {
+              const decoded = await decryptVaultObject(dek, objectId, remoteFile.content);
+              if (
+                decoded.content !== item.doc.content &&
+                decoded.content !== item.doc.githubSync!.lastSyncedContent
+              ) {
+                result.conflicts.push({
+                  doc: item.doc,
+                  owner,
+                  repo,
+                  branch,
+                  path: targetPath,
+                  remoteSha: remoteFile.sha,
+                  remoteContent: decoded.content,
+                  htmlUrl: remoteFile.html_url,
+                  reason: 'diverged',
+                });
+                continue;
+              }
+            }
+          }
+        } else {
+          const remoteFile = await fetchGitHubFile(params.token, owner, repo, targetPath, branch);
+          existingRemoteSha = remoteFile?.sha;
+          if (
+            isExistingBound &&
+            remoteFile &&
+            remoteFile.sha !== item.doc.githubSync!.lastSyncedSha &&
+            isVaultEnvelope(remoteFile.content)
+          ) {
+            const decoded = await decryptVaultObject(dek, objectId, remoteFile.content);
+            if (
+              decoded.content !== item.doc.content &&
+              decoded.content !== item.doc.githubSync!.lastSyncedContent
+            ) {
+              result.conflicts.push({
+                doc: item.doc,
+                owner,
+                repo,
+                branch,
+                path: targetPath,
+                remoteSha: remoteFile.sha,
+                remoteContent: decoded.content,
+                htmlUrl: remoteFile.html_url,
+                reason: 'diverged',
+              });
+              continue;
+            }
+          }
+        }
+
+        const folderPath = deriveVaultFolderPath(item.doc, params.folders);
+        const payloadSig = buildVaultPayloadSig(item.doc.title, folderPath);
+        const envelopeJson = await encryptVaultObject(dek, objectId, {
+          path: targetPath,
+          title: item.doc.title,
+          folderPath,
+          content: item.doc.content,
+          updatedAt: item.doc.updatedAt,
+        });
+
+        if (branchReady) {
+          const blobSha = await createGitBlob(params.token, owner, repo, envelopeJson);
+          treeUpdates.push({
+            path: targetPath,
+            mode: '100644',
+            type: 'blob',
+            sha: blobSha,
+          });
+          preparedCommits.push({
+            docId: item.doc.id,
+            path: targetPath,
+            sha: blobSha,
+            content: item.doc.content,
+            vaultPayloadSig: payloadSig,
+          });
+        } else {
+          const pushed = await pushGitHubFile({
+            token: params.token,
+            owner,
+            repo,
+            branch,
+            path: targetPath,
+            content: envelopeJson,
+            sha: existingRemoteSha,
+            message: commitMsg,
+          });
+          if (pushed.status === 'conflict') {
+            let remotePlain = pushed.remoteContent;
+            if (isVaultEnvelope(pushed.remoteContent)) {
+              try {
+                const decoded = await decryptVaultObject(dek, objectId, pushed.remoteContent);
+                remotePlain = decoded.content;
+              } catch {
+                // ignore
+              }
+            }
+            result.conflicts.push({
+              doc: item.doc,
+              owner,
+              repo,
+              branch,
+              path: targetPath,
+              remoteSha: pushed.remoteSha,
+              remoteContent: remotePlain,
+              htmlUrl: pushed.html_url,
+              reason: isExistingBound ? 'diverged' : 'new_file_collision',
+            });
+          } else {
+            result.committed.push({
+              docId: item.doc.id,
+              githubSync: {
+                owner,
+                repo,
+                branch,
+                path: pushed.path,
+                lastSyncedSha: pushed.sha,
+                lastSyncedContent: item.doc.content,
+                lastSyncedAt: Date.now(),
+                htmlUrl: pushed.html_url,
+                provider: cfg.provider,
+                apiBase: cfg.apiBase,
+                vaultPayloadSig: payloadSig,
+              },
+            });
+          }
+        }
+      } catch (err) {
+        result.errors.push({
+          docId: item.doc.id,
+          docTitle: item.doc.title,
+          path: item.path,
+          message: err instanceof Error ? err.message : '加密上传失败',
+        });
+      }
+    }
+
+    if (branchReady && treeUpdates.length > 0) {
+      try {
+        await commitTreeAndFastForward({
+          token: params.token,
+          owner,
+          repo,
+          branch,
+          headCommitSha,
+          baseTreeSha,
+          treeUpdates,
+          message: commitMsg,
+        });
+        const now = Date.now();
+        for (const pc of preparedCommits) {
+          result.committed.push({
+            docId: pc.docId,
+            githubSync: {
+              owner,
+              repo,
+              branch,
+              path: pc.path,
+              lastSyncedSha: pc.sha,
+              lastSyncedContent: pc.content,
+              lastSyncedAt: now,
+              htmlUrl: `${cfg.webBase}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/blob/${encodeGitHubPath(branch)}/${encodeGitHubPath(pc.path)}`,
+              provider: cfg.provider,
+              apiBase: cfg.apiBase,
+              vaultPayloadSig: pc.vaultPayloadSig,
+            },
+          });
+        }
+        for (const pd of preparedDeletes) {
+          result.deleted.push({
+            docId: pd.docId,
+            tombstoneId: pd.tombstoneId,
+            owner,
+            repo,
+            branch,
+            path: pd.path,
+          });
+        }
+      } catch (err) {
+        result.errors.push({
+          path: `${owner}/${repo}@${branch}`,
+          message: err instanceof Error ? err.message : '加密空间提交失败',
+        });
+      }
+    }
+  }
+
+  return result;
+}
+
 export async function commitWorkspaceTreeChanges(params: {
   token: string;
   docs: DocItem[];
@@ -1674,6 +2396,9 @@ export async function commitWorkspaceTreeChanges(params: {
   customPathByDocId?: Record<string, string>;
   forceDocIds?: string[];
 }): Promise<WorkspaceTreeCommitResult> {
+  if (isVaultWorkspace()) {
+    return commitVaultWorkspaceChanges(params);
+  }
   const cfg = getSavedGitProviderConfig();
   let pending = getPendingCommitDocs(params.docs, params.folders, params.prefs, cfg.apiBase, {
     includeUnboundEvenIfDisabled: params.includeUnboundEvenIfDisabled,
@@ -2584,9 +3309,16 @@ export async function commitWorkspaceTreeChanges(params: {
 }
 
 export interface WorkspaceTreePullResult {
-  updatedDocs: Array<{ docId: string; content: string; githubSync: GitHubSyncMeta }>;
+  updatedDocs: Array<{
+    docId: string;
+    content: string;
+    title?: string;
+    folderPath?: string;
+    githubSync: GitHubSyncMeta;
+  }>;
   importedDocs: Array<{
     title: string;
+    folderPath?: string;
     content: string;
     owner: string;
     repo: string;
@@ -2596,6 +3328,7 @@ export interface WorkspaceTreePullResult {
     htmlUrl?: string;
     provider: GitProviderType;
     apiBase: string;
+    vaultPayloadSig?: string;
   }>;
   deletedDocs: Array<{
     docId: string;
@@ -2618,6 +3351,188 @@ export interface WorkspaceTreePullResult {
 
 export type WorkspacePullStrategy = 'merge' | 'overwrite_local';
 
+export async function pullVaultWorkspaceFromGitHub(params: {
+  token: string;
+  owner: string;
+  repo: string;
+  branch: string;
+  docs: DocItem[];
+  strategy?: WorkspacePullStrategy;
+  rootPath?: string;
+}): Promise<WorkspaceTreePullResult> {
+  const ws = getActiveWorkspace();
+  const rootPath = normalizeRootPath(params.rootPath ?? ws.gitBinding?.rootPath);
+  const strategy: WorkspacePullStrategy = params.strategy || 'merge';
+  const cfg = getSavedGitProviderConfig();
+
+  // Check remote vault-meta.json first so a new device can unlock with the same passphrase
+  const remoteMeta = await fetchRemoteVaultMeta({
+    token: params.token,
+    owner: params.owner,
+    repo: params.repo,
+    branch: params.branch,
+    rootPath,
+  });
+  if (remoteMeta.exists && remoteMeta.meta) {
+    updateWorkspace(ws.id, { vaultMeta: remoteMeta.meta });
+  }
+
+  const dek = vaultSession.getDek(ws.id);
+  if (!dek) {
+    throw new Error(`${VAULT_LOCKED_PREFIX} 请先输入加密口令解锁加密空间`);
+  }
+
+  const remoteFiles = await fetchGitVaultTree(
+    params.token,
+    params.owner,
+    params.repo,
+    params.branch,
+    rootPath
+  );
+
+  const boundByPath = new Map<string, DocItem>();
+  const matchedLocalDocIds = new Set<string>();
+  for (const d of params.docs) {
+    if (d.trashed || !d.githubSync) continue;
+    if (d.githubSync.apiBase && d.githubSync.apiBase !== cfg.apiBase) continue;
+    if (
+      d.githubSync.owner.toLowerCase() === params.owner.toLowerCase() &&
+      d.githubSync.repo.toLowerCase() === params.repo.toLowerCase() &&
+      d.githubSync.branch === params.branch
+    ) {
+      boundByPath.set(normalizeRepoFilePath(d.githubSync.path).toLowerCase(), d);
+    }
+  }
+
+  const out: WorkspaceTreePullResult = {
+    updatedDocs: [],
+    importedDocs: [],
+    deletedDocs: [],
+    conflicts: [],
+    upToDateCount: 0,
+  };
+
+  const remotePathSet = new Set(remoteFiles.map((rf) => normalizeRepoFilePath(rf.path).toLowerCase()));
+
+  for (const [lowerPath, localDoc] of boundByPath.entries()) {
+    if (remotePathSet.has(lowerPath)) continue;
+    const sync = localDoc.githubSync!;
+    const localDirty = localDoc.content !== sync.lastSyncedContent;
+    if (strategy === 'overwrite_local' || !localDirty) {
+      out.deletedDocs.push({
+        docId: localDoc.id,
+        title: localDoc.title,
+        path: normalizeRepoFilePath(sync.path),
+      });
+    } else {
+      out.conflicts.push({
+        doc: localDoc,
+        owner: params.owner,
+        repo: params.repo,
+        branch: params.branch,
+        path: normalizeRepoFilePath(sync.path),
+        remoteSha: '',
+        remoteContent: '',
+        reason: 'remote_deleted_local_modified',
+      });
+    }
+  }
+
+  for (const rf of remoteFiles) {
+    const cleanPath = normalizeRepoFilePath(rf.path);
+    const objectId = extractObjectIdFromPath(cleanPath);
+    const localDoc = boundByPath.get(cleanPath.toLowerCase());
+
+    if (localDoc && localDoc.githubSync) {
+      matchedLocalDocIds.add(localDoc.id);
+      const localDirty = localDoc.content !== localDoc.githubSync.lastSyncedContent;
+      if (rf.sha === localDoc.githubSync.lastSyncedSha && !(strategy === 'overwrite_local' && localDirty)) {
+        out.upToDateCount++;
+        continue;
+      }
+      const fetched = await fetchGitHubFile(
+        params.token,
+        params.owner,
+        params.repo,
+        cleanPath,
+        params.branch
+      );
+      if (!fetched) continue;
+      const decoded = await decryptVaultObject(dek, objectId, fetched.content);
+      const payloadSig = buildVaultPayloadSig(decoded.title || localDoc.title, decoded.folderPath || '');
+
+      if (strategy === 'merge' && localDirty && localDoc.content !== decoded.content) {
+        out.conflicts.push({
+          doc: localDoc,
+          owner: params.owner,
+          repo: params.repo,
+          branch: params.branch,
+          path: cleanPath,
+          remoteSha: fetched.sha,
+          remoteContent: decoded.content,
+          htmlUrl: fetched.html_url,
+        });
+      } else {
+        out.updatedDocs.push({
+          docId: localDoc.id,
+          content: decoded.content,
+          title: decoded.title || localDoc.title,
+          folderPath: decoded.folderPath,
+          githubSync: {
+            ...localDoc.githubSync,
+            lastSyncedSha: fetched.sha,
+            lastSyncedContent: decoded.content,
+            lastSyncedAt: Date.now(),
+            htmlUrl: fetched.html_url ?? localDoc.githubSync.htmlUrl,
+            vaultPayloadSig: payloadSig,
+          },
+        });
+      }
+      continue;
+    }
+
+    const fetched = await fetchGitHubFile(
+      params.token,
+      params.owner,
+      params.repo,
+      cleanPath,
+      params.branch
+    );
+    if (!fetched) continue;
+    const decoded = await decryptVaultObject(dek, objectId, fetched.content);
+    const decodedTitle = decoded.title || objectId;
+    const decodedFolderPath = decoded.folderPath || '';
+    out.importedDocs.push({
+      title: decodedTitle,
+      folderPath: decodedFolderPath,
+      content: decoded.content,
+      owner: params.owner,
+      repo: params.repo,
+      branch: params.branch,
+      path: cleanPath,
+      sha: fetched.sha,
+      htmlUrl: fetched.html_url,
+      provider: cfg.provider,
+      apiBase: cfg.apiBase,
+      vaultPayloadSig: buildVaultPayloadSig(decodedTitle, decodedFolderPath),
+    });
+  }
+
+  if (strategy === 'overwrite_local') {
+    const alreadyQueued = new Set(out.deletedDocs.map((d) => d.docId));
+    for (const d of params.docs) {
+      if (d.trashed || matchedLocalDocIds.has(d.id) || alreadyQueued.has(d.id)) continue;
+      out.deletedDocs.push({
+        docId: d.id,
+        title: d.title,
+        path: d.githubSync?.path || d.title,
+      });
+    }
+  }
+
+  return out;
+}
+
 /**
  * Pulls the full remote Markdown tree for a repo/branch into the workspace:
  * - strategy = 'merge' (default): keeps local-only docs, updates clean bound docs, raises conflicts if both modified
@@ -2630,15 +3545,23 @@ export async function pullWorkspaceTreeFromGitHub(params: {
   branch: string;
   docs: DocItem[];
   strategy?: WorkspacePullStrategy;
+  rootPath?: string;
 }): Promise<WorkspaceTreePullResult> {
+  if (isVaultWorkspace()) {
+    return pullVaultWorkspaceFromGitHub(params);
+  }
   const strategy: WorkspacePullStrategy = params.strategy || 'merge';
   const cfg = getSavedGitProviderConfig();
-  const remoteFiles = await fetchGitHubTree(
+  const wsRootPath = normalizeRootPath(params.rootPath ?? getActiveWorkspace().gitBinding?.rootPath);
+  const allRemoteFiles = await fetchGitHubTree(
     params.token,
     params.owner,
     params.repo,
     params.branch
   );
+  const remoteFiles = wsRootPath
+    ? allRemoteFiles.filter((rf) => normalizeRepoFilePath(rf.path).startsWith(`${wsRootPath}/`))
+    : allRemoteFiles;
 
   const boundByPath = new Map<string, DocItem>();
   const matchedLocalDocIds = new Set<string>();

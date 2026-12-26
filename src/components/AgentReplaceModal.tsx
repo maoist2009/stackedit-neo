@@ -31,6 +31,7 @@ import {
   formatOutlineMarkdown,
   normalizeNewlines,
 } from '../services/agentPatchEngine';
+import { getWorkspaceStorageKey } from '../services/workspace';
 
 export interface AgentPeekTarget {
   line?: number;
@@ -105,7 +106,7 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
   const historyDropdownRef = useRef<HTMLDivElement>(null);
   const commandsRef = useRef<HTMLTextAreaElement>(null);
   const loadedDocIdRef = useRef<string | null>(null);
-  const storageKey = currentDoc ? `stackedit_agent_cmds_${currentDoc.id}` : '';
+  const storageKey = currentDoc ? getWorkspaceStorageKey(`stackedit_agent_cmds_${currentDoc.id}`) : '';
 
   // Load saved command draft ONLY when switching documents (never wipe on peek/reopen)
   useEffect(() => {
@@ -123,7 +124,7 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
 
     if (docId) {
       try {
-        const saved = localStorage.getItem(`stackedit_agent_cmds_${docId}`) || '';
+        const saved = localStorage.getItem(getWorkspaceStorageKey(`stackedit_agent_cmds_${docId}`)) || '';
         setCommandsText(saved);
       } catch {
         setCommandsText('');

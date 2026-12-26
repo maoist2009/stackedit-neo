@@ -190,6 +190,8 @@
 #vditor-wrapper[data-sv-active="true"].sv-resizing * {
   cursor: col-resize !important;
   user-select: none !important;
+  -webkit-user-select: none !important;
+  touch-action: none !important;
 }
 
 .sv-middle-bar {
@@ -201,10 +203,13 @@
   align-items: center;
   justify-content: center;
   pointer-events: auto;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .sv-middle-bar--both {
-  width: 16px;
+  width: 20px;
   transform: translateX(-50%);
   cursor: col-resize;
   touch-action: none;
@@ -275,6 +280,7 @@
   border: 1px solid #334155;
   background-color: rgba(15, 23, 42, 0.94);
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.32);
+  touch-action: none;
 }
 
 .theme-light .sv-middle-pill {
@@ -293,6 +299,7 @@
   color: #94a3b8;
   background: transparent;
   cursor: pointer;
+  touch-action: none;
   transition: background-color 0.12s ease, color 0.12s ease;
 }
 
@@ -365,11 +372,20 @@
   }
 
   .sv-middle-bar--both {
-    width: 22px;
+    width: 34px;
+  }
+
+  .sv-middle-pill {
+    padding: 5px 3px;
+  }
+
+  .sv-middle-grip {
+    width: 26px;
+    height: 28px;
   }
 
   .sv-middle-btn {
-    width: 24px;
+    width: 26px;
     height: 28px;
   }
 }
@@ -621,3 +637,23 @@
   animation: agent-jump-flash 1.8s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+/* Non-invasive VSCode-style search & replace highlights via CSS Custom Highlight API */
+::highlight(se-search-match) {
+  background-color: rgba(250, 204, 21, 0.28);
+  color: inherit;
+}
+
+::highlight(se-search-active) {
+  background-color: rgba(249, 115, 22, 0.62);
+  color: #ffffff;
+}
+
+.theme-light ::highlight(se-search-match) {
+  background-color: rgba(250, 204, 21, 0.42);
+  color: inherit;
+}
+
+.theme-light ::highlight(se-search-active) {
+  background-color: rgba(249, 115, 22, 0.52);
+  color: #0f172a;
+}

@@ -1,17 +1,26 @@
 import { DocItem, FolderItem, SnapshotItem, EditorSettings } from '../types';
 import { applyTextDelta, computeTextDelta, estimateDeltaBytes, TextDelta } from './textDelta';
 import { clearTikzCache } from '../lib/tikzjax/cache.js';
+import {
+  DEFAULT_WORKSPACE_ID,
+  getActiveWorkspaceId,
+  getWorkspaceDocsDbName,
+  getWorkspaceStorageKey,
+} from './workspace';
+
+const ACTIVE_WS_ID = getActiveWorkspaceId();
+const IS_DEFAULT_WORKSPACE = ACTIVE_WS_ID === DEFAULT_WORKSPACE_ID;
 
 const STORAGE_KEYS = {
-  DOCS: 'stackedit_docs_v3',
-  FOLDERS: 'stackedit_folders_v3',
-  SETTINGS: 'stackedit_settings_v3',
-  SNAPSHOTS: 'stackedit_snapshots_v3',
-  ACTIVE_DOC_ID: 'stackedit_active_doc_id_v3',
-  PENDING_DRAFT: 'stackedit_pending_draft_v1',
+  DOCS: getWorkspaceStorageKey('stackedit_docs_v3'),
+  FOLDERS: getWorkspaceStorageKey('stackedit_folders_v3'),
+  SETTINGS: 'stackedit_settings_v3', // global shared editor preferences
+  SNAPSHOTS: getWorkspaceStorageKey('stackedit_snapshots_v3'),
+  ACTIVE_DOC_ID: getWorkspaceStorageKey('stackedit_active_doc_id_v3'),
+  PENDING_DRAFT: getWorkspaceStorageKey('stackedit_pending_draft_v1'),
 };
 
-const AGENT_CMDS_PREFIX = 'stackedit_agent_cmds_';
+const AGENT_CMDS_PREFIX = getWorkspaceStorageKey('stackedit_agent_cmds_');
 const MAX_PENDING_DRAFT_BYTES = 512 * 1024; // 512 KB safety cap for transient background draft
 
 export const DEFAULT_SETTINGS: EditorSettings = {
@@ -27,6 +36,7 @@ export const DEFAULT_SETTINGS: EditorSettings = {
   fullWidth: true,
   showLineNumbers: true,
   autoSpace: false,
+  searchIndexEnabled: true,
 };
 
 const DEFAULT_DOCUMENTS: DocItem[] = [
@@ -268,7 +278,10 @@ const DEFAULT_FOLDERS: FolderItem[] = [
   { id: 'folder-tech', name: '💻 技术与开发', createdAt: Date.now() },
 ];
 
-const SNAPSHOT_DB_NAME = 'stackedit-md-storage';
+const INITIAL_DOCS: DocItem[] = IS_DEFAULT_WORKSPACE ? DEFAULT_DOCUMENTS : [];
+const INITIAL_FOLDERS: FolderItem[] = IS_DEFAULT_WORKSPACE ? DEFAULT_FOLDERS : [];
+
+const SNAPSHOT_DB_NAME = getWorkspaceDocsDbName();
 const SNAPSHOT_DB_VERSION = 3;
 const SNAPSHOT_STORE_NAME = 'snapshots';
 const DOCS_STORE_NAME = 'docs';
@@ -1199,11 +1212,11 @@ async function hydrateDocsInternal(): Promise<DocItem[]> {
         if (legacy.exists && legacy.items.length > 0) {
           docsCache = legacy.items;
         } else {
-          docsCache = DEFAULT_DOCUMENTS;
+          docsCache = INITIAL_DOCS;
           try {
             localStorage.setItem(
               STORAGE_KEYS.DOCS,
-              JSON.stringify(serializeDocsCompact(DEFAULT_DOCUMENTS))
+              JSON.stringify(serializeDocsCompact(INITIAL_DOCS))
             );
           } catch {
             emitStorageError('浏览器不支持 IndexedDB 且 localStorage 写入失败');
@@ -1266,8 +1279,8 @@ async function hydrateDocsInternal(): Promise<DocItem[]> {
       resolvedDocs = legacy.items;
       needsFullWrite = true;
     } else {
-      resolvedDocs = DEFAULT_DOCUMENTS;
-      needsFullWrite = true;
+      resolvedDocs = INITIAL_DOCS;
+      needsFullWrite = INITIAL_DOCS.length > 0;
     }
 
     // Recover transient safety draft if page closed before async IDB write finished
@@ -1448,12 +1461,14 @@ export const StorageService = {
     try {
       const data = localStorage.getItem(STORAGE_KEYS.FOLDERS);
       if (!data) {
-        this.saveFolders(DEFAULT_FOLDERS);
-        return DEFAULT_FOLDERS;
+        if (INITIAL_FOLDERS.length > 0) {
+          this.saveFolders(INITIAL_FOLDERS);
+        }
+        return INITIAL_FOLDERS;
       }
       return JSON.parse(data);
     } catch {
-      return DEFAULT_FOLDERS;
+      return INITIAL_FOLDERS;
     }
   },
 
@@ -1718,11 +1733,48 @@ export const StorageService = {
     }
   },
 
+  /**
+   * Wait for all queued IndexedDB doc & snapshot writes to commit before switching workspaces.
+   */
+  async flushPendingWrites(): Promise<void> {
+    await Promise.allSettled([docsWriteChain, snapshotsWriteChain]);
+  },
+
   resetAllData(): void {
     storageEpoch++;
     const myEpoch = storageEpoch;
     try {
-      localStorage.clear();
+      if (IS_DEFAULT_WORKSPACE) {
+        const preserveKeys = new Set([
+          'stackedit_workspaces_v1',
+          'stackedit_active_workspace_id_v1',
+          'stackedit_settings_v3',
+          'stackedit_github_token_v1',
+          'stackedit_github_auth_mode_v1',
+          'stackedit_git_provider_v1',
+          'stackedit_git_server_url_v1',
+          'stackedit_sv_layout',
+          'stackedit_sv_ratio',
+          'stackedit_sv_scroll_sync',
+        ]);
+        const toRemove: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          if (!key) continue;
+          if (preserveKeys.has(key)) continue;
+          if (key.startsWith('stackedit_ws_')) continue;
+          toRemove.push(key);
+        }
+        for (const key of toRemove) localStorage.removeItem(key);
+      } else {
+        const wsPrefix = `stackedit_ws_${ACTIVE_WS_ID}_`;
+        const toRemove: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          if (key && key.startsWith(wsPrefix)) toRemove.push(key);
+        }
+        for (const key of toRemove) localStorage.removeItem(key);
+      }
     } catch {
       // ignore
     }
@@ -1736,7 +1788,7 @@ export const StorageService = {
     docsPersistedHashMap = new Map();
     docsPersistedBytesMap = new Map();
     docsPersistedOrderJson = '';
-    docsCache = DEFAULT_DOCUMENTS;
+    docsCache = INITIAL_DOCS;
     docsHydrated = true;
     docsEditedBeforeHydration = false;
 
@@ -1751,12 +1803,12 @@ export const StorageService = {
       if (myEpoch !== storageEpoch) return;
       await idbClearDocsAndMeta();
       if (docsUsingIdb) {
-        const putRecords = serializeDocsCompact(DEFAULT_DOCUMENTS);
-        const orderIds = DEFAULT_DOCUMENTS.map((d) => d.id);
+        const putRecords = serializeDocsCompact(INITIAL_DOCS);
+        const orderIds = INITIAL_DOCS.map((d) => d.id);
         const ok = await idbCommitDocDelta(putRecords, [], orderIds);
         if (ok && myEpoch === storageEpoch) {
-          for (let i = 0; i < DEFAULT_DOCUMENTS.length; i++) {
-            const d = DEFAULT_DOCUMENTS[i];
+          for (let i = 0; i < INITIAL_DOCS.length; i++) {
+            const d = INITIAL_DOCS[i];
             const c = putRecords[i];
             docsPersistedRefById.set(d.id, d);
             docsPersistedHashMap.set(d.id, hashCompactDoc(c));
@@ -1768,7 +1820,7 @@ export const StorageService = {
         try {
           localStorage.setItem(
             STORAGE_KEYS.DOCS,
-            JSON.stringify(serializeDocsCompact(DEFAULT_DOCUMENTS))
+            JSON.stringify(serializeDocsCompact(INITIAL_DOCS))
           );
         } catch {
           emitStorageError('浏览器 localStorage 空间不足，默认文档写入失败');
@@ -1780,8 +1832,12 @@ export const StorageService = {
     void clearTikzCache();
     notifySnapshotListeners();
     notifyDocsListeners();
-    this.saveFolders(DEFAULT_FOLDERS);
-    this.saveSettings(DEFAULT_SETTINGS);
-    this.saveActiveDocId('doc-welcome');
+    this.saveFolders(INITIAL_FOLDERS);
+    if (IS_DEFAULT_WORKSPACE) {
+      this.saveSettings(DEFAULT_SETTINGS);
+      this.saveActiveDocId('doc-welcome');
+    } else {
+      this.saveActiveDocId('');
+    }
   },
 };

@@ -1,6 +1,8 @@
 // StackEdit Markdown Editor - Progressive Web App Service Worker
-const CACHE_VERSION = 'stackedit-pwa-v5';
-const PRECACHE_ASSETS = [
+const CACHE_PREFIX = 'stackedit-pwa-';
+const CACHE_VERSION = 'stackedit-pwa-v6';
+
+const CORE_PRECACHE_ASSETS = [
   '/',
   '/index.html',
   '/manifest.webmanifest',
@@ -9,10 +11,40 @@ const PRECACHE_ASSETS = [
   '/pwa-512x512.png',
   '/apple-touch-icon.png',
   '/vditor/dist/index.css',
-  '/vditor/dist/index.min.js',
+  '/vditor/dist/js/icons/ant.js',
+  '/vditor/dist/js/lute/lute.min.js',
+  '/vditor/dist/js/i18n/zh_CN.js',
+  '/vditor/dist/css/content-theme/dark.css',
+  '/vditor/dist/css/content-theme/light.css',
   '/vditor/dist/js/katex/katex.min.css',
   '/vditor/dist/js/katex/katex.min.js',
   '/vditor/dist/js/katex/mhchem.min.js',
+  '/vditor/dist/js/highlight.js/highlight.min.js',
+  '/vditor/dist/js/highlight.js/third-languages.js',
+  '/vditor/dist/js/highlight.js/styles/github.min.css',
+];
+
+const OPTIONAL_PRECACHE_ASSETS = [
+  '/vditor/dist/js/katex/fonts/KaTeX_AMS-Regular.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Caligraphic-Bold.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Caligraphic-Regular.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Fraktur-Bold.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Fraktur-Regular.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Main-Bold.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Main-BoldItalic.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Main-Italic.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Main-Regular.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Math-BoldItalic.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Math-Italic.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_SansSerif-Bold.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_SansSerif-Italic.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_SansSerif-Regular.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Script-Regular.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Size1-Regular.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Size2-Regular.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Size3-Regular.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Size4-Regular.woff2',
+  '/vditor/dist/js/katex/fonts/KaTeX_Typewriter-Regular.woff2',
 ];
 
 function isDevOrApiRequest(url) {
@@ -37,41 +69,82 @@ function isAssetExpectingNonHtml(path) {
   );
 }
 
-// Install event: Precache core assets safely
+function isVditorAsset(path) {
+  return path.startsWith('/vditor/dist/');
+}
+
+function isImmutableBuildAsset(path) {
+  return path.startsWith('/assets/') || isVditorAsset(path);
+}
+
+function isValidCacheableResponse(path, response) {
+  if (!response || response.status !== 200) return false;
+  const ct = response.headers.get('content-type') || '';
+  if (isAssetExpectingNonHtml(path) && ct.includes('text/html')) return false;
+  return true;
+}
+
+// Install event: Precache core assets strictly; optional assets best-effort
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_VERSION).then(async (cache) => {
-      for (const asset of PRECACHE_ASSETS) {
-        try {
-          const resp = await fetch(asset, { cache: 'no-cache' });
-          const ct = resp.headers.get('content-type') || '';
-          // Guard against accidentally caching SPA fallback HTML for JS/CSS assets
-          if (resp.ok && (!isAssetExpectingNonHtml(asset) || !ct.includes('text/html'))) {
-            await cache.put(asset, resp);
-          }
-        } catch (e) {
-          console.warn(`[SW] Precache skipped: ${asset}`, e);
-        }
-      }
-    })
-  );
-  self.skipWaiting();
-});
+      const missingCore = [];
 
-// Activate event: Clean up previous caches (including any poisoned v3 cache)
-self.addEventListener('activate', (event) => {
-  event.waitUntil(
-    caches.keys().then((keys) => {
-      return Promise.all(
-        keys.map((key) => {
-          if (key !== CACHE_VERSION) {
-            return caches.delete(key);
+      await Promise.all(
+        CORE_PRECACHE_ASSETS.map(async (asset) => {
+          try {
+            const resp = await fetch(asset, { cache: 'no-cache' });
+            if (isValidCacheableResponse(asset, resp)) {
+              await cache.put(asset, resp);
+            } else {
+              missingCore.push(`${asset} (status=${resp.status})`);
+            }
+          } catch (e) {
+            missingCore.push(`${asset} (${e && e.message ? e.message : 'fetch error'})`);
           }
         })
       );
+
+      if (missingCore.length > 0) {
+        // Abort install so the previously installed working SW & cache stay active
+        throw new Error(`[SW] Core precache failed: ${missingCore.join(', ')}`);
+      }
+
+      await Promise.all(
+        OPTIONAL_PRECACHE_ASSETS.map(async (asset) => {
+          try {
+            const resp = await fetch(asset, { cache: 'no-cache' });
+            if (isValidCacheableResponse(asset, resp)) {
+              await cache.put(asset, resp);
+            }
+          } catch (e) {
+            console.warn(`[SW] Optional precache skipped: ${asset}`, e);
+          }
+        })
+      );
+
+      await self.skipWaiting();
     })
   );
-  self.clients.claim();
+});
+
+// Activate event: Clean up only previous stackedit-pwa-* caches (preserve TikZJax cache, etc.)
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys.map((key) => {
+            if (key.startsWith(CACHE_PREFIX) && key !== CACHE_VERSION) {
+              return caches.delete(key);
+            }
+            return undefined;
+          })
+        )
+      )
+      .then(() => self.clients.claim())
+  );
 });
 
 // Fetch event
@@ -108,47 +181,52 @@ self.addEventListener('fetch', (event) => {
           return networkResponse;
         })
         .catch(async () => {
-          const cached = await caches.match(request);
+          const cache = await caches.open(CACHE_VERSION);
+          const cached = await cache.match(request);
           if (cached) return cached;
-          const fallback = await caches.match('/index.html');
+          const rootCached = await cache.match('/');
+          if (rootCached) return rootCached;
+          const fallback = await cache.match('/index.html');
           return fallback || Response.error();
         })
     );
     return;
   }
 
-  // Static assets: Cache-First with strict MIME guard (never return/cache HTML for JS/CSS!)
+  // Normalize Vditor asset keys (strip ?v=... query string so versioned requests hit precache)
+  const vditorAsset = isVditorAsset(url.pathname);
+  const cacheKey = vditorAsset ? url.pathname : request;
+  const matchOptions = vditorAsset ? { ignoreSearch: true } : undefined;
+  const immutableAsset = isImmutableBuildAsset(url.pathname);
+
+  // Static assets: Cache-First scoped to CACHE_VERSION with strict MIME guard
   event.respondWith(
-    caches.match(request).then((cachedResponse) => {
+    caches.open(CACHE_VERSION).then(async (cache) => {
+      const cachedResponse = await cache.match(cacheKey, matchOptions);
       if (cachedResponse) {
-        // Stale-while-revalidate in background
-        fetch(request)
-          .then((networkResponse) => {
-            if (!networkResponse || !networkResponse.ok) return;
-            const ct = networkResponse.headers.get('content-type') || '';
-            if (isAssetExpectingNonHtml(url.pathname) && ct.includes('text/html')) return;
-            const copy = networkResponse.clone();
-            caches.open(CACHE_VERSION).then((cache) => cache.put(request, copy));
-          })
-          .catch(() => {});
+        if (!immutableAsset) {
+          // Stale-while-revalidate for mutable non-versioned static assets only
+          fetch(request)
+            .then((networkResponse) => {
+              if (!isValidCacheableResponse(url.pathname, networkResponse)) return;
+              const copy = networkResponse.clone();
+              cache.put(cacheKey, copy);
+            })
+            .catch(() => {});
+        }
         return cachedResponse;
       }
 
-      return fetch(request).then((networkResponse) => {
-        if (
-          networkResponse &&
-          (networkResponse.status === 200 || networkResponse.type === 'opaque')
-        ) {
-          const ct = networkResponse.headers.get('content-type') || '';
-          const invalidHtmlFallback =
-            isAssetExpectingNonHtml(url.pathname) && ct.includes('text/html');
-          if (!invalidHtmlFallback) {
-            const copy = networkResponse.clone();
-            caches.open(CACHE_VERSION).then((cache) => cache.put(request, copy));
-          }
+      try {
+        const networkResponse = await fetch(request);
+        if (isValidCacheableResponse(url.pathname, networkResponse)) {
+          const copy = networkResponse.clone();
+          cache.put(cacheKey, copy);
         }
         return networkResponse;
-      });
+      } catch {
+        return Response.error();
+      }
     })
   );
 });

@@ -52,6 +52,7 @@ import {
   GitFileCommitItem,
 } from '../services/githubSync';
 import { StorageService } from '../services/storage';
+import { searchIndex, SearchIndexState } from '../services/searchIndex';
 import { HistoryViewerTarget } from './GitHistoryDiffModal';
 
 interface RightSidebarProps {
@@ -149,6 +150,9 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   const [quotaEstimate, setQuotaEstimate] = useState<{ usageMb: number; quotaMb: number } | null>(
     null
   );
+  const [searchIndexState, setSearchIndexState] = useState<SearchIndexState>(() =>
+    searchIndex.getState()
+  );
 
   React.useEffect(() => {
     if (!isOpen || topTab !== 'menu' || subPanel !== 'storage') return;
@@ -156,10 +160,15 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
     void StorageService.getBrowserStorageEstimate().then((est) => {
       if (active) setQuotaEstimate(est);
     });
+    setSearchIndexState(searchIndex.getState());
+    const unsubIndex = searchIndex.subscribe(setSearchIndexState);
     return () => {
       active = false;
+      unsubIndex();
     };
   }, [isOpen, topTab, subPanel, snapshots.length]);
+
+  const searchIndexKb = Math.round((searchIndexState.persistedBytes / 1024) * 10) / 10;
 
   const storageUsage = React.useMemo(() => {
     if (!isOpen || topTab !== 'menu' || (subPanel !== null && subPanel !== 'storage')) {
@@ -1256,7 +1265,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
                     IndexedDB（文档、历史与缓存）
                   </span>
                   <span className="font-medium tabular-nums text-slate-200 theme-light:text-slate-800">
-                    {Math.round((storageUsage.docsKb + storageUsage.snapshotsKb) * 10) / 10} KB
+                    {Math.round((storageUsage.docsKb + storageUsage.snapshotsKb + searchIndexKb) * 10) / 10} KB
                   </span>
                 </div>
                 <div className="text-[11px] text-slate-500 space-y-1 tabular-nums leading-relaxed">
@@ -1278,6 +1287,20 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
                         : `${storageUsage.snapshotsKb} KB`}
                     </span>
                   </div>
+                  <div className="flex items-center justify-between">
+                    <span>
+                      搜索索引（
+                      {settings.searchIndexEnabled === false
+                        ? '已关闭'
+                        : searchIndexState.status === 'indexing'
+                          ? `补建中 ${searchIndexState.progress}%`
+                          : `${searchIndexState.indexedCount} / ${searchIndexState.totalCount} 篇`}
+                      ）
+                    </span>
+                    <span>
+                      {settings.searchIndexEnabled === false ? '已释放' : `${searchIndexKb} KB`}
+                    </span>
+                  </div>
                   {quotaEstimate && (
                     <div>
                       浏览器总空间：已用 {quotaEstimate.usageMb} MB / 约{' '}
@@ -1285,6 +1308,41 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
                         ? `${Math.round((quotaEstimate.quotaMb / 1024) * 10) / 10} GB`
                         : `${quotaEstimate.quotaMb} MB`}
                     </div>
+                  )}
+                </div>
+                <div className="pt-1 space-y-2 border-t border-slate-800/70 theme-light:border-slate-200/80">
+                  <label className="flex items-center justify-between gap-2 text-xs text-slate-300 theme-light:text-slate-700 cursor-pointer">
+                    <span>启用全文搜索索引（关闭节约存储）</span>
+                    <input
+                      type="checkbox"
+                      checked={settings.searchIndexEnabled !== false}
+                      onChange={(e) =>
+                        onUpdateSettings({ searchIndexEnabled: e.target.checked })
+                      }
+                      className="w-4 h-4 accent-sky-500 rounded shrink-0"
+                    />
+                  </label>
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    {settings.searchIndexEnabled === false
+                      ? '已关闭并清空索引缓存；全局与侧栏搜索仍可用，自动回退为内存缓存直扫。'
+                      : '中英文分离索引：中文采用类微信单/双字切分（one_or_binary），英文采用词+词内三元组，保持严格逐字节匹配。首次同步或重开时仅增量补建缺失文档。'}
+                  </p>
+                  {settings.searchIndexEnabled !== false && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (searchIndexState.missingCount > 0) {
+                          searchIndex.supplement(docs);
+                        } else {
+                          void searchIndex.rebuild(docs);
+                        }
+                      }}
+                      className="w-full py-1.5 px-3 rounded-md border border-slate-700 theme-light:border-slate-300 text-slate-300 theme-light:text-slate-700 hover:bg-slate-800 theme-light:hover:bg-slate-200 text-xs font-medium transition-colors"
+                    >
+                      {searchIndexState.missingCount > 0
+                        ? `补建缺失索引（${searchIndexState.missingCount} 篇）`
+                        : '重建搜索索引'}
+                    </button>
                   )}
                 </div>
                 {onClearAutoSnapshots && storageUsage.autoSnapshotsCount > 0 && (

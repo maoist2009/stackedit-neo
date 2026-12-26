@@ -26,8 +26,20 @@ import {
   Download,
   GitCommitHorizontal,
   GitCompare,
+  FolderGit2,
+  ShieldCheck,
+  Lock,
+  Unlock,
+  Plus,
+  Settings2,
+  Check,
 } from 'lucide-react';
-import { DocItem, FolderItem, SnapshotItem } from '../types';
+import { DocItem, FolderItem, SnapshotItem, WorkspaceMeta } from '../types';
+import { searchIndex } from '../services/searchIndex';
+import { getWorkspaceStorageKey } from '../services/workspace';
+
+const STARRED_EXPANDED_KEY = getWorkspaceStorageKey('stackedit_starred_expanded_v1');
+const OPEN_FOLDERS_KEY = getWorkspaceStorageKey('stackedit_open_folders_v1');
 
 interface LeftSidebarProps {
   isOpen: boolean;
@@ -43,7 +55,12 @@ interface LeftSidebarProps {
   onRenameDoc: (id: string, newTitle: string) => void;
   onRequestMoveDoc: (docId: string) => void;
   onRequestCopyDoc: (docId: string) => void;
+  onRequestMoveFolder?: (folderId: string) => void;
+  onRequestCopyFolder?: (folderId: string) => void;
   onDirectMoveDoc: (docId: string, targetFolderId?: string) => void;
+  onDirectMoveFolder?: (folderId: string, targetParentId?: string) => void;
+  pendingRenameDocId?: string | null;
+  onClearPendingRenameDoc?: () => void;
   onToggleStarDoc: (id: string) => void;
   onTrashDoc: (id: string) => void;
   onRestoreDoc: (id: string) => void;
@@ -58,6 +75,12 @@ interface LeftSidebarProps {
   onDeleteSnapshot: (id: string) => void;
   onCreateManualSnapshot: (note: string) => void;
   onInspectSnapshot?: (snapshot: SnapshotItem) => void;
+  workspaces?: WorkspaceMeta[];
+  activeWorkspace?: WorkspaceMeta;
+  vaultUnlocked?: boolean;
+  onSwitchWorkspace?: (workspaceId: string) => void;
+  onOpenWorkspaceModal?: (tab?: 'list' | 'create') => void;
+  onOpenVaultUnlock?: () => void;
 }
 
 type LeftView = 'files' | 'snapshots' | 'trash';
@@ -82,7 +105,12 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onRenameDoc,
   onRequestMoveDoc,
   onRequestCopyDoc,
+  onRequestMoveFolder,
+  onRequestCopyFolder,
   onDirectMoveDoc,
+  onDirectMoveFolder,
+  pendingRenameDocId,
+  onClearPendingRenameDoc,
   onToggleStarDoc,
   onTrashDoc,
   onRestoreDoc,
@@ -97,13 +125,32 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onDeleteSnapshot,
   onCreateManualSnapshot,
   onInspectSnapshot,
+  workspaces = [],
+  activeWorkspace,
+  vaultUnlocked = false,
+  onSwitchWorkspace,
+  onOpenWorkspaceModal,
+  onOpenVaultUnlock,
 }) => {
+  const [wsMenuOpen, setWsMenuOpen] = useState(false);
+  const wsMenuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!wsMenuOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      if (wsMenuRef.current && !wsMenuRef.current.contains(e.target as Node)) {
+        setWsMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, [wsMenuOpen]);
   const [activeView, setActiveView] = useState<LeftView>('files');
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
   const [starredExpanded, setStarredExpanded] = useState<boolean>(() => {
     try {
-      const raw = localStorage.getItem('stackedit_starred_expanded_v1');
+      const raw = localStorage.getItem(STARRED_EXPANDED_KEY);
       if (raw === '0' || raw === 'false') return false;
     } catch {
       // ignore storage errors
@@ -112,7 +159,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   });
   const [openFolders, setOpenFolders] = useState<Record<string, boolean>>(() => {
     try {
-      const raw = localStorage.getItem('stackedit_open_folders_v1');
+      const raw = localStorage.getItem(OPEN_FOLDERS_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -137,6 +184,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const [newSnapshotNote, setNewSnapshotNote] = useState('');
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
   const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
+  const [draggingFolderId, setDraggingFolderId] = useState<string | null>(null);
   const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -261,7 +309,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
   useEffect(() => {
     try {
-      localStorage.setItem('stackedit_open_folders_v1', JSON.stringify(openFolders));
+      localStorage.setItem(OPEN_FOLDERS_KEY, JSON.stringify(openFolders));
     } catch {
       // ignore storage errors
     }
@@ -269,7 +317,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
   useEffect(() => {
     try {
-      localStorage.setItem('stackedit_starred_expanded_v1', starredExpanded ? '1' : '0');
+      localStorage.setItem(STARRED_EXPANDED_KEY, starredExpanded ? '1' : '0');
     } catch {
       // ignore storage errors
     }
@@ -281,13 +329,20 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     }
   }, [isSearchOpen]);
 
+  useEffect(() => {
+    if (!searchQuery) {
+      setDebouncedSearchQuery('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedSearchQuery(searchQuery), 120);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
+
   const filteredDocs = useMemo(() => {
-    if (!searchQuery.trim()) return activeDocs;
-    const q = searchQuery.toLowerCase();
-    return activeDocs.filter(
-      (d) => d.title.toLowerCase().includes(q) || d.content.toLowerCase().includes(q)
-    );
-  }, [activeDocs, searchQuery]);
+    const trimmed = debouncedSearchQuery.trim();
+    if (!trimmed) return activeDocs;
+    return searchIndex.filterDocsByPlainQuery(activeDocs, trimmed);
+  }, [activeDocs, debouncedSearchQuery]);
 
   const unfiledDocs = useMemo(
     () => activeDocs.filter((d) => !d.folderId || !folderById.has(d.folderId)),
@@ -424,18 +479,90 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     }
   };
 
+  // Auto-enter inline rename mode when a new document is created
+  useEffect(() => {
+    if (!pendingRenameDocId || !isOpen) return;
+    const targetDoc = docs.find((d) => d.id === pendingRenameDocId && !d.trashed);
+    if (!targetDoc) return;
+    setActiveView('files');
+    setIsSearchOpen(false);
+    setSearchQuery('');
+    setDebouncedSearchQuery('');
+    if (targetDoc.folderId) {
+      const toExpand: string[] = [];
+      const seen = new Set<string>();
+      let curr: string | undefined = targetDoc.folderId;
+      while (curr && !seen.has(curr)) {
+        seen.add(curr);
+        toExpand.push(curr);
+        curr = folderById.get(curr)?.parentId;
+      }
+      if (toExpand.length > 0) {
+        setOpenFolders((prev) => {
+          const next = { ...prev };
+          for (const fid of toExpand) next[fid] = true;
+          return next;
+        });
+      }
+    }
+    setEditingDocId(pendingRenameDocId);
+    onClearPendingRenameDoc?.();
+  }, [pendingRenameDocId, isOpen, docs, folderById, onClearPendingRenameDoc]);
+
+  const isDescendantFolder = (candidateId: string | undefined, ancestorId: string): boolean => {
+    if (!candidateId) return false;
+    const visited = new Set<string>();
+    let curr: string | undefined = candidateId;
+    while (curr && !visited.has(curr)) {
+      if (curr === ancestorId) return true;
+      visited.add(curr);
+      curr = folderById.get(curr)?.parentId;
+    }
+    return false;
+  };
+
   const handleDragStartDoc = (e: React.DragEvent, docId: string) => {
+    clearLongPress();
+    e.stopPropagation();
+    setDraggingFolderId(null);
     e.dataTransfer.setData('text/stackedit-doc-id', docId);
     e.dataTransfer.effectAllowed = 'move';
+  };
+
+  const handleDragStartFolder = (e: React.DragEvent, folderId: string) => {
+    clearLongPress();
+    e.stopPropagation();
+    setDraggingFolderId(folderId);
+    e.dataTransfer.setData('text/stackedit-folder-id', folderId);
+    e.dataTransfer.effectAllowed = 'move';
+  };
+
+  const handleDragEndAny = () => {
+    setDraggingFolderId(null);
+    setDragOverTarget(null);
   };
 
   const handleDropToFolder = (e: React.DragEvent, targetFolderId?: string) => {
     e.preventDefault();
     e.stopPropagation();
+    const droppedFolderId =
+      e.dataTransfer.getData('text/stackedit-folder-id') || draggingFolderId;
     setDragOverTarget(null);
+    setDraggingFolderId(null);
+
     const docId = e.dataTransfer.getData('text/stackedit-doc-id');
     if (docId) {
       onDirectMoveDoc(docId, targetFolderId);
+      if (targetFolderId) {
+        setOpenFolders((prev) => ({ ...prev, [targetFolderId]: true }));
+      }
+      return;
+    }
+
+    if (droppedFolderId && onDirectMoveFolder) {
+      if (droppedFolderId === targetFolderId) return;
+      if (isDescendantFolder(targetFolderId, droppedFolderId)) return;
+      onDirectMoveFolder(droppedFolderId, targetFolderId);
       if (targetFolderId) {
         setOpenFolders((prev) => ({ ...prev, [targetFolderId]: true }));
       }
@@ -458,21 +585,36 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     const isDragOver = dragOverTarget === folder.id;
     const indentPx = 8 + depth * 14;
 
+    const isDraggingThisFolder = draggingFolderId === folder.id;
+    const isInvalidFolderDrop =
+      Boolean(draggingFolderId) &&
+      (draggingFolderId === folder.id || isDescendantFolder(folder.id, draggingFolderId!));
+
     return (
       <div
         key={folder.id}
         onDragOver={(e) => {
-          e.preventDefault();
           e.stopPropagation();
+          if (isInvalidFolderDrop) {
+            if (dragOverTarget === folder.id) setDragOverTarget(null);
+            return;
+          }
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
           setDragOverTarget(folder.id);
         }}
         onDragLeave={(e) => {
           e.stopPropagation();
-          if (dragOverTarget === folder.id) setDragOverTarget(null);
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            if (dragOverTarget === folder.id) setDragOverTarget(null);
+          }
         }}
         onDrop={(e) => handleDropToFolder(e, folder.id)}
       >
         <div
+          draggable={editingFolderId !== folder.id}
+          onDragStart={(e) => handleDragStartFolder(e, folder.id)}
+          onDragEnd={handleDragEndAny}
           onClick={(e) => toggleFolder(folder.id, e)}
           onContextMenu={(e) => {
             e.preventDefault();
@@ -497,8 +639,10 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           onPointerCancel={clearLongPress}
           style={{ paddingLeft: `${indentPx}px`, WebkitTouchCallout: 'none' }}
           className={`group flex items-center justify-between pr-2 h-8 cursor-pointer text-[13px] transition-colors ${
-            isDragOver
-              ? 'bg-sky-500/15 text-sky-400 theme-light:text-sky-700'
+            isDraggingThisFolder ? 'opacity-45' : ''
+          } ${
+            isDragOver && !isInvalidFolderDrop
+              ? 'bg-sky-500/15 text-sky-400 theme-light:text-sky-700 ring-1 ring-inset ring-sky-400/60'
               : 'text-slate-300 theme-light:text-slate-700 hover:bg-slate-800/60 theme-light:hover:bg-slate-100'
           }`}
         >
@@ -679,6 +823,112 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
         id="left-sidebar"
         className="absolute md:relative inset-y-0 left-0 z-20 w-72 md:w-64 bg-slate-950 theme-light:bg-slate-50 border-r border-slate-800/90 theme-light:border-slate-200 flex flex-col select-none min-h-0 overflow-hidden shrink-0"
       >
+        {/* Multi-Workspace Switcher Bar */}
+        {activeWorkspace && (
+          <div
+            ref={wsMenuRef}
+            className="relative px-2 py-1.5 border-b border-slate-800/90 theme-light:border-slate-200 shrink-0"
+          >
+            <div className="flex items-center gap-1">
+              <button
+                id="btn-workspace-switcher"
+                type="button"
+                onClick={() => setWsMenuOpen((v) => !v)}
+                className="flex-1 min-w-0 flex items-center justify-between gap-1.5 px-2 py-1 rounded-md text-xs font-medium text-slate-200 theme-light:text-slate-800 hover:bg-slate-800/80 theme-light:hover:bg-slate-200/70 transition-colors"
+                title="切换或管理工作区"
+              >
+                <span className="flex items-center gap-1.5 min-w-0">
+                  {activeWorkspace.kind === 'vault' ? (
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  ) : activeWorkspace.kind === 'collab' ? (
+                    <FolderGit2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  ) : (
+                    <BookOpen className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  )}
+                  <span className="truncate">{activeWorkspace.name}</span>
+                </span>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              </button>
+              {activeWorkspace.kind === 'vault' && onOpenVaultUnlock && (
+                <button
+                  id="btn-sidebar-vault-lock"
+                  type="button"
+                  onClick={onOpenVaultUnlock}
+                  title={vaultUnlocked ? '云端密钥已解锁（点击锁定或管理）' : '云端密钥已锁定（点击输入口令解锁）'}
+                  className={`p-1 rounded-md transition-colors shrink-0 ${
+                    vaultUnlocked
+                      ? 'text-emerald-400 hover:bg-emerald-500/15'
+                      : 'text-amber-400 hover:bg-amber-500/15'
+                  }`}
+                >
+                  {vaultUnlocked ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+                </button>
+              )}
+            </div>
+
+            {wsMenuOpen && (
+              <div className="absolute left-2 right-2 top-full mt-1 z-50 rounded-lg border border-slate-700/80 theme-light:border-slate-200 bg-slate-900 theme-light:bg-white shadow-xl overflow-hidden py-1">
+                <div className="max-h-56 overflow-y-auto">
+                  {workspaces.map((ws) => {
+                    const isCurrent = ws.id === activeWorkspace.id;
+                    return (
+                      <button
+                        key={ws.id}
+                        type="button"
+                        onClick={() => {
+                          setWsMenuOpen(false);
+                          if (!isCurrent) onSwitchWorkspace?.(ws.id);
+                        }}
+                        className={`w-full px-2.5 py-1.5 text-left text-xs flex items-center justify-between gap-2 transition-colors ${
+                          isCurrent
+                            ? 'bg-sky-500/15 text-sky-300 theme-light:bg-sky-50 theme-light:text-sky-700'
+                            : 'text-slate-300 theme-light:text-slate-700 hover:bg-slate-800 theme-light:hover:bg-slate-100'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          {ws.kind === 'vault' ? (
+                            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                          ) : ws.kind === 'collab' ? (
+                            <FolderGit2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          ) : (
+                            <BookOpen className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                          )}
+                          <span className="truncate">{ws.name}</span>
+                        </span>
+                        {isCurrent && <Check className="w-3 h-3 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="mt-1 pt-1 border-t border-slate-800 theme-light:border-slate-200 flex items-center gap-1 px-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWsMenuOpen(false);
+                      onOpenWorkspaceModal?.('create');
+                    }}
+                    className="flex-1 flex items-center justify-center gap-1 px-2 py-1 rounded text-[11px] text-sky-400 hover:bg-slate-800 theme-light:hover:bg-slate-100 transition-colors"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>新建</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWsMenuOpen(false);
+                      onOpenWorkspaceModal?.('list');
+                    }}
+                    className="flex-1 flex items-center justify-center gap-1 px-2 py-1 rounded text-[11px] text-slate-400 theme-light:text-slate-600 hover:bg-slate-800 theme-light:hover:bg-slate-100 transition-colors"
+                  >
+                    <Settings2 className="w-3 h-3" />
+                    <span>管理</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Explorer View */}
         {activeView === 'files' && (
           <>
@@ -922,17 +1172,20 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
                   {/* Root / Unfiled Documents Drop Zone */}
                   <div
-                    className={`mt-0.5 min-h-[28px] transition-colors ${
+                    className={`mt-0.5 min-h-[64px] transition-colors ${
                       dragOverTarget === 'unfiled'
-                        ? 'bg-sky-500/15'
+                        ? 'bg-sky-500/15 ring-1 ring-inset ring-sky-400/50 rounded-md'
                         : ''
                     }`}
                     onDragOver={(e) => {
                       e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
                       setDragOverTarget('unfiled');
                     }}
-                    onDragLeave={() => {
-                      if (dragOverTarget === 'unfiled') setDragOverTarget(null);
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        if (dragOverTarget === 'unfiled') setDragOverTarget(null);
+                      }
                     }}
                     onDrop={(e) => handleDropToFolder(e, undefined)}
                   >
@@ -1402,6 +1655,32 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 <Edit2 className="w-3.5 h-3.5 text-slate-400" />
                 <span>重命名</span>
               </button>
+              {onRequestMoveFolder && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRequestMoveFolder(contextFolder.id);
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-slate-800 theme-light:hover:bg-slate-100 flex items-center gap-2"
+                >
+                  <FolderInput className="w-3.5 h-3.5 text-sky-400 theme-light:text-sky-600" />
+                  <span>移动到...</span>
+                </button>
+              )}
+              {onRequestCopyFolder && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRequestCopyFolder(contextFolder.id);
+                    setContextMenu(null);
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-slate-800 theme-light:hover:bg-slate-100 flex items-center gap-2"
+                >
+                  <Copy className="w-3.5 h-3.5 text-slate-400" />
+                  <span>复制到...</span>
+                </button>
+              )}
               <div className="h-px bg-slate-800 theme-light:bg-slate-100 my-1" />
               <button
                 type="button"
@@ -1581,9 +1860,20 @@ const DocRow: React.FC<DocRowProps> = ({
   onDragStart,
 }) => {
   const [editTitle, setEditTitle] = useState(doc.title);
+  const renameInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setEditTitle(doc.title);
+    if (!isEditing) return;
+    const raf = requestAnimationFrame(() => {
+      const el = renameInputRef.current;
+      if (el) {
+        el.focus();
+        el.select();
+        el.scrollIntoView({ block: 'nearest' });
+      }
+    });
+    return () => cancelAnimationFrame(raf);
   }, [doc.title, isEditing]);
 
   const handleSaveRename = (e: React.FormEvent) => {
@@ -1631,6 +1921,7 @@ const DocRow: React.FC<DocRowProps> = ({
             onClick={(e) => e.stopPropagation()}
           >
             <input
+              ref={renameInputRef}
               type="text"
               value={editTitle}
               onChange={(e) => setEditTitle(e.target.value)}

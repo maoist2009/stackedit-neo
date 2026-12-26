@@ -19,6 +19,10 @@ import {
   Layers,
   Github,
   Wand2,
+  Lock,
+  Unlock,
+  Edit3,
+  BookOpen,
 } from 'lucide-react';
 import { DocItem, EditorMode, AppTheme } from '../types';
 
@@ -44,6 +48,11 @@ interface HeaderProps {
   commitMode?: 'manual' | 'interval';
   onOpenGitHubSync?: () => void;
   onOpenAgentReplace?: () => void;
+  readOnly?: boolean;
+  onToggleReadOnly?: () => void;
+  isVault?: boolean;
+  vaultUnlocked?: boolean;
+  onOpenVaultAction?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -68,6 +77,11 @@ export const Header: React.FC<HeaderProps> = ({
   commitMode = 'manual',
   onOpenGitHubSync,
   onOpenAgentReplace,
+  readOnly = false,
+  onToggleReadOnly,
+  isVault = false,
+  vaultUnlocked = false,
+  onOpenVaultAction,
 }) => {
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [tempTitle, setTempTitle] = useState('');
@@ -211,17 +225,17 @@ export const Header: React.FC<HeaderProps> = ({
 
       {/* Right section: Action Tools & StackEdit Menu Button */}
       <div className="flex items-center gap-1 sm:gap-1.5">
-        {/* Quick Search */}
+        {/* Quick Search / Replace */}
         <button
           id="btn-header-search"
           onClick={onOpenSearch}
-          title="快速查找 / 切换文档 (Ctrl+K)"
+          title="高级搜索与替换（本文 Ctrl+F / 替换 Ctrl+H / 全局 Ctrl+Shift+F）"
           className="p-1.5 sm:px-2.5 sm:py-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 theme-light:text-slate-600 theme-light:hover:bg-slate-100 text-xs font-medium flex items-center gap-1.5 transition-colors"
         >
           <Search className="w-4 h-4" />
           <span className="hidden xl:inline">搜索</span>
           <kbd className="hidden xl:inline text-[10px] bg-slate-800 theme-light:bg-slate-200 px-1 py-0.5 rounded border border-slate-700 theme-light:border-slate-300">
-            ⌘K
+            ⌘F
           </kbd>
         </button>
 
@@ -235,6 +249,40 @@ export const Header: React.FC<HeaderProps> = ({
           <Download className="w-4 h-4 text-sky-400" />
           <span className="hidden md:inline">导出</span>
         </button>
+
+        {/* Read-Only Browsing Toggle (avoids accidental Vditor diffs in collab docs) */}
+        {onToggleReadOnly && (
+          <button
+            id="btn-header-readonly"
+            onClick={onToggleReadOnly}
+            title={readOnly ? '当前为只读浏览模式（点击切换为可编辑）' : '点击切换为只读浏览模式（避免误改文档 diff）'}
+            className={`p-1.5 sm:px-2.5 sm:py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-colors border whitespace-nowrap shrink-0 ${
+              readOnly
+                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 theme-light:text-amber-700 hover:bg-amber-500/25'
+                : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800 theme-light:text-slate-600 theme-light:hover:bg-slate-100'
+            }`}
+          >
+            {readOnly ? <BookOpen className="w-3.5 h-3.5" /> : <Edit3 className="w-3.5 h-3.5" />}
+            <span className="hidden md:inline">{readOnly ? '只读' : '编辑'}</span>
+          </button>
+        )}
+
+        {/* Vault Cloud-E2EE Lock Status Button */}
+        {isVault && onOpenVaultAction && (
+          <button
+            id="btn-header-vault"
+            onClick={onOpenVaultAction}
+            title={vaultUnlocked ? '加密空间已解锁（点击锁定或修改口令）' : '加密空间已锁定（点击输入口令解锁云端同步）'}
+            className={`p-1.5 sm:px-2 sm:py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 transition-colors border whitespace-nowrap shrink-0 ${
+              vaultUnlocked
+                ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-400 theme-light:text-emerald-700 hover:bg-emerald-500/20'
+                : 'bg-amber-500/15 border-amber-500/40 text-amber-300 theme-light:text-amber-700 hover:bg-amber-500/25'
+            }`}
+          >
+            {vaultUnlocked ? <Unlock className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+            <span className="hidden lg:inline">{vaultUnlocked ? '已解锁' : '未解锁'}</span>
+          </button>
+        )}
 
         {/* Agent Replace Workbench */}
         {onOpenAgentReplace && (

@@ -26,6 +26,8 @@ export interface GitHubSyncMeta {
   provider?: GitProviderType;
   apiBase?: string;
   customPath?: boolean;
+  /** Local-only signature of encrypted vault metadata (title + folderPath) to detect renames/moves */
+  vaultPayloadSig?: string;
 }
 
 export interface DocItem {
@@ -72,6 +74,7 @@ export interface EditorSettings {
   fullWidth: boolean;
   showLineNumbers: boolean;
   autoSpace?: boolean;
+  searchIndexEnabled?: boolean;
 }
 
 export interface DocumentStats {
@@ -151,3 +154,39 @@ export interface SyncConflictInfo {
   oldSha?: string;
   tombstoneId?: string;
 }
+
+export type WorkspaceKind = 'personal' | 'collab' | 'vault';
+
+export interface WorkspaceGitBinding {
+  owner: string;
+  repo: string;
+  branch: string;
+  rootPath?: string; // optional subdirectory prefix, e.g. "docs"
+  provider?: GitProviderType;
+  apiBase?: string;
+}
+
+export interface VaultMetaEnvelope {
+  version: 1;
+  kdf: 'PBKDF2-SHA256';
+  iterations: number;
+  saltB64: string;
+  wrappedDekB64: string;
+  wrappedDekIvB64: string;
+  checkCipherB64: string;
+  checkIvB64: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorkspaceMeta {
+  id: string;
+  name: string;
+  kind: WorkspaceKind;
+  createdAt: number;
+  updatedAt: number;
+  gitBinding?: WorkspaceGitBinding;
+  readOnlyDefault?: boolean;
+  vaultMeta?: VaultMetaEnvelope; // cached non-secret KDF/wrapped-DEK envelope for cloud E2EE
+}
+

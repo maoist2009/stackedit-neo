@@ -17,6 +17,7 @@ import {
   PenLine,
 } from 'lucide-react';
 import Vditor from 'vditor';
+import 'vditor/dist/js/icons/ant.js';
 import { EditorMode, EditorSettings, TOCHeading } from '../types';
 import {
   enrichHtmlWithCachedTikz,
@@ -33,6 +34,20 @@ import {
   SavedScrollAnchor,
   ScrollAnchorPair,
 } from '../services/editorScrollSync';
+import { compileSearchRegex, SearchOptions } from '../services/searchEngine';
+
+interface HighlightRegistryLike {
+  set: (name: string, highlight: unknown) => void;
+  delete: (name: string) => boolean;
+}
+
+function getCssHighlights(): HighlightRegistryLike | null {
+  if (typeof window === 'undefined') return null;
+  const cssObj = (window as unknown as { CSS?: { highlights?: HighlightRegistryLike } }).CSS;
+  const HighlightCtor = (window as unknown as { Highlight?: new (...ranges: Range[]) => unknown }).Highlight;
+  if (!cssObj?.highlights || typeof HighlightCtor !== 'function') return null;
+  return cssObj.highlights;
+}
 
 export interface VditorEditorRef {
   getValue: () => string;
@@ -41,6 +56,16 @@ export interface VditorEditorRef {
   focus: () => void;
   hasPendingEdit: () => boolean;
   markClean: () => void;
+  getSelectionText: () => string;
+  highlightSearchMatches: (params: {
+    query: string;
+    options: SearchOptions;
+    activeIndex: number;
+    scroll?: boolean;
+    fallbackLine?: number;
+    fallbackSnippet?: string;
+  }) => number;
+  clearSearchHighlights: () => void;
   scrollToHeading: (heading: TOCHeading) => void;
   scrollToLineOrSnippet: (target: { line?: number; snippet?: string }) => void;
   clearJumpHighlight: () => void;
@@ -56,6 +81,7 @@ interface VditorEditorProps {
   onChange: (value: string) => void;
   onHeadingsChange: (headings: TOCHeading[]) => void;
   onCursorChange?: (line: number, col: number) => void;
+  readOnly?: boolean;
 }
 
 export const VditorEditor = React.memo(
@@ -69,6 +95,7 @@ export const VditorEditor = React.memo(
       theme,
       onChange,
       onHeadingsChange,
+      readOnly = false,
     },
     ref
   ) => {
@@ -79,6 +106,22 @@ export const VditorEditor = React.memo(
     const isUpdatingFromPropRef = useRef(false);
     const hasUserEditedRef = useRef(false);
     const lastEmittedValueRef = useRef(initialValue);
+    const readOnlyRef = useRef(readOnly);
+    readOnlyRef.current = readOnly;
+
+    useEffect(() => {
+      const instance = vditorRef.current;
+      if (!instance || !isReadyRef.current) return;
+      try {
+        if (readOnly) {
+          instance.disabled();
+        } else {
+          instance.enable();
+        }
+      } catch {
+        // ignore if Vditor instance is mid-teardown
+      }
+    }, [readOnly]);
 
     const [initError, setInitError] = useState<string | null>(null);
 
@@ -253,44 +296,101 @@ export const VditorEditor = React.memo(
       };
     }, [docId, mode, theme, settings.codeTheme]);
 
+    const suppressPillClickRef = useRef(false);
+
     const handleDividerPointerDown = (e: React.PointerEvent<HTMLElement>) => {
       if (svLayout !== 'both') return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
       const stageEl = stageRef.current;
       if (!stageEl) return;
-      e.preventDefault();
+
+      const startedOnButton = Boolean((e.target as HTMLElement | null)?.closest('button'));
+      // Do not preventDefault immediately when touching a button so a simple tap still fires onClick.
+      if (!startedOnButton) {
+        e.preventDefault();
+      }
       e.stopPropagation();
 
       const target = e.currentTarget;
       const pointerId = e.pointerId;
-      try {
-        target.setPointerCapture(pointerId);
-      } catch {
-        // ignore if unsupported
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let dragging = !startedOnButton;
+
+      const beginDrag = () => {
+        dragging = true;
+        suppressPillClickRef.current = true;
+        try {
+          target.setPointerCapture(pointerId);
+        } catch {
+          // ignore if unsupported (some mobile WebViews)
+        }
+        setIsResizingSv(true);
+      };
+
+      if (dragging) {
+        try {
+          target.setPointerCapture(pointerId);
+        } catch {
+          // ignore if unsupported
+        }
+        setIsResizingSv(true);
       }
-      setIsResizingSv(true);
 
       const moveHandler = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        if (!dragging) {
+          const dx = Math.abs(ev.clientX - startX);
+          const dy = Math.abs(ev.clientY - startY);
+          // Require a deliberate move before hijacking a button tap into a divider drag
+          if (dx >= 6 || dy >= 10) {
+            beginDrag();
+          } else {
+            return;
+          }
+        }
+        ev.preventDefault();
         const rect = stageEl.getBoundingClientRect();
         if (rect.width <= 0) return;
         const pct = ((ev.clientX - rect.left) / rect.width) * 100;
         updateSvRatio(pct);
       };
 
-      const endHandler = () => {
+      const touchMoveGuard = (ev: TouchEvent) => {
+        if (dragging) {
+          ev.preventDefault();
+        }
+      };
+
+      const endHandler = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        const wasDragging = dragging;
         setIsResizingSv(false);
         try {
-          target.releasePointerCapture(pointerId);
+          if (target.hasPointerCapture?.(pointerId)) {
+            target.releasePointerCapture(pointerId);
+          }
         } catch {
           // ignore
         }
         window.removeEventListener('pointermove', moveHandler);
         window.removeEventListener('pointerup', endHandler);
         window.removeEventListener('pointercancel', endHandler);
+        window.removeEventListener('touchmove', touchMoveGuard);
+
+        if (wasDragging && startedOnButton) {
+          window.setTimeout(() => {
+            suppressPillClickRef.current = false;
+          }, 80);
+        } else {
+          suppressPillClickRef.current = false;
+        }
       };
 
-      window.addEventListener('pointermove', moveHandler);
+      window.addEventListener('pointermove', moveHandler, { passive: false });
       window.addEventListener('pointerup', endHandler);
       window.addEventListener('pointercancel', endHandler);
+      window.addEventListener('touchmove', touchMoveGuard, { passive: false });
     };
 
     // Parse headings from markdown content for the Outline / TOC (with inclusive subtree word counts)
@@ -382,6 +482,263 @@ export const VditorEditor = React.memo(
         root.querySelectorAll('.agent-jump-highlight').forEach((node) => {
           node.classList.remove('agent-jump-highlight');
         });
+      },
+      getSelectionText: () => {
+        try {
+          const sel = window.getSelection();
+          if (sel && sel.rangeCount > 0 && containerRef.current?.contains(sel.anchorNode)) {
+            const text = sel.toString();
+            if (text && !text.includes('\n') && text.length <= 200) {
+              return text;
+            }
+          }
+        } catch {
+          // ignore
+        }
+        return '';
+      },
+      clearSearchHighlights: () => {
+        const registry = getCssHighlights();
+        if (registry) {
+          registry.delete('se-search-match');
+          registry.delete('se-search-active');
+        }
+      },
+      highlightSearchMatches: ({
+        query,
+        options,
+        activeIndex,
+        scroll = true,
+        fallbackLine,
+        fallbackSnippet,
+      }) => {
+        const registry = getCssHighlights();
+        const clearAll = () => {
+          if (registry) {
+            registry.delete('se-search-match');
+            registry.delete('se-search-active');
+          }
+        };
+
+        const root = containerRef.current;
+        if (!root || !query) {
+          clearAll();
+          return 0;
+        }
+
+        const isVisible = (el: HTMLElement | null) =>
+          Boolean(el && window.getComputedStyle(el).display !== 'none' && el.clientHeight > 0);
+
+        const svEl = root.querySelector('.vditor-sv') as HTMLElement | null;
+        const previewEl = root.querySelector('.vditor-preview') as HTMLElement | null;
+        const irResetEl = root.querySelector('.vditor-ir > pre.vditor-reset') as HTMLElement | null;
+        const wyResetEl = root.querySelector('.vditor-wysiwyg > pre.vditor-reset') as HTMLElement | null;
+        const irEl = irResetEl || (root.querySelector('.vditor-ir') as HTMLElement | null);
+        const wyEl = wyResetEl || (root.querySelector('.vditor-wysiwyg') as HTMLElement | null);
+
+        const scopes: HTMLElement[] = [];
+        if (isVisible(svEl)) {
+          scopes.push(svEl!);
+        } else if (isVisible(irEl)) {
+          scopes.push(irEl!);
+        } else if (isVisible(wyEl)) {
+          scopes.push(wyEl!);
+        } else if (isVisible(previewEl)) {
+          scopes.push(previewEl!);
+        }
+
+        if (scopes.length === 0) {
+          clearAll();
+          return 0;
+        }
+
+        const findScrollPane = (el: HTMLElement | null, fallback: HTMLElement): HTMLElement => {
+          let cur: HTMLElement | null = el;
+          while (cur && cur !== root) {
+            if (
+              cur.classList.contains('vditor-reset') ||
+              cur.classList.contains('vditor-preview') ||
+              cur.classList.contains('vditor-sv')
+            ) {
+              if (cur.scrollHeight > cur.clientHeight + 2) return cur;
+            }
+            const cs = window.getComputedStyle(cur);
+            if (
+              (cs.overflowY === 'auto' || cs.overflowY === 'scroll' || cs.overflowY === 'overlay') &&
+              cur.scrollHeight > cur.clientHeight + 2
+            ) {
+              return cur;
+            }
+            cur = cur.parentElement;
+          }
+          return fallback;
+        };
+
+        // Compile matcher once
+        let matcherRe: RegExp | null = null;
+        if (options.useRegex) {
+          const compiled = compileSearchRegex(query, options);
+          if (compiled.error || !compiled.regex) {
+            clearAll();
+            return 0;
+          }
+          matcherRe = compiled.regex;
+        }
+        const plainNeedle = options.caseSensitive ? query : query.toLowerCase();
+        const asciiWordRe = /[0-9A-Za-z_]/;
+        const hasWordBoundary = (txt: string, start: number, end: number) => {
+          const before = start > 0 ? txt[start - 1] : '';
+          const after = end < txt.length ? txt[end] : '';
+          if (start < end && asciiWordRe.test(txt[start]) && before && asciiWordRe.test(before)) {
+            return false;
+          }
+          if (start < end && asciiWordRe.test(txt[end - 1]) && after && asciiWordRe.test(after)) {
+            return false;
+          }
+          return true;
+        };
+
+        const MAX_RANGES = 1200;
+        const ranges: Range[] = [];
+        const scope = scopes[0];
+        const isIrOrWy = scope === irEl || scope === wyEl;
+
+        const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT, {
+          acceptNode(node) {
+            const parent = node.parentElement;
+            if (!parent) return NodeFilter.FILTER_REJECT;
+            // Skip duplicate rendered preview panes inside IR/WYSIWYG when editable source exists,
+            // and skip line-number gutters & copy button UI.
+            if (
+              parent.closest('.vditor-linenumber__rows, .vditor-copy, .tikz-ir-actions')
+            ) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            if (isIrOrWy && parent.closest('.vditor-ir__preview, .vditor-wysiwyg__preview')) {
+              return NodeFilter.FILTER_REJECT;
+            }
+            if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
+            return NodeFilter.FILTER_ACCEPT;
+          },
+        });
+
+        let cur: Node | null;
+        while ((cur = walker.nextNode()) && ranges.length < MAX_RANGES) {
+          const textNode = cur as Text;
+          const text = textNode.nodeValue || '';
+          if (!text) continue;
+
+          if (matcherRe) {
+            matcherRe.lastIndex = 0;
+            let m: RegExpExecArray | null;
+            while ((m = matcherRe.exec(text)) !== null && ranges.length < MAX_RANGES) {
+              const s = m.index;
+              const e = s + m[0].length;
+              if (e > s) {
+                const r = document.createRange();
+                r.setStart(textNode, s);
+                r.setEnd(textNode, Math.min(text.length, e));
+                ranges.push(r);
+              }
+              if (m[0].length === 0) {
+                matcherRe.lastIndex++;
+                if (matcherRe.lastIndex > text.length) break;
+              }
+            }
+          } else {
+            const hay = options.caseSensitive ? text : text.toLowerCase();
+            let pos = 0;
+            let idx: number;
+            while ((idx = hay.indexOf(plainNeedle, pos)) !== -1 && ranges.length < MAX_RANGES) {
+              const end = idx + plainNeedle.length;
+              if (!options.wholeWord || hasWordBoundary(text, idx, end)) {
+                const r = document.createRange();
+                r.setStart(textNode, idx);
+                r.setEnd(textNode, Math.min(text.length, end));
+                ranges.push(r);
+              }
+              pos = Math.max(pos + 1, end);
+            }
+          }
+        }
+
+        if (ranges.length === 0) {
+          clearAll();
+          if (scroll && (fallbackLine || fallbackSnippet)) {
+            const scrollPane = findScrollPane(scope, scope);
+            try {
+              const val = vditorRef.current && isReadyRef.current ? vditorRef.current.getValue() : '';
+              const totalLines = Math.max(1, val.split('\n').length);
+              if (fallbackLine && fallbackLine >= 1 && scrollPane.scrollHeight > scrollPane.clientHeight + 2) {
+                const ratio = Math.min(1, Math.max(0, (fallbackLine - 1) / Math.max(1, totalLines - 1)));
+                scrollPane.scrollTo({
+                  top: Math.max(0, ratio * (scrollPane.scrollHeight - scrollPane.clientHeight)),
+                  behavior: 'auto',
+                });
+              }
+            } catch {
+              // ignore
+            }
+          }
+          return 0;
+        }
+
+        const safeActive = ((activeIndex % ranges.length) + ranges.length) % ranges.length;
+        const activeRange = ranges[safeActive];
+
+        if (registry) {
+          const HighlightCtor = (window as unknown as { Highlight: new (...r: Range[]) => unknown }).Highlight;
+          const others = ranges.filter((_, i) => i !== safeActive);
+          if (others.length > 0) {
+            registry.set('se-search-match', new HighlightCtor(...others));
+          } else {
+            registry.delete('se-search-match');
+          }
+          registry.set('se-search-active', new HighlightCtor(activeRange));
+        }
+
+        if (scroll) {
+          try {
+            const parent =
+              activeRange.startContainer.nodeType === Node.TEXT_NODE
+                ? activeRange.startContainer.parentElement
+                : (activeRange.startContainer as Element | null);
+            const scrollPane = findScrollPane(parent as HTMLElement | null, scope);
+            const rect = activeRange.getBoundingClientRect();
+            const paneRect = scrollPane.getBoundingClientRect();
+            if (rect.width === 0 && rect.height === 0 && fallbackLine) {
+              // Collapsed node (e.g. inside hidden marker): scroll by line ratio
+              const val = vditorRef.current && isReadyRef.current ? vditorRef.current.getValue() : '';
+              const totalLines = Math.max(1, val.split('\n').length);
+              const ratio = Math.min(1, Math.max(0, (fallbackLine - 1) / Math.max(1, totalLines - 1)));
+              if (scrollPane.scrollHeight > scrollPane.clientHeight + 2) {
+                scrollPane.scrollTo({
+                  top: Math.max(0, ratio * (scrollPane.scrollHeight - scrollPane.clientHeight)),
+                  behavior: 'auto',
+                });
+              }
+            } else if (scrollPane.scrollHeight > scrollPane.clientHeight + 2) {
+              // Only scroll if active match is outside comfortable viewport band
+              const relTop = rect.top - paneRect.top;
+              const relBottom = rect.bottom - paneRect.top;
+              if (relTop < 56 || relBottom > scrollPane.clientHeight - 36) {
+                const nextTop = scrollPane.scrollTop + relTop - scrollPane.clientHeight * 0.35;
+                scrollPane.scrollTo({ top: Math.max(0, nextTop), behavior: 'auto' });
+              }
+            }
+            if (!registry) {
+              const sel = window.getSelection();
+              if (sel) {
+                sel.removeAllRanges();
+                sel.addRange(activeRange);
+              }
+            }
+          } catch {
+            // ignore scroll measurement error
+          }
+        }
+
+        return ranges.length;
       },
       resetShellScroll: () => {
         if (typeof window !== 'undefined' && (window.scrollX !== 0 || window.scrollY !== 0)) {
@@ -1289,6 +1646,15 @@ export const VditorEditor = React.memo(
 
       mountEl.addEventListener('click', handleInDocClick, true);
 
+      // ant.js SVG sprite is bundled statically above; mark #vditorIconScript so Vditor
+      // skips its blocking synchronous XHR (and vditorPreviewPerfPatch uses #vditor-icon-copy).
+      if (document.getElementById('vditor-icon-bold') && !document.getElementById('vditorIconScript')) {
+        const marker = document.createElement('script');
+        marker.id = 'vditorIconScript';
+        marker.type = 'text/plain';
+        document.head.appendChild(marker);
+      }
+
       let vditorInstance: Vditor | null = null;
       try {
         vditorInstance = new Vditor(mountEl, {
@@ -1467,7 +1833,7 @@ export const VditorEditor = React.memo(
             },
           },
           input(value) {
-            if (!disposed && !isUpdatingFromPropRef.current) {
+            if (!disposed && !isUpdatingFromPropRef.current && !readOnlyRef.current) {
               hasUserEditedRef.current = true;
               lastEmittedValueRef.current = value;
               markAnchorsDirty();
@@ -1533,6 +1899,13 @@ export const VditorEditor = React.memo(
             attachObserversRef.current();
             measureRef.current();
             onHeadingsChange(parseHeadings(initialValue));
+            if (readOnlyRef.current) {
+              try {
+                vditorInstance.disabled();
+              } catch {
+                // ignore
+              }
+            }
 
             // Restore saved scroll position seamlessly across mode / theme switches
             startRestoreSequence();
@@ -1672,9 +2045,9 @@ export const VditorEditor = React.memo(
                     className="sv-middle-btn"
                     title="仅显示左侧编辑区"
                     aria-label="仅显示左侧编辑区"
-                    onPointerDown={(e) => e.stopPropagation()}
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (suppressPillClickRef.current) return;
                       updateSvLayout('editor');
                     }}
                   >
@@ -1688,9 +2061,9 @@ export const VditorEditor = React.memo(
                     title={svScrollSync ? '同步滚动：已开启（点击关闭）' : '同步滚动：已关闭（点击开启）'}
                     aria-label={svScrollSync ? '关闭同步滚动' : '开启同步滚动'}
                     aria-pressed={svScrollSync}
-                    onPointerDown={(e) => e.stopPropagation()}
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (suppressPillClickRef.current) return;
                       toggleSvScrollSync();
                     }}
                   >
@@ -1711,9 +2084,9 @@ export const VditorEditor = React.memo(
                     className="sv-middle-btn"
                     title="仅显示右侧预览区"
                     aria-label="仅显示右侧预览区"
-                    onPointerDown={(e) => e.stopPropagation()}
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (suppressPillClickRef.current) return;
                       updateSvLayout('preview');
                     }}
                   >

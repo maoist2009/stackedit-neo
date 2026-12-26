@@ -1,153 +1,9 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React from 'react';
 import {
-  Search,
-  FileText,
   X,
   Keyboard,
-  Sparkles,
-  Command,
-  ArrowRight,
   AlertTriangle,
 } from 'lucide-react';
-import { DocItem } from '../types';
-
-interface SearchModalProps {
-  isOpen: boolean;
-  onClose: () => void;
-  docs: DocItem[];
-  onSelectDoc: (id: string) => void;
-}
-
-export const SearchModal: React.FC<SearchModalProps> = ({
-  isOpen,
-  onClose,
-  docs,
-  onSelectDoc,
-}) => {
-  const [query, setQuery] = useState('');
-  const [selectedIndex, setSelectedIndex] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  const filteredDocs = docs
-    .filter((d) => !d.trashed)
-    .filter(
-      (d) =>
-        !query.trim() ||
-        d.title.toLowerCase().includes(query.toLowerCase()) ||
-        d.content.toLowerCase().includes(query.toLowerCase())
-    );
-
-  useEffect(() => {
-    if (isOpen) {
-      setQuery('');
-      setSelectedIndex(0);
-      setTimeout(() => inputRef.current?.focus(), 50);
-    }
-  }, [isOpen]);
-
-  useEffect(() => {
-    setSelectedIndex(0);
-  }, [query]);
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      setSelectedIndex((prev) => (prev + 1) % Math.max(1, filteredDocs.length));
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setSelectedIndex((prev) =>
-        prev <= 0 ? Math.max(0, filteredDocs.length - 1) : prev - 1
-      );
-    } else if (e.key === 'Enter') {
-      e.preventDefault();
-      if (filteredDocs[selectedIndex]) {
-        onSelectDoc(filteredDocs[selectedIndex].id);
-        onClose();
-      }
-    } else if (e.key === 'Escape') {
-      onClose();
-    }
-  };
-
-  if (!isOpen) return null;
-
-  return (
-    <div
-      className="fixed inset-0 bg-black/60 z-50 flex items-start justify-center pt-20 px-4 backdrop-blur-xs"
-      onClick={onClose}
-    >
-      <div
-        id="search-modal"
-        className="w-full max-w-xl bg-slate-900 theme-light:bg-white border border-slate-800 theme-light:border-slate-200 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[70vh] animate-in fade-in zoom-in-95 duration-150"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Search input header */}
-        <div className="p-3.5 border-b border-slate-800 theme-light:border-slate-200 flex items-center gap-3">
-          <Search className="w-5 h-5 text-sky-400 flex-shrink-0" />
-          <input
-            ref={inputRef}
-            type="text"
-            placeholder="搜索文档名称或内容 (↑↓ 导航, Enter 选择)..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={handleKeyDown}
-            className="flex-1 bg-transparent text-slate-100 theme-light:text-slate-900 placeholder-slate-500 text-sm focus:outline-none"
-          />
-          <button
-            onClick={onClose}
-            className="p-1 rounded text-slate-500 hover:text-slate-300 theme-light:hover:text-slate-700"
-          >
-            <kbd className="text-[10px] bg-slate-800 theme-light:bg-slate-200 px-1.5 py-0.5 rounded border border-slate-700 theme-light:border-slate-300">
-              ESC
-            </kbd>
-          </button>
-        </div>
-
-        {/* Results list */}
-        <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {filteredDocs.length === 0 ? (
-            <div className="text-center py-10 text-slate-500 text-sm">
-              没有找到匹配的文档
-            </div>
-          ) : (
-            filteredDocs.map((doc, idx) => {
-              const isSelected = idx === selectedIndex;
-              return (
-                <div
-                  key={doc.id}
-                  onClick={() => {
-                    onSelectDoc(doc.id);
-                    onClose();
-                  }}
-                  onMouseEnter={() => setSelectedIndex(idx)}
-                  className={`p-3 rounded-xl cursor-pointer flex items-center justify-between transition-colors ${
-                    isSelected
-                      ? 'bg-sky-500/15 border border-sky-500/40 text-sky-300 theme-light:bg-sky-50 theme-light:text-sky-800'
-                      : 'hover:bg-slate-800/60 theme-light:hover:bg-slate-100 text-slate-300 theme-light:text-slate-800 border border-transparent'
-                  }`}
-                >
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <FileText className={`w-4 h-4 flex-shrink-0 ${isSelected ? 'text-sky-400' : 'text-slate-500'}`} />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-xs font-semibold truncate">{doc.title}</div>
-                      <div className="text-[11px] text-slate-500 truncate mt-0.5">
-                        {doc.content.slice(0, 80).replace(/[#*`~>[\]]/g, '') || '空文档'}
-                      </div>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 text-[11px] text-slate-500 flex-shrink-0 ml-2">
-                    <span>{new Date(doc.updatedAt).toLocaleDateString()}</span>
-                    {isSelected && <ArrowRight className="w-3.5 h-3.5 text-sky-400" />}
-                  </div>
-                </div>
-              );
-            })
-          )}
-        </div>
-      </div>
-    </div>
-  );
-};
 
 interface ShortcutsModalProps {
   isOpen: boolean;
@@ -161,10 +17,12 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ isOpen, onClose 
     {
       title: '常用操作',
       items: [
-        { label: '快速搜索 / 切换文档', keys: ['Ctrl / Cmd', 'K'] },
+        { label: '当前文档查找', keys: ['Ctrl / Cmd', 'F'] },
+        { label: '当前文档查找并替换', keys: ['Ctrl / Cmd', 'H'] },
+        { label: '全局跨文档搜索', keys: ['Ctrl / Cmd', 'Shift', 'F'] },
+        { label: '全局跨文档替换', keys: ['Ctrl / Cmd', 'Shift', 'H'] },
         { label: '保存快照版本', keys: ['Ctrl / Cmd', 'S'] },
         { label: '切换左侧边栏', keys: ['Ctrl / Cmd', 'Shift', 'E'] },
-        { label: '切换全屏专注', keys: ['F11'] },
       ],
     },
     {
