@@ -215,6 +215,19 @@ function extractRegexLiterals(pattern: string): string[] {
     buf = '';
   };
 
+  const dropLastAtom = () => {
+    if (buf.length === 0) return;
+    const lastCode = buf.charCodeAt(buf.length - 1);
+    if (lastCode >= 0xdc00 && lastCode <= 0xdfff && buf.length >= 2) {
+      const prevCode = buf.charCodeAt(buf.length - 2);
+      if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+        buf = buf.slice(0, -2);
+        return;
+      }
+    }
+    buf = buf.slice(0, -1);
+  };
+
   const isZeroMinQuantifier = (idx: number): boolean => {
     const ch = pattern[idx];
     if (ch === '?' || ch === '*') return true;
@@ -247,10 +260,54 @@ function extractRegexLiterals(pattern: string): string[] {
         !isZeroMinQuantifier(i + 2)
       ) {
         buf += next;
-      } else {
-        flush();
+        i++;
+        continue;
       }
-      i++;
+      flush();
+      // Skip multi-character regex escape payloads so they are never misread as required literals
+      if (next === 'x') {
+        if (/^[0-9a-fA-F]{2}/.test(pattern.slice(i + 2, i + 4))) {
+          i += 3;
+        } else {
+          i++;
+        }
+      } else if (next === 'u') {
+        if (pattern[i + 2] === '{') {
+          const closeIdx = pattern.indexOf('}', i + 3);
+          i = closeIdx !== -1 ? closeIdx : pattern.length;
+        } else if (/^[0-9a-fA-F]{4}/.test(pattern.slice(i + 2, i + 6))) {
+          i += 5;
+        } else {
+          i++;
+        }
+      } else if (next === 'c') {
+        if (/[A-Za-z]/.test(pattern[i + 2] || '')) {
+          i += 2;
+        } else {
+          i++;
+        }
+      } else if (next === 'p' || next === 'P') {
+        if (pattern[i + 2] === '{') {
+          const closeIdx = pattern.indexOf('}', i + 3);
+          i = closeIdx !== -1 ? closeIdx : pattern.length;
+        } else {
+          i++;
+        }
+      } else if (next === 'k') {
+        if (pattern[i + 2] === '<') {
+          const closeIdx = pattern.indexOf('>', i + 3);
+          i = closeIdx !== -1 ? closeIdx : pattern.length;
+        } else {
+          i++;
+        }
+      } else if (next >= '0' && next <= '9') {
+        i++;
+        while (i + 1 < pattern.length && pattern[i + 1] >= '0' && pattern[i + 1] <= '9') {
+          i++;
+        }
+      } else {
+        i++;
+      }
       continue;
     }
     if (ch === '[') {
@@ -276,7 +333,7 @@ function extractRegexLiterals(pattern: string): string[] {
     }
     if (ch === '?' || ch === '*' || ch === '+' || ch === '{') {
       if (isZeroMinQuantifier(i) && buf.length > 0) {
-        buf = buf.slice(0, -1);
+        dropLastAtom();
       }
       flush();
       if (ch === '{') {

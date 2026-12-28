@@ -95,9 +95,6 @@ export default function App() {
   const [vaultUnlocked, setVaultUnlocked] = useState<boolean>(() =>
     vaultSession.isUnlocked(getActiveWorkspace().id)
   );
-  const [readOnly, setReadOnly] = useState<boolean>(() =>
-    Boolean(getActiveWorkspace().readOnlyDefault)
-  );
   const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
   const [workspaceModalTab, setWorkspaceModalTab] = useState<'list' | 'create'>('list');
   const [vaultModalState, setVaultModalState] = useState<{
@@ -3006,7 +3003,7 @@ export default function App() {
           setSettings((s) => ({ ...s, theme: s.theme === 'dark' ? 'light' : 'dark' }))
         }
         isSaving={isSaving}
-        onOpenSearch={() => openSearchBar('global', false)}
+        onOpenSearch={() => openSearchBar('doc', false)}
         onOpenAgentReplace={() => {
           setAgentPeekState(null);
           setIsAgentModalOpen(true);
@@ -3019,8 +3016,6 @@ export default function App() {
         pendingCommitCount={pendingCommitDocs.length}
         commitMode={syncPrefs.commitMode}
         onOpenGitHubSync={() => setIsGitHubModalOpen(true)}
-        readOnly={readOnly}
-        onToggleReadOnly={() => setReadOnly((v) => !v)}
         isVault={isVaultWorkspace(activeWorkspace)}
         vaultUnlocked={vaultUnlocked}
         onOpenVaultAction={() =>
@@ -3263,7 +3258,6 @@ export default function App() {
               mode={settings.mode}
               settings={settings}
               theme={settings.theme}
-              readOnly={readOnly}
               onChange={handleContentChange}
               onHeadingsChange={setHeadings}
             />
@@ -3276,7 +3270,7 @@ export default function App() {
                 {activeWorkspace.kind === 'vault'
                   ? '加密空间本地保持明文以便极速检索；同步到 Git 时自动使用口令派生密钥进行 AES-256-GCM 加密。'
                   : activeWorkspace.kind === 'collab'
-                    ? '协作文档工作区支持默认只读浏览与子目录同步，避免编辑器误触改写引发多余 diff。'
+                    ? '协作文档工作区支持绑定独立 Git 仓库与子目录前缀。'
                     : '您可以新建本地文档，或通过 Git 同步拉取已有仓库。'}
               </p>
               <div className="flex items-center gap-2 mt-1 flex-wrap justify-center">

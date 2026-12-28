@@ -116,7 +116,7 @@ export function getLowerDoc(doc: DocItem): { lowerTitle: string; lowerContent: s
 
 const ASCII_WORD_RE = /[0-9A-Za-z_]/;
 
-function isWordBoundary(text: string, start: number, end: number): boolean {
+export function isWordBoundary(text: string, start: number, end: number): boolean {
   const before = start > 0 ? text[start - 1] : '';
   const after = end < text.length ? text[end] : '';
   // If match edge is ASCII word char, adjacent char must NOT be ASCII word char
@@ -138,12 +138,9 @@ export function compileSearchRegex(
   options: SearchOptions
 ): { regex?: RegExp; error?: string } {
   if (!query) return {};
-  const flags = options.caseSensitive ? 'g' : 'gi';
+  const flags = options.caseSensitive ? 'gm' : 'gim';
   try {
-    let pattern = options.useRegex ? query : escapeRegExp(query);
-    if (options.wholeWord && options.useRegex) {
-      pattern = `(?:\\b)(?:${pattern})(?:\\b)`;
-    }
+    const pattern = options.useRegex ? query : escapeRegExp(query);
     return { regex: new RegExp(pattern, flags) };
   } catch (e) {
     return {
@@ -168,6 +165,51 @@ function unescapeReplacementTemplate(template: string): string {
       default:
         return '\\';
     }
+  });
+}
+
+function regexMatchesText(regex: RegExp, text: string, wholeWord: boolean): boolean {
+  regex.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = regex.exec(text)) !== null) {
+    const start = m.index;
+    const end = start + m[0].length;
+    if (!wholeWord || isWordBoundary(text, start, end)) {
+      return true;
+    }
+    if (m[0].length === 0) {
+      regex.lastIndex++;
+      if (regex.lastIndex > text.length) break;
+    }
+  }
+  return false;
+}
+
+function expandRegexReplacement(
+  template: string,
+  matched: string,
+  captures: Array<string | undefined>,
+  offset: number,
+  fullStr: string
+): string {
+  // Standard JS replacement semantics: $$, $&, $`, $', $1..$99 (with $10 -> $1 + "0" fallback)
+  return template.replace(/\$([&`'$]|\d{1,2})/g, (tok, group: string) => {
+    if (group === '$') return '$';
+    if (group === '&') return matched;
+    if (group === '`') return fullStr.slice(0, offset);
+    if (group === "'") return fullStr.slice(offset + matched.length);
+    const idx = Number(group);
+    if (idx >= 1 && idx <= captures.length) {
+      return captures[idx - 1] === undefined ? '' : String(captures[idx - 1]);
+    }
+    if (group.length === 2) {
+      const firstDigit = Number(group[0]);
+      if (firstDigit >= 1 && firstDigit <= captures.length) {
+        const val = captures[firstDigit - 1] === undefined ? '' : String(captures[firstDigit - 1]);
+        return val + group[1];
+      }
+    }
+    return tok;
   });
 }
 
@@ -273,11 +315,13 @@ export function searchInText(
     while ((m = regex.exec(text)) !== null) {
       const start = m.index;
       const end = start + m[0].length;
-      if (matches.length >= maxMatches) {
-        truncated = true;
-        break;
+      if (!options.wholeWord || isWordBoundary(text, start, end)) {
+        if (matches.length >= maxMatches) {
+          truncated = true;
+          break;
+        }
+        matches.push(makeMatch(text, ensureLineStarts(), matches.length, start, end));
       }
-      matches.push(makeMatch(text, ensureLineStarts(), matches.length, start, end));
       if (m[0].length === 0) {
         regex.lastIndex++;
         if (regex.lastIndex > text.length) break;
@@ -425,8 +469,7 @@ export function searchAcrossDocs(
     // For regex + includeTitles, still check the tiny title string so title-only regex hits are never missed.
     if (candidateIds && !candidateIds.has(doc.id)) {
       if (options.useRegex && includeTitles && titleRegex) {
-        titleRegex.lastIndex = 0;
-        if (titleRegex.test(doc.title)) {
+        if (regexMatchesText(titleRegex, doc.title, options.wholeWord)) {
           if (groups.length >= MAX_GLOBAL_DOCS) {
             truncated = true;
             break;
@@ -478,8 +521,7 @@ export function searchAcrossDocs(
         continue;
       }
     } else if (includeTitles && titleRegex) {
-      titleRegex.lastIndex = 0;
-      if (titleRegex.test(doc.title)) {
+      if (regexMatchesText(titleRegex, doc.title, options.wholeWord)) {
         titleMatched = true;
       }
     }
@@ -543,30 +585,21 @@ export function replaceSingleMatch(
   }
   let insertion = replaceText;
   if (options.useRegex) {
-    const flags = options.caseSensitive ? 'y' : 'iy';
+    const flags = options.caseSensitive ? 'my' : 'imy';
     try {
-      let pattern = query;
-      if (options.wholeWord) {
-        pattern = `(?:\\b)(?:${pattern})(?:\\b)`;
-      }
-      const stickyRe = new RegExp(pattern, flags);
+      const stickyRe = new RegExp(query, flags);
       stickyRe.lastIndex = match.start;
       const m = stickyRe.exec(text);
       const template = unescapeReplacementTemplate(replaceText);
-      if (m) {
-        insertion = template.replace(/\$([&`'$]|\d{1,2})/g, (tok, group: string) => {
-          if (group === '$') return '$';
-          if (group === '&') return m[0];
-          if (group === '`') return text.slice(0, m.index);
-          if (group === "'") return text.slice(m.index + m[0].length);
-          const idx = Number(group);
-          if (idx >= 1 && idx < m.length) {
-            return m[idx] === undefined ? '' : String(m[idx]);
-          }
-          return tok;
-        });
+      if (
+        m &&
+        m.index === match.start &&
+        m.index + m[0].length === match.end &&
+        (!options.wholeWord || isWordBoundary(text, match.start, match.end))
+      ) {
+        insertion = expandRegexReplacement(template, m[0], m.slice(1), m.index, text);
       } else {
-        insertion = template;
+        return { nextText: text, replaced: false };
       }
     } catch (e) {
       return {
@@ -599,22 +632,15 @@ export function replaceAllMatches(
     const template = unescapeReplacementTemplate(replaceText);
     let count = 0;
     const nextText = text.replace(regex, (...args) => {
-      count++;
       const matched = args[0] as string;
       const offset = args[args.length - 2] as number;
       const fullStr = args[args.length - 1] as string;
-      // Preserve standard JS replacement patterns ($&, $1, $2, $`, $', $$)
-      return template.replace(/\$([&`'$]|\d{1,2})/g, (tok, group: string) => {
-        if (group === '$') return '$';
-        if (group === '&') return matched;
-        if (group === '`') return fullStr.slice(0, offset);
-        if (group === "'") return fullStr.slice(offset + matched.length);
-        const idx = Number(group);
-        if (idx >= 1 && idx < args.length - 2) {
-          return args[idx] === undefined ? '' : String(args[idx]);
-        }
-        return tok;
-      });
+      if (options.wholeWord && !isWordBoundary(fullStr, offset, offset + matched.length)) {
+        return matched;
+      }
+      count++;
+      const captures = args.slice(1, args.length - 2) as Array<string | undefined>;
+      return expandRegexReplacement(template, matched, captures, offset, fullStr);
     });
     return { nextText, count };
   }

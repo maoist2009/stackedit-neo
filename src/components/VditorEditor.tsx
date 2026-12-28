@@ -34,7 +34,7 @@ import {
   SavedScrollAnchor,
   ScrollAnchorPair,
 } from '../services/editorScrollSync';
-import { compileSearchRegex, SearchOptions } from '../services/searchEngine';
+import { compileSearchRegex, isWordBoundary, SearchOptions } from '../services/searchEngine';
 
 interface HighlightRegistryLike {
   set: (name: string, highlight: unknown) => void;
@@ -81,7 +81,6 @@ interface VditorEditorProps {
   onChange: (value: string) => void;
   onHeadingsChange: (headings: TOCHeading[]) => void;
   onCursorChange?: (line: number, col: number) => void;
-  readOnly?: boolean;
 }
 
 export const VditorEditor = React.memo(
@@ -95,7 +94,6 @@ export const VditorEditor = React.memo(
       theme,
       onChange,
       onHeadingsChange,
-      readOnly = false,
     },
     ref
   ) => {
@@ -106,22 +104,6 @@ export const VditorEditor = React.memo(
     const isUpdatingFromPropRef = useRef(false);
     const hasUserEditedRef = useRef(false);
     const lastEmittedValueRef = useRef(initialValue);
-    const readOnlyRef = useRef(readOnly);
-    readOnlyRef.current = readOnly;
-
-    useEffect(() => {
-      const instance = vditorRef.current;
-      if (!instance || !isReadyRef.current) return;
-      try {
-        if (readOnly) {
-          instance.disabled();
-        } else {
-          instance.enable();
-        }
-      } catch {
-        // ignore if Vditor instance is mid-teardown
-      }
-    }, [readOnly]);
 
     const [initError, setInitError] = useState<string | null>(null);
 
@@ -585,23 +567,73 @@ export const VditorEditor = React.memo(
           matcherRe = compiled.regex;
         }
         const plainNeedle = options.caseSensitive ? query : query.toLowerCase();
-        const asciiWordRe = /[0-9A-Za-z_]/;
-        const hasWordBoundary = (txt: string, start: number, end: number) => {
-          const before = start > 0 ? txt[start - 1] : '';
-          const after = end < txt.length ? txt[end] : '';
-          if (start < end && asciiWordRe.test(txt[start]) && before && asciiWordRe.test(before)) {
-            return false;
-          }
-          if (start < end && asciiWordRe.test(txt[end - 1]) && after && asciiWordRe.test(after)) {
-            return false;
-          }
-          return true;
-        };
 
         const MAX_RANGES = 1200;
         const ranges: Range[] = [];
         const scope = scopes[0];
         const isIrOrWy = scope === irEl || scope === wyEl;
+
+        const BLOCK_TAGS = new Set([
+          'DIV',
+          'P',
+          'H1',
+          'H2',
+          'H3',
+          'H4',
+          'H5',
+          'H6',
+          'LI',
+          'BLOCKQUOTE',
+          'PRE',
+          'TR',
+          'TD',
+          'TH',
+          'HR',
+        ]);
+        const getBlockHost = (node: Node): HTMLElement => {
+          let el = node.parentElement;
+          while (el && el !== scope) {
+            if (BLOCK_TAGS.has(el.tagName)) return el;
+            el = el.parentElement;
+          }
+          return scope;
+        };
+        const hasBreakBetween = (a: Node, b: Node): boolean => {
+          const range = document.createRange();
+          try {
+            range.setStartAfter(a);
+            range.setEndBefore(b);
+            const frag = range.cloneContents();
+            return Boolean(frag.querySelector('br'));
+          } catch {
+            return false;
+          }
+        };
+
+        interface TextSlice {
+          node: Text;
+          start: number;
+          end: number;
+        }
+        interface BlockSegment {
+          text: string;
+          slices: TextSlice[];
+        }
+
+        const segments: BlockSegment[] = [];
+        let curBlock: HTMLElement | null = null;
+        let curText = '';
+        let curSlices: TextSlice[] = [];
+        let prevNode: Text | null = null;
+
+        const flushSegment = () => {
+          if (curSlices.length > 0 && curText.length > 0) {
+            segments.push({ text: curText, slices: curSlices });
+          }
+          curText = '';
+          curSlices = [];
+          prevNode = null;
+        };
 
         const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT, {
           acceptNode(node) {
@@ -623,22 +655,66 @@ export const VditorEditor = React.memo(
         });
 
         let cur: Node | null;
-        while ((cur = walker.nextNode()) && ranges.length < MAX_RANGES) {
+        while ((cur = walker.nextNode())) {
           const textNode = cur as Text;
-          const text = textNode.nodeValue || '';
-          if (!text) continue;
+          const val = textNode.nodeValue || '';
+          if (!val) continue;
+          const block = getBlockHost(textNode);
+          if (block !== curBlock) {
+            flushSegment();
+            curBlock = block;
+          } else if (prevNode && hasBreakBetween(prevNode, textNode)) {
+            curText += '\n';
+          }
+          const start = curText.length;
+          curText += val;
+          curSlices.push({ node: textNode, start, end: start + val.length });
+          prevNode = textNode;
+        }
+        flushSegment();
 
+        const buildRangeForSpan = (slices: TextSlice[], spanStart: number, spanEnd: number): Range | null => {
+          let startSlice: TextSlice | null = null;
+          let startOffset = 0;
+          let endSlice: TextSlice | null = null;
+          let endOffset = 0;
+
+          for (let i = 0; i < slices.length; i++) {
+            const sl = slices[i];
+            if (!startSlice && sl.end > spanStart) {
+              startSlice = sl;
+              startOffset = Math.max(0, spanStart - sl.start);
+            }
+            if (sl.start < spanEnd) {
+              endSlice = sl;
+              endOffset = Math.min(sl.end - sl.start, spanEnd - sl.start);
+            } else {
+              break;
+            }
+          }
+          if (!startSlice || !endSlice) return null;
+          if (startSlice.node === endSlice.node && endOffset <= startOffset) return null;
+          try {
+            const r = document.createRange();
+            r.setStart(startSlice.node, startOffset);
+            r.setEnd(endSlice.node, endOffset);
+            return r;
+          } catch {
+            return null;
+          }
+        };
+
+        for (let segIdx = 0; segIdx < segments.length && ranges.length < MAX_RANGES; segIdx++) {
+          const { text, slices } = segments[segIdx];
           if (matcherRe) {
             matcherRe.lastIndex = 0;
             let m: RegExpExecArray | null;
             while ((m = matcherRe.exec(text)) !== null && ranges.length < MAX_RANGES) {
               const s = m.index;
               const e = s + m[0].length;
-              if (e > s) {
-                const r = document.createRange();
-                r.setStart(textNode, s);
-                r.setEnd(textNode, Math.min(text.length, e));
-                ranges.push(r);
+              if (e > s && (!options.wholeWord || isWordBoundary(text, s, e))) {
+                const r = buildRangeForSpan(slices, s, e);
+                if (r) ranges.push(r);
               }
               if (m[0].length === 0) {
                 matcherRe.lastIndex++;
@@ -651,11 +727,9 @@ export const VditorEditor = React.memo(
             let idx: number;
             while ((idx = hay.indexOf(plainNeedle, pos)) !== -1 && ranges.length < MAX_RANGES) {
               const end = idx + plainNeedle.length;
-              if (!options.wholeWord || hasWordBoundary(text, idx, end)) {
-                const r = document.createRange();
-                r.setStart(textNode, idx);
-                r.setEnd(textNode, Math.min(text.length, end));
-                ranges.push(r);
+              if (!options.wholeWord || isWordBoundary(text, idx, end)) {
+                const r = buildRangeForSpan(slices, idx, end);
+                if (r) ranges.push(r);
               }
               pos = Math.max(pos + 1, end);
             }
@@ -1833,7 +1907,7 @@ export const VditorEditor = React.memo(
             },
           },
           input(value) {
-            if (!disposed && !isUpdatingFromPropRef.current && !readOnlyRef.current) {
+            if (!disposed && !isUpdatingFromPropRef.current) {
               hasUserEditedRef.current = true;
               lastEmittedValueRef.current = value;
               markAnchorsDirty();
@@ -1899,13 +1973,6 @@ export const VditorEditor = React.memo(
             attachObserversRef.current();
             measureRef.current();
             onHeadingsChange(parseHeadings(initialValue));
-            if (readOnlyRef.current) {
-              try {
-                vditorInstance.disabled();
-              } catch {
-                // ignore
-              }
-            }
 
             // Restore saved scroll position seamlessly across mode / theme switches
             startRestoreSequence();

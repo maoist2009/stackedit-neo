@@ -186,7 +186,6 @@ export interface WorkspaceMeta {
   createdAt: number;
   updatedAt: number;
   gitBinding?: WorkspaceGitBinding;
-  readOnlyDefault?: boolean;
   vaultMeta?: VaultMetaEnvelope; // cached non-secret KDF/wrapped-DEK envelope for cloud E2EE
 }
 

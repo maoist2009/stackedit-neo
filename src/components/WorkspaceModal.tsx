@@ -46,7 +46,7 @@ const KIND_META: Record<
   },
   collab: {
     label: '协作文档',
-    desc: '面向 Git 团队项目，支持子目录前缀与默认只读浏览，防止误改 diff。',
+    desc: '面向 Git 团队项目，支持绑定独立仓库与子目录前缀。',
     badge: '协作',
     icon: <FolderGit2 size={16} className="text-amber-400" />,
   },
@@ -85,7 +85,6 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
   const [newRepo, setNewRepo] = useState('');
   const [newBranch, setNewBranch] = useState('main');
   const [newRootPath, setNewRootPath] = useState('');
-  const [newReadOnlyDefault, setNewReadOnlyDefault] = useState(false);
   const [newPassphrase, setNewPassphrase] = useState('');
   const [newConfirmPass, setNewConfirmPass] = useState('');
   const [createError, setCreateError] = useState<string | null>(null);
@@ -97,7 +96,6 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
   const [editRepo, setEditRepo] = useState('');
   const [editBranch, setEditBranch] = useState('main');
   const [editRootPath, setEditRootPath] = useState('');
-  const [editReadOnlyDefault, setEditReadOnlyDefault] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -110,14 +108,6 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
     setNewPassphrase('');
     setNewConfirmPass('');
   }, [isOpen, initialTab]);
-
-  useEffect(() => {
-    if (newKind === 'collab') {
-      setNewReadOnlyDefault(true);
-    } else {
-      setNewReadOnlyDefault(false);
-    }
-  }, [newKind]);
 
   if (!isOpen) return null;
 
@@ -176,7 +166,6 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                 rootPath: normalizeRootPath(newRootPath) || undefined,
               }
             : undefined,
-        readOnlyDefault: newReadOnlyDefault,
         vaultMeta,
       });
 
@@ -204,7 +193,6 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
     setEditRepo(ws.gitBinding?.owner && ws.gitBinding?.repo ? `${ws.gitBinding.owner}/${ws.gitBinding.repo}` : '');
     setEditBranch(ws.gitBinding?.branch || 'main');
     setEditRootPath(ws.gitBinding?.rootPath || '');
-    setEditReadOnlyDefault(Boolean(ws.readOnlyDefault));
     setConfirmDeleteId(null);
   };
 
@@ -212,7 +200,6 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
     const parsedRepo = editRepo.trim() ? parseOwnerRepo(editRepo) : null;
     updateWorkspace(ws.id, {
       name: editName.trim() || ws.name,
-      readOnlyDefault: editReadOnlyDefault,
       gitBinding: parsedRepo
         ? {
             owner: parsedRepo.owner,
@@ -371,14 +358,6 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                               : 'bg-white border-gray-300 text-gray-900'
                           }`}
                         />
-                        <label className="flex items-center gap-2 text-xs cursor-pointer select-none">
-                          <input
-                            type="checkbox"
-                            checked={editReadOnlyDefault}
-                            onChange={(e) => setEditReadOnlyDefault(e.target.checked)}
-                          />
-                          <span>打开时默认只读浏览（防误改 diff）</span>
-                        </label>
                         <div className="flex justify-end gap-2 pt-1">
                           <button
                             type="button"
@@ -436,7 +415,6 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                             ) : (
                               <span>未预设 Git 仓库</span>
                             )}
-                            {ws.readOnlyDefault && <span>默认只读</span>}
                             {isVault && (
                               <span className={unlocked ? 'text-emerald-400' : 'text-amber-400'}>
                                 {ws.vaultMeta ? (unlocked ? '云端密钥已解锁' : '云端密钥已锁定') : '待初始化口令'}
@@ -678,15 +656,6 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                   </div>
                 </div>
               )}
-
-              <label className="flex items-center gap-2 text-xs cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={newReadOnlyDefault}
-                  onChange={(e) => setNewReadOnlyDefault(e.target.checked)}
-                />
-                <span>默认以只读阅读模式打开（推荐用于协作文档，防止编辑器误触发格式改写）</span>
-              </label>
 
               {createError && (
                 <div

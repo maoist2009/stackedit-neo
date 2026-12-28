@@ -118,7 +118,6 @@ export function createWorkspace(input: {
   name: string;
   kind: WorkspaceKind;
   gitBinding?: WorkspaceGitBinding;
-  readOnlyDefault?: boolean;
   vaultMeta?: VaultMetaEnvelope;
 }): WorkspaceMeta {
   const list = readRawWorkspaces();
@@ -137,7 +136,6 @@ export function createWorkspace(input: {
     createdAt: now,
     updatedAt: now,
     gitBinding: cleanedBinding,
-    readOnlyDefault: input.readOnlyDefault ?? input.kind === 'collab',
     vaultMeta: input.vaultMeta,
   };
   writeRawWorkspaces([...list, meta]);
