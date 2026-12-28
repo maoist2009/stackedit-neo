@@ -327,18 +327,18 @@ export const SearchReplaceBar: React.FC<SearchReplaceBarProps> = ({
 
   const handleReplaceCurrent = () => {
     if (!activeDoc || !query || scope !== 'doc') return;
-    if (docResult.error) {
-      onNotify('error', docResult.error);
+    const liveContent = getLiveActiveContent();
+    // Re-match synchronously against latest live content if debounced query or editor content lagged
+    const needsFresh =
+      query !== debouncedDocQuery || liveContent !== activeDoc.content;
+    const freshRes = needsFresh
+      ? searchInText(liveContent, query, options)
+      : docResult;
+    if (freshRes.error) {
+      onNotify('error', freshRes.error);
       return;
     }
-    const target = docResult.matches[activeMatchIdx];
-    if (!target) return;
-    const liveContent = getLiveActiveContent();
-    // Re-match synchronously against latest live content if debounced query lagged behind typing
-    const freshRes =
-      query !== debouncedDocQuery
-        ? searchInText(liveContent, query, options)
-        : docResult;
+    if (freshRes.matches.length === 0) return;
     const freshTarget = freshRes.matches[Math.min(activeMatchIdx, freshRes.matches.length - 1)];
     if (!freshTarget) return;
     const res = replaceSingleMatch(liveContent, query, freshTarget, replaceText, options);

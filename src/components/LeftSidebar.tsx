@@ -881,18 +881,21 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 title="切换或管理工作区"
               >
                 <span className="flex items-center gap-1.5 min-w-0">
-                  {activeWorkspace.kind === 'vault' ? (
-                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                  ) : activeWorkspace.kind === 'collab' ? (
+                  {activeWorkspace.kind === 'collab' ? (
                     <FolderGit2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                   ) : (
                     <BookOpen className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                   )}
                   <span className="truncate">{activeWorkspace.name}</span>
+                  {(activeWorkspace.encrypted || activeWorkspace.kind === 'vault') && (
+                    <span title="已启用云端端到端加密" className="shrink-0 flex items-center">
+                      <ShieldCheck className="w-3 h-3 text-emerald-400" />
+                    </span>
+                  )}
                 </span>
                 <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
               </button>
-              {activeWorkspace.kind === 'vault' && onOpenVaultUnlock && (
+              {(activeWorkspace.encrypted || activeWorkspace.kind === 'vault') && onOpenVaultUnlock && (
                 <button
                   id="btn-sidebar-vault-lock"
                   type="button"
@@ -914,6 +917,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 <div className="max-h-56 overflow-y-auto">
                   {workspaces.map((ws) => {
                     const isCurrent = ws.id === activeWorkspace.id;
+                    const wsEncrypted = Boolean(ws.encrypted || ws.kind === 'vault');
                     return (
                       <button
                         key={ws.id}
@@ -929,14 +933,15 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                         }`}
                       >
                         <span className="flex items-center gap-1.5 min-w-0">
-                          {ws.kind === 'vault' ? (
-                            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                          ) : ws.kind === 'collab' ? (
+                          {ws.kind === 'collab' ? (
                             <FolderGit2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                           ) : (
                             <BookOpen className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                           )}
                           <span className="truncate">{ws.name}</span>
+                          {wsEncrypted && (
+                            <ShieldCheck className="w-3 h-3 text-emerald-400 shrink-0" />
+                          )}
                         </span>
                         {isCurrent && <Check className="w-3 h-3 shrink-0" />}
                       </button>

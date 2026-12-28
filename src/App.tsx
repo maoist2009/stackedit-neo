@@ -836,7 +836,8 @@ export default function App() {
       });
       const expectedTreePath = deriveDocTreePath(
         { ...targetDoc, folderId: params.targetFolderId },
-        latestFoldersRef.current
+        latestFoldersRef.current,
+        getActiveWorkspace().gitBinding?.rootPath
       );
       updatedGitHubSync = {
         ...meta,
@@ -1927,7 +1928,7 @@ export default function App() {
             return segs.length > 0 ? resolveFolderSegments(segs) : undefined;
           }
           let relPath = path;
-          if (wsRootPrefix && relPath.startsWith(`${wsRootPrefix}/`)) {
+          if (wsRootPrefix && relPath.toLowerCase().startsWith(`${wsRootPrefix.toLowerCase()}/`)) {
             relPath = relPath.slice(wsRootPrefix.length + 1);
           }
           const dirSegments = relPath.split('/').slice(0, -1).filter(Boolean);
@@ -1935,6 +1936,16 @@ export default function App() {
         };
 
         const updatedById = new Map(res.updatedDocs.map((u) => [u.docId, u]));
+        const resolvedUpdateFolderIds = new Map<string, string | undefined>();
+        for (const upd of res.updatedDocs) {
+          if (upd.folderPath !== undefined) {
+            resolvedUpdateFolderIds.set(
+              upd.docId,
+              resolveFolderPath(upd.githubSync.path, upd.folderPath)
+            );
+          }
+        }
+
         const newDocsToAdd: DocItem[] = res.importedDocs.map((imp) => ({
           id:
             'doc-gh-' +
@@ -1961,13 +1972,78 @@ export default function App() {
           },
         }));
 
-        if (foldersAdded) {
-          latestFoldersRef.current = nextFolders;
-          setFolders(nextFolders);
-          StorageService.saveFolders(nextFolders);
+        const deletedById = new Set(res.deletedDocs.map((x) => x.docId));
+
+        // Build post-pull active doc folder occupancy and collect folders affected by deletes/moves
+        const folderByIdBeforePrune = new Map(nextFolders.map((f) => [f.id, f]));
+        const affectedFolderIds = new Set<string>();
+        const markFolderChainAffected = (startId?: string) => {
+          let curr = startId;
+          const seen = new Set<string>();
+          while (curr && !seen.has(curr)) {
+            seen.add(curr);
+            affectedFolderIds.add(curr);
+            curr = folderByIdBeforePrune.get(curr)?.parentId;
+          }
+        };
+
+        const occupiedFolderIds = new Set<string>();
+        for (const d of newDocsToAdd) {
+          if (d.folderId) occupiedFolderIds.add(d.folderId);
+        }
+        for (const d of latestDocsRef.current) {
+          if (d.trashed) continue;
+          if (deletedById.has(d.id)) {
+            markFolderChainAffected(d.folderId);
+            continue;
+          }
+          if (resolvedUpdateFolderIds.has(d.id)) {
+            const nextF = resolvedUpdateFolderIds.get(d.id);
+            if (nextF !== d.folderId) {
+              markFolderChainAffected(d.folderId);
+            }
+            if (nextF) occupiedFolderIds.add(nextF);
+            continue;
+          }
+          if (d.folderId) occupiedFolderIds.add(d.folderId);
         }
 
-        const deletedById = new Set(res.deletedDocs.map((x) => x.docId));
+        // Bottom-up prune: in overwrite_local remove all empty folders;
+        // in merge remove empty folders that lost docs during this pull (or were previously pulled from Git)
+        const prunedFolderIds = new Set<string>();
+        let removedInPass = true;
+        while (removedInPass) {
+          removedInPass = false;
+          const hasRemainingChild = new Set<string>();
+          for (const f of nextFolders) {
+            if (!prunedFolderIds.has(f.id) && f.parentId) {
+              hasRemainingChild.add(f.parentId);
+            }
+          }
+          for (const f of nextFolders) {
+            if (prunedFolderIds.has(f.id)) continue;
+            if (occupiedFolderIds.has(f.id) || hasRemainingChild.has(f.id)) continue;
+            const eligible =
+              strategy === 'overwrite_local' ||
+              affectedFolderIds.has(f.id) ||
+              f.id.startsWith('folder-gh-');
+            if (eligible) {
+              prunedFolderIds.add(f.id);
+              removedInPass = true;
+            }
+          }
+        }
+
+        const prunedFolders =
+          prunedFolderIds.size > 0
+            ? nextFolders.filter((f) => !prunedFolderIds.has(f.id))
+            : nextFolders;
+
+        if (foldersAdded || prunedFolderIds.size > 0) {
+          latestFoldersRef.current = prunedFolders;
+          setFolders(prunedFolders);
+          StorageService.saveFolders(prunedFolders);
+        }
 
         // Backup local docs before overwriting or moving them to Trash under overwrite_local mode
         if (strategy === 'overwrite_local') {
@@ -2001,26 +2077,41 @@ export default function App() {
           );
         }
 
-        if (updatedById.size > 0 || newDocsToAdd.length > 0 || deletedById.size > 0) {
+        if (
+          updatedById.size > 0 ||
+          newDocsToAdd.length > 0 ||
+          deletedById.size > 0 ||
+          prunedFolderIds.size > 0
+        ) {
           setDocs((prev) => {
             const mapped = prev.map((d) => {
               if (deletedById.has(d.id)) {
                 return {
                   ...d,
                   trashed: true,
+                  folderId:
+                    d.folderId && prunedFolderIds.has(d.folderId) ? undefined : d.folderId,
                   githubSync: undefined,
                   updatedAt: Date.now(),
                 };
               }
               const upd = updatedById.get(d.id);
-              if (!upd) return d;
+              if (!upd) {
+                if (d.folderId && prunedFolderIds.has(d.folderId)) {
+                  return { ...d, folderId: undefined };
+                }
+                return d;
+              }
+              const nextFolderId = resolvedUpdateFolderIds.has(d.id)
+                ? resolvedUpdateFolderIds.get(d.id)
+                : d.folderId;
               return {
                 ...d,
                 title: upd.title || d.title,
                 folderId:
-                  upd.folderPath !== undefined
-                    ? resolveFolderPath(upd.githubSync.path, upd.folderPath)
-                    : d.folderId,
+                  nextFolderId && prunedFolderIds.has(nextFolderId)
+                    ? undefined
+                    : nextFolderId,
                 content: upd.content,
                 githubSync: upd.githubSync,
                 updatedAt: Date.now(),
@@ -2054,6 +2145,9 @@ export default function App() {
               ? `旧本地文档移入回收站 ${deletedById.size}`
               : `远程已删并移入回收站 ${deletedById.size}`
           );
+        }
+        if (prunedFolderIds.size > 0) {
+          pullSummaryParts.push(`清理空目录 ${prunedFolderIds.size}`);
         }
         const pullSummaryText = pullSummaryParts.length > 0 ? pullSummaryParts.join('，') : '无变更';
 
@@ -2285,7 +2379,11 @@ export default function App() {
     }
 
     const expectedTreePath = existingDoc
-      ? deriveDocTreePath({ ...existingDoc, title: activeConflict.docTitle }, latestFoldersRef.current)
+      ? deriveDocTreePath(
+          { ...existingDoc, title: activeConflict.docTitle },
+          latestFoldersRef.current,
+          getActiveWorkspace().gitBinding?.rootPath
+        )
       : undefined;
     const resolvedCustomPath = activeConflict.oldPath && expectedTreePath
       ? activeConflict.path !== expectedTreePath
@@ -2542,7 +2640,11 @@ export default function App() {
     }
 
     const expectedTreePath = existingDoc
-      ? deriveDocTreePath({ ...existingDoc, title: activeConflict.docTitle }, latestFoldersRef.current)
+      ? deriveDocTreePath(
+          { ...existingDoc, title: activeConflict.docTitle },
+          latestFoldersRef.current,
+          getActiveWorkspace().gitBinding?.rootPath
+        )
       : undefined;
     const resolvedCustomPath = activeConflict.oldPath && expectedTreePath
       ? activeConflict.path !== expectedTreePath
@@ -3267,11 +3369,11 @@ export default function App() {
                 「{activeWorkspace.name}」暂无打开的文档
               </p>
               <p className="text-xs text-slate-500 max-w-sm">
-                {activeWorkspace.kind === 'vault'
-                  ? '加密空间本地保持明文以便极速检索；同步到 Git 时自动使用口令派生密钥进行 AES-256-GCM 加密。'
+                {isVaultWorkspace(activeWorkspace)
+                  ? `已启用云端端到端加密（${activeWorkspace.kind === 'collab' ? '协作文档' : '个人知识库'}）：本地保持明文以便极速检索，同步到 Git 时自动使用口令派生密钥进行 AES-256-GCM 加密。`
                   : activeWorkspace.kind === 'collab'
-                    ? '协作文档工作区支持绑定独立 Git 仓库与子目录前缀。'
-                    : '您可以新建本地文档，或通过 Git 同步拉取已有仓库。'}
+                    ? '协作文档工作区支持绑定独立 Git 仓库与特定子目录前缀。'
+                    : '您可以新建本地文档，或通过 Git 同步拉取已有仓库或指定子目录。'}
               </p>
               <div className="flex items-center gap-2 mt-1 flex-wrap justify-center">
                 <button
@@ -3286,7 +3388,7 @@ export default function App() {
                 >
                   连接 Git 并拉取
                 </button>
-                {activeWorkspace.kind === 'vault' && !vaultUnlocked && (
+                {isVaultWorkspace(activeWorkspace) && !vaultUnlocked && (
                   <button
                     onClick={() =>
                       openVaultModalFor(
@@ -3386,6 +3488,8 @@ export default function App() {
         pendingDeletesVersion={pendingDeletesVersion}
         conflictQueueCount={conflictQueue.length}
         onDiscardPendingDelete={handleDiscardPendingDelete}
+        activeWorkspace={activeWorkspace}
+        onWorkspaceBindingChanged={refreshWorkspaces}
       />
 
       <GitHubConflictModal

@@ -18,6 +18,7 @@ import {
   DEFAULT_WORKSPACE_ID,
   deleteWorkspace,
   getWorkspaces,
+  isVaultWorkspace,
   normalizeRootPath,
   updateWorkspace,
 } from '../services/workspace';
@@ -35,7 +36,7 @@ interface WorkspaceModalProps {
 }
 
 const KIND_META: Record<
-  WorkspaceKind,
+  'personal' | 'collab',
   { label: string; desc: string; badge: string; icon: React.ReactNode }
 > = {
   personal: {
@@ -46,15 +47,9 @@ const KIND_META: Record<
   },
   collab: {
     label: '协作文档',
-    desc: '面向 Git 团队项目，支持绑定独立仓库与子目录前缀。',
+    desc: '面向 Git 团队项目，支持绑定独立仓库与特定子目录前缀。',
     badge: '协作',
     icon: <FolderGit2 size={16} className="text-amber-400" />,
-  },
-  vault: {
-    label: '加密空间',
-    desc: '本地明文保持极速检索，云端同步自动使用口令派生 AES-256-GCM 加密。',
-    badge: '云端加密',
-    icon: <ShieldCheck size={16} className="text-emerald-400" />,
   },
 };
 
@@ -80,7 +75,8 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
   const [workspaces, setWorkspaces] = useState<WorkspaceMeta[]>(() => getWorkspaces());
 
   // Create form state
-  const [newKind, setNewKind] = useState<WorkspaceKind>('personal');
+  const [newKind, setNewKind] = useState<'personal' | 'collab'>('personal');
+  const [newEncrypted, setNewEncrypted] = useState(false);
   const [newName, setNewName] = useState('');
   const [newRepo, setNewRepo] = useState('');
   const [newBranch, setNewBranch] = useState('main');
@@ -92,11 +88,13 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
 
   // Edit / delete state
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editKind, setEditKind] = useState<'personal' | 'collab'>('personal');
   const [editName, setEditName] = useState('');
   const [editRepo, setEditRepo] = useState('');
   const [editBranch, setEditBranch] = useState('main');
   const [editRootPath, setEditRootPath] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmDisableEncryptId, setConfirmDisableEncryptId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -105,6 +103,8 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
     setCreateError(null);
     setEditingId(null);
     setConfirmDeleteId(null);
+    setConfirmDisableEncryptId(null);
+    setNewEncrypted(false);
     setNewPassphrase('');
     setNewConfirmPass('');
   }, [isOpen, initialTab]);
@@ -132,9 +132,9 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
       let vaultMeta = undefined;
       let initialDek: CryptoKey | null = null;
 
-      if (newKind === 'vault') {
+      if (newEncrypted) {
         if (newPassphrase.length < 4) {
-          setCreateError('加密空间口令至少需要 4 个字符');
+          setCreateError('加密口令至少需要 4 个字符');
           return;
         }
         if (newPassphrase !== newConfirmPass) {
@@ -149,8 +149,15 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
       const ws = createWorkspace({
         name:
           newName.trim() ||
-          (newKind === 'vault' ? '加密空间' : newKind === 'collab' ? '协作文档' : '新知识库'),
+          (newKind === 'collab'
+            ? newEncrypted
+              ? '加密协作文档'
+              : '协作文档'
+            : newEncrypted
+              ? '加密知识库'
+              : '新知识库'),
         kind: newKind,
+        encrypted: newEncrypted,
         gitBinding: parsedRepo
           ? {
               owner: parsedRepo.owner,
@@ -176,6 +183,7 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
       setNewName('');
       setNewRepo('');
       setNewRootPath('');
+      setNewEncrypted(false);
       setNewPassphrase('');
       setNewConfirmPass('');
       refresh();
@@ -189,27 +197,45 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
 
   const startEdit = (ws: WorkspaceMeta) => {
     setEditingId(ws.id);
+    setEditKind(ws.kind === 'collab' ? 'collab' : 'personal');
     setEditName(ws.name);
     setEditRepo(ws.gitBinding?.owner && ws.gitBinding?.repo ? `${ws.gitBinding.owner}/${ws.gitBinding.repo}` : '');
     setEditBranch(ws.gitBinding?.branch || 'main');
     setEditRootPath(ws.gitBinding?.rootPath || '');
     setConfirmDeleteId(null);
+    setConfirmDisableEncryptId(null);
   };
 
   const saveEdit = (ws: WorkspaceMeta) => {
     const parsedRepo = editRepo.trim() ? parseOwnerRepo(editRepo) : null;
+    const cleanRoot = normalizeRootPath(editRootPath) || undefined;
     updateWorkspace(ws.id, {
       name: editName.trim() || ws.name,
+      kind: editKind,
       gitBinding: parsedRepo
         ? {
             owner: parsedRepo.owner,
             repo: parsedRepo.repo,
             branch: editBranch.trim() || 'main',
-            rootPath: normalizeRootPath(editRootPath) || undefined,
+            rootPath: cleanRoot,
           }
-        : undefined,
+        : cleanRoot
+          ? {
+              owner: '',
+              repo: '',
+              branch: editBranch.trim() || 'main',
+              rootPath: cleanRoot,
+            }
+          : undefined,
     });
     setEditingId(null);
+    refresh();
+  };
+
+  const handleDisableEncryption = (ws: WorkspaceMeta) => {
+    vaultSession.clearDek(ws.id);
+    updateWorkspace(ws.id, { encrypted: false, vaultMeta: undefined });
+    setConfirmDisableEncryptId(null);
     refresh();
   };
 
@@ -292,8 +318,9 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
             <div className="space-y-3">
               {workspaces.map((ws) => {
                 const isActive = ws.id === activeWorkspaceId;
-                const info = KIND_META[ws.kind];
-                const isVault = ws.kind === 'vault';
+                const displayKind: 'personal' | 'collab' = ws.kind === 'collab' ? 'collab' : 'personal';
+                const info = KIND_META[displayKind];
+                const isVault = isVaultWorkspace(ws);
                 const unlocked = isVault && vaultSession.isUnlocked(ws.id);
                 const isEditing = editingId === ws.id;
 
@@ -312,24 +339,38 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                   >
                     {isEditing ? (
                       <div className="space-y-2.5">
-                        <input
-                          type="text"
-                          value={editName}
-                          onChange={(e) => setEditName(e.target.value)}
-                          placeholder="工作区名称"
-                          className={`w-full px-2.5 py-1.5 rounded-md border text-xs outline-none ${
-                            isDark
-                              ? 'bg-[#141414] border-[#3c3c3c] text-white'
-                              : 'bg-white border-gray-300 text-gray-900'
-                          }`}
-                        />
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <input
+                            type="text"
+                            value={editName}
+                            onChange={(e) => setEditName(e.target.value)}
+                            placeholder="工作区名称"
+                            className={`sm:col-span-2 px-2.5 py-1.5 rounded-md border text-xs outline-none ${
+                              isDark
+                                ? 'bg-[#141414] border-[#3c3c3c] text-white'
+                                : 'bg-white border-gray-300 text-gray-900'
+                            }`}
+                          />
+                          <select
+                            value={editKind}
+                            onChange={(e) => setEditKind(e.target.value === 'collab' ? 'collab' : 'personal')}
+                            className={`px-2.5 py-1.5 rounded-md border text-xs outline-none ${
+                              isDark
+                                ? 'bg-[#141414] border-[#3c3c3c] text-white'
+                                : 'bg-white border-gray-300 text-gray-900'
+                            }`}
+                          >
+                            <option value="personal">个人知识库</option>
+                            <option value="collab">协作文档</option>
+                          </select>
+                        </div>
                         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                           <input
                             type="text"
                             value={editRepo}
                             onChange={(e) => setEditRepo(e.target.value)}
                             placeholder="仓库 owner/repo（可选）"
-                            className={`sm:col-span-2 px-2.5 py-1.5 rounded-md border text-xs outline-none ${
+                            className={`sm:col-span-2 px-2.5 py-1.5 rounded-md border text-xs font-mono outline-none ${
                               isDark
                                 ? 'bg-[#141414] border-[#3c3c3c] text-white'
                                 : 'bg-white border-gray-300 text-gray-900'
@@ -340,7 +381,7 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                             value={editBranch}
                             onChange={(e) => setEditBranch(e.target.value)}
                             placeholder="分支 main"
-                            className={`px-2.5 py-1.5 rounded-md border text-xs outline-none ${
+                            className={`px-2.5 py-1.5 rounded-md border text-xs font-mono outline-none ${
                               isDark
                                 ? 'bg-[#141414] border-[#3c3c3c] text-white'
                                 : 'bg-white border-gray-300 text-gray-900'
@@ -351,13 +392,89 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                           type="text"
                           value={editRootPath}
                           onChange={(e) => setEditRootPath(e.target.value)}
-                          placeholder={isVault ? '云端目录前缀（可选，如 vault-a）' : '协作子目录前缀（可选，如 docs）'}
-                          className={`w-full px-2.5 py-1.5 rounded-md border text-xs outline-none ${
+                          placeholder={isVault ? '绑定子目录前缀（可选，如 vault-a，留空用根目录）' : '绑定子目录前缀（可选，如 docs 或 notes/sub）'}
+                          className={`w-full px-2.5 py-1.5 rounded-md border text-xs font-mono outline-none ${
                             isDark
                               ? 'bg-[#141414] border-[#3c3c3c] text-white'
                               : 'bg-white border-gray-300 text-gray-900'
                           }`}
                         />
+
+                        {/* Independent Cloud E2EE Management */}
+                        <div
+                          className={`flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-[11px] ${
+                            isVault
+                              ? isDark
+                                ? 'bg-emerald-500/10 border-emerald-500/25'
+                                : 'bg-emerald-50 border-emerald-200'
+                              : isDark
+                                ? 'bg-[#1a1a1a] border-[#333]'
+                                : 'bg-gray-50 border-gray-200'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <ShieldCheck
+                              size={13}
+                              className={isVault ? 'text-emerald-400 shrink-0' : 'text-gray-400 shrink-0'}
+                            />
+                            <span className="truncate">
+                              {isVault ? '已启用云端端到端加密（E2EE）' : '未启用云端加密（Git 端明文）'}
+                            </span>
+                          </div>
+                          {isVault ? (
+                            confirmDisableEncryptId === ws.id ? (
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDisableEncryption(ws)}
+                                  className="px-2 py-0.5 rounded bg-red-600 hover:bg-red-500 text-white"
+                                >
+                                  确认关闭
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDisableEncryptId(null)}
+                                  className={`px-2 py-0.5 rounded ${
+                                    isDark ? 'bg-[#333] text-gray-300' : 'bg-gray-200 text-gray-700'
+                                  }`}
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onOpenVaultModal(
+                                      ws,
+                                      ws.vaultMeta ? (unlocked ? 'change' : 'unlock') : 'setup'
+                                    )
+                                  }
+                                  className="px-2 py-0.5 rounded bg-emerald-600/20 text-emerald-400 hover:bg-emerald-600/30"
+                                >
+                                  {ws.vaultMeta ? (unlocked ? '改口令' : '解锁') : '设口令'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDisableEncryptId(ws.id)}
+                                  className="px-2 py-0.5 rounded text-gray-400 hover:text-red-400 hover:bg-red-500/10"
+                                >
+                                  关闭
+                                </button>
+                              </div>
+                            )
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => onOpenVaultModal(ws, 'setup')}
+                              className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white shrink-0"
+                            >
+                              启用加密
+                            </button>
+                          )}
+                        </div>
+
                         <div className="flex justify-end gap-2 pt-1">
                           <button
                             type="button"
@@ -385,17 +502,21 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                             <span className="text-sm font-medium truncate">{ws.name}</span>
                             <span
                               className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
-                                ws.kind === 'vault'
-                                  ? 'bg-emerald-500/20 text-emerald-400'
-                                  : ws.kind === 'collab'
-                                    ? 'bg-amber-500/20 text-amber-400'
-                                    : isDark
-                                      ? 'bg-blue-500/20 text-blue-300'
-                                      : 'bg-blue-100 text-blue-700'
+                                displayKind === 'collab'
+                                  ? 'bg-amber-500/20 text-amber-400'
+                                  : isDark
+                                    ? 'bg-blue-500/20 text-blue-300'
+                                    : 'bg-blue-100 text-blue-700'
                               }`}
                             >
                               {info.badge}
                             </span>
+                            {isVault && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded font-medium bg-emerald-500/20 text-emerald-400 flex items-center gap-0.5">
+                                <ShieldCheck size={10} />
+                                <span>云端加密</span>
+                              </span>
+                            )}
                             {isActive && (
                               <span className="text-[10px] flex items-center gap-0.5 text-blue-400">
                                 <Check size={11} /> 当前
@@ -412,6 +533,8 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                                 {ws.gitBinding.owner}/{ws.gitBinding.repo}@{ws.gitBinding.branch || 'main'}
                                 {ws.gitBinding.rootPath ? `/${ws.gitBinding.rootPath}` : ''}
                               </span>
+                            ) : ws.gitBinding?.rootPath ? (
+                              <span className="font-mono">子目录：{ws.gitBinding.rootPath}</span>
                             ) : (
                               <span>未预设 Git 仓库</span>
                             )}
@@ -515,8 +638,8 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
             </div>
           ) : (
             <form onSubmit={handleCreate} className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                {(['personal', 'collab', 'vault'] as WorkspaceKind[]).map((kind) => {
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {(['personal', 'collab'] as const).map((kind) => {
                   const info = KIND_META[kind];
                   const selected = newKind === kind;
                   return (
@@ -526,11 +649,9 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                       onClick={() => setNewKind(kind)}
                       className={`text-left p-3 rounded-xl border transition-all ${
                         selected
-                          ? kind === 'vault'
-                            ? 'border-emerald-500 bg-emerald-500/10'
-                            : kind === 'collab'
-                              ? 'border-amber-500 bg-amber-500/10'
-                              : 'border-blue-500 bg-blue-500/10'
+                          ? kind === 'collab'
+                            ? 'border-amber-500 bg-amber-500/10'
+                            : 'border-blue-500 bg-blue-500/10'
                           : isDark
                             ? 'border-[#333] bg-[#252526] hover:border-[#444]'
                             : 'border-gray-200 bg-gray-50 hover:border-gray-300'
@@ -555,7 +676,13 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
                   placeholder={
-                    newKind === 'vault' ? '例如：私人加密日记' : newKind === 'collab' ? '例如：开源项目文档' : '例如：读书笔记'
+                    newKind === 'collab'
+                      ? newEncrypted
+                        ? '例如：内部协作加密文档'
+                        : '例如：开源项目文档'
+                      : newEncrypted
+                        ? '例如：私人加密日记'
+                        : '例如：读书笔记'
                   }
                   className={`w-full px-3 py-2 rounded-lg border text-sm outline-none ${
                     isDark
@@ -598,37 +725,56 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
 
               <div>
                 <label className="block text-xs font-medium mb-1">
-                  {newKind === 'vault' ? '云端对象子目录（可选）' : '子目录前缀（可选）'}
+                  绑定子目录前缀（可选）
                 </label>
                 <input
                   type="text"
                   value={newRootPath}
                   onChange={(e) => setNewRootPath(e.target.value)}
-                  placeholder={newKind === 'vault' ? '留空则存于仓库根目录 objects/' : '例如：docs 或 content/posts'}
+                  placeholder={newEncrypted ? '留空则存于仓库根目录 objects/，如 vault-a' : '例如：docs 或 content/posts（留空表示整个仓库）'}
                   className={`w-full px-3 py-2 rounded-lg border text-xs font-mono outline-none ${
                     isDark
                       ? 'bg-[#141414] border-[#3c3c3c] text-white focus:border-blue-500'
                       : 'bg-white border-gray-300 text-gray-900 focus:border-blue-500'
                   }`}
                 />
+                <p className={`text-[10.5px] mt-1 ${isDark ? 'text-gray-500' : 'text-gray-500'}`}>
+                  绑定后仅同步该仓库下的此子目录，创建工作区后也可在 Git 同步弹窗中直接浏览选择已有子目录。
+                </p>
               </div>
 
-              {newKind === 'vault' && (
-                <div
-                  className={`p-3.5 rounded-xl border space-y-2.5 ${
-                    isDark
-                      ? 'bg-emerald-500/5 border-emerald-500/30'
+              {/* Independent Cloud E2EE Toggle (applies equally to personal & collab) */}
+              <div
+                className={`p-3.5 rounded-xl border space-y-2.5 transition-colors ${
+                  newEncrypted
+                    ? isDark
+                      ? 'bg-emerald-500/8 border-emerald-500/35'
                       : 'bg-emerald-50/70 border-emerald-200'
-                  }`}
-                >
-                  <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-400">
-                    <ShieldCheck size={14} />
-                    <span>云端加密口令（PBKDF2 派生密钥）</span>
+                    : isDark
+                      ? 'bg-[#252526] border-[#333]'
+                      : 'bg-gray-50 border-gray-200'
+                }`}
+              >
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={newEncrypted}
+                    onChange={(e) => setNewEncrypted(e.target.checked)}
+                    className="mt-0.5 accent-emerald-500"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className={`flex items-center gap-1.5 text-xs font-medium ${newEncrypted ? 'text-emerald-400' : ''}`}>
+                      <ShieldCheck size={14} className={newEncrypted ? 'text-emerald-400' : 'text-gray-400'} />
+                      <span>启用云端端到端加密（E2EE）</span>
+                    </div>
+                    <p className={`text-[11px] leading-relaxed mt-0.5 ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
+                      独立选项，个人与协作工作区均可开启。仅保护上传到 Git 的内容、标题、目录和提交消息；本地保持明文以便极速检索。
+                    </p>
                   </div>
-                  <p className={`text-[11px] leading-relaxed ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
-                    仅保护上传到 Git 的内容、标题、目录和提交消息；本地保持明文以便极速检索。口令不落盘，遗忘后云端数据无法恢复。
-                  </p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                </label>
+
+                {newEncrypted && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
                     <input
                       type="password"
                       value={newPassphrase}
@@ -653,9 +799,12 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                           : 'bg-white border-gray-300 text-gray-900 focus:border-emerald-500'
                       }`}
                     />
+                    <p className={`sm:col-span-2 text-[10.5px] ${isDark ? 'text-amber-300/80' : 'text-amber-700'}`}>
+                      通过 PBKDF2-SHA256 派生密钥，口令不落盘，遗忘后云端密文无法恢复。
+                    </p>
                   </div>
-                </div>
-              )}
+                )}
+              </div>
 
               {createError && (
                 <div

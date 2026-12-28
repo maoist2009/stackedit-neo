@@ -38,6 +38,7 @@ import {
   GitHubUser,
   GitProviderType,
   GitSyncPreferences,
+  WorkspaceMeta,
 } from '../types';
 import {
   clearGitHubToken,
@@ -48,7 +49,7 @@ import {
   fetchGitHubFile,
   fetchGitHubRepo,
   fetchGitHubRepos,
-  fetchGitHubTree,
+  fetchGitHubTreeWithDirs,
   fetchGitHubUser,
   fetchOAuthUrl,
   getPendingCommitDocs,
@@ -62,6 +63,11 @@ import {
   saveGitProviderConfig,
   WorkspaceTreeCommitResult,
 } from '../services/githubSync';
+import {
+  isVaultWorkspace,
+  normalizeRootPath,
+  updateWorkspace,
+} from '../services/workspace';
 
 type CommitBannerState =
   | { phase: 'idle' }
@@ -118,6 +124,8 @@ interface GitHubSyncModalProps {
   pendingDeletesVersion?: number;
   conflictQueueCount?: number;
   onDiscardPendingDelete?: (opts: { docId?: string; tombstoneId?: string; path: string }) => void;
+  activeWorkspace?: WorkspaceMeta;
+  onWorkspaceBindingChanged?: () => void;
 }
 
 export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
@@ -142,6 +150,8 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   pendingDeletesVersion,
   conflictQueueCount = 0,
   onDiscardPendingDelete,
+  activeWorkspace,
+  onWorkspaceBindingChanged,
 }) => {
   const [connecting, setConnecting] = useState(false);
   const [patInput, setPatInput] = useState('');
@@ -153,6 +163,10 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   const [branches, setBranches] = useState<string[]>([]);
   const [selectedBranch, setSelectedBranch] = useState(() => syncPrefs.defaultBranch || 'main');
   const [files, setFiles] = useState<GitHubTreeFile[]>([]);
+  const [repoDirs, setRepoDirs] = useState<string[]>([]);
+  const [rootPathInput, setRootPathInput] = useState(() =>
+    normalizeRootPath(activeWorkspace?.gitBinding?.rootPath)
+  );
   const [fileSearch, setFileSearch] = useState('');
   const [showRemoteBrowser, setShowRemoteBrowser] = useState(false);
 
@@ -318,16 +332,25 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
       .catch(() => {});
   }, [isOpen, token, selectedRepoFull]);
 
+  const activeRootPath = normalizeRootPath(activeWorkspace?.gitBinding?.rootPath);
+  const workspaceEncrypted = activeWorkspace ? isVaultWorkspace(activeWorkspace) : false;
+
+  useEffect(() => {
+    setRootPathInput(activeRootPath);
+  }, [activeRootPath, activeWorkspace?.id, isOpen]);
+
   const applyTreeError = (err: unknown) => {
     const msg = err instanceof Error ? err.message : '获取仓库目录树失败';
     if (msg.startsWith('EMPTY_REPO:')) {
       setRepoIsEmpty(true);
       setTreeError(null);
       setFiles([]);
+      setRepoDirs([]);
     } else {
       setRepoIsEmpty(false);
       setTreeError(msg);
       setFiles([]);
+      setRepoDirs([]);
     }
   };
 
@@ -337,9 +360,10 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     if (!token || !rFull || !bName) return;
     const [owner, repo] = rFull.split('/');
     if (!owner || !repo) return;
-    fetchGitHubTree(token, owner, repo, bName)
-      .then((list) => {
+    fetchGitHubTreeWithDirs(token, owner, repo, bName)
+      .then(({ files: list, dirs }) => {
         setFiles(list);
+        setRepoDirs(dirs);
         setTreeError(null);
         setRepoIsEmpty(false);
       })
@@ -349,6 +373,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   useEffect(() => {
     if (!isOpen || !token || !selectedRepoFull || !selectedBranch) {
       setFiles([]);
+      setRepoDirs([]);
       setTreeError(null);
       setRepoIsEmpty(false);
       return;
@@ -359,10 +384,11 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     setLoadingTree(true);
     setTreeError(null);
     setRepoIsEmpty(false);
-    fetchGitHubTree(token, owner, repo, selectedBranch)
-      .then((list) => {
+    fetchGitHubTreeWithDirs(token, owner, repo, selectedBranch)
+      .then(({ files: list, dirs }) => {
         if (cancelled) return;
         setFiles(list);
+        setRepoDirs(dirs);
         setTreeError(null);
         setRepoIsEmpty(false);
       })
@@ -383,9 +409,9 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     if (currentDoc.githubSync) {
       setTargetPath(currentDoc.githubSync.path);
     } else {
-      setTargetPath(deriveDocTreePath(currentDoc, folders));
+      setTargetPath(deriveDocTreePath(currentDoc, folders, activeRootPath));
     }
-  }, [currentDoc?.id, currentDoc?.folderId, currentDoc?.title, currentDoc?.githubSync?.path, folders]);
+  }, [currentDoc?.id, currentDoc?.folderId, currentDoc?.title, currentDoc?.githubSync?.path, folders, activeRootPath]);
 
   const applyCommitSummaryToBanner = (
     scopeLabel: string,
@@ -458,11 +484,18 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     return allPending[0] || null;
   }, [connected, currentDoc, folders, syncPrefs, providerConfig.apiBase, selectedRepoFull, selectedBranch]);
 
+  const scopedFiles = useMemo(() => {
+    if (!activeRootPath) return files;
+    const prefixLower = `${activeRootPath.toLowerCase()}/`;
+    return files.filter((f) => f.path.replace(/^\/+/, '').toLowerCase().startsWith(prefixLower));
+  }, [files, activeRootPath]);
+
   const initialSyncStats = useMemo(() => {
     if (!selectedRepoFull || !selectedBranch) {
       return { linkedCount: 0, unpulledCount: 0, remoteDeletedCount: 0, unboundLocalCount: 0 };
     }
     const targetLower = selectedRepoFull.toLowerCase();
+    const prefixLower = activeRootPath ? `${activeRootPath.toLowerCase()}/` : '';
     const activeDocs = docs.filter((d) => !d.trashed);
     const linkedPaths = new Set<string>();
     let linkedCount = 0;
@@ -477,12 +510,14 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
         `${d.githubSync.owner}/${d.githubSync.repo}`.toLowerCase() === targetLower &&
         d.githubSync.branch === selectedBranch
       ) {
+        const cleanLower = d.githubSync.path.replace(/^\/+/, '').toLowerCase();
+        if (prefixLower && !cleanLower.startsWith(prefixLower)) continue;
         linkedCount++;
-        linkedPaths.add(d.githubSync.path.replace(/^\/+/, '').toLowerCase());
+        linkedPaths.add(cleanLower);
       }
     }
-    const remotePathSet = new Set(files.map((f) => f.path.replace(/^\/+/, '').toLowerCase()));
-    const unpulledCount = files.filter(
+    const remotePathSet = new Set(scopedFiles.map((f) => f.path.replace(/^\/+/, '').toLowerCase()));
+    const unpulledCount = scopedFiles.filter(
       (f) => !linkedPaths.has(f.path.replace(/^\/+/, '').toLowerCase())
     ).length;
     let remoteDeletedCount = 0;
@@ -492,7 +527,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
       }
     }
     return { linkedCount, unpulledCount, remoteDeletedCount, unboundLocalCount };
-  }, [docs, files, loadingTree, treeError, selectedRepoFull, selectedBranch, providerConfig.apiBase]);
+  }, [docs, scopedFiles, activeRootPath, loadingTree, treeError, selectedRepoFull, selectedBranch, providerConfig.apiBase]);
 
   if (!isOpen) return null;
 
@@ -603,6 +638,30 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     onUpdateSyncPrefs({
       defaultRepoFull: selectedRepoFull || syncPrefs.defaultRepoFull,
       defaultBranch: branch,
+    });
+  };
+
+  const handleApplyRootPath = (rawPath: string) => {
+    if (!activeWorkspace) return;
+    const clean = normalizeRootPath(rawPath);
+    setRootPathInput(clean);
+    const repoTarget = selectedRepoFull || syncPrefs.defaultRepoFull;
+    const [owner, repo] = repoTarget ? repoTarget.split('/') : ['', ''];
+    const branch = selectedBranch || syncPrefs.defaultBranch || 'main';
+    updateWorkspace(activeWorkspace.id, {
+      gitBinding:
+        owner && repo
+          ? { owner, repo, branch, rootPath: clean || undefined }
+          : clean
+            ? { owner: '', repo: '', branch, rootPath: clean }
+            : undefined,
+    });
+    onWorkspaceBindingChanged?.();
+    setBanner({
+      phase: 'success',
+      headline: clean
+        ? `已将当前工作区绑定至子目录：/${clean}`
+        : '已切换为绑定整个仓库根目录',
     });
   };
 
@@ -793,7 +852,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
         contentOverride: localDirty ? currentDoc.content : undefined,
         message: singleDocMsg.trim() || `Move ${oldPath} -> ${cleanNew}`,
       });
-      const expectedTree = deriveDocTreePath(currentDoc, folders);
+      const expectedTree = deriveDocTreePath(currentDoc, folders, activeRootPath);
       onLinkAndUpdateDoc(currentDoc.id, {
         githubSync: {
           owner,
@@ -949,7 +1008,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     ? (void pendingDeletesVersion, getPendingCommitDocs(docs, folders, syncPrefs, providerConfig.apiBase))
     : [];
   const linkedDocsCount = docs.filter((d) => !d.trashed && d.githubSync).length;
-  const filteredFiles = files.filter((f) =>
+  const filteredFiles = scopedFiles.filter((f) =>
     f.path.toLowerCase().includes(fileSearch.trim().toLowerCase())
   );
 
@@ -982,7 +1041,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   const expectedSingleDocPath = currentDoc
     ? singleDocPending?.path ||
       currentDoc.githubSync?.path ||
-      deriveDocTreePath(currentDoc, folders)
+      deriveDocTreePath(currentDoc, folders, activeRootPath)
     : '';
 
   return (
@@ -1337,6 +1396,69 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                   </div>
                 </div>
 
+                {/* Specific Subdirectory Binding (rootPath) */}
+                {activeWorkspace && (
+                  <div className="pt-2 border-t border-slate-800/80 theme-light:border-slate-200 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                        <FolderTree className="w-3.5 h-3.5 text-sky-400" />
+                        <span>绑定子目录（可选，留空表示整个仓库根目录）</span>
+                      </label>
+                      {activeRootPath && (
+                        <button
+                          type="button"
+                          onClick={() => handleApplyRootPath('')}
+                          className="text-[10.5px] text-slate-400 hover:text-rose-400 transition-colors"
+                        >
+                          清除子目录
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                      <select
+                        value={repoDirs.includes(activeRootPath) ? activeRootPath : ''}
+                        onChange={(e) => handleApplyRootPath(e.target.value)}
+                        disabled={!selectedRepoFull || loadingTree}
+                        className="sm:col-span-5 bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500 disabled:opacity-50"
+                      >
+                        <option value="">(仓库根目录 /)</option>
+                        {repoDirs.map((dir) => (
+                          <option key={dir} value={dir}>
+                            /{dir}
+                          </option>
+                        ))}
+                      </select>
+                      <div className="sm:col-span-7 flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={rootPathInput}
+                          onChange={(e) => setRootPathInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleApplyRootPath(rootPathInput);
+                            }
+                          }}
+                          placeholder={
+                            workspaceEncrypted
+                              ? '自定义加密子目录，如 vault-a'
+                              : '自定义子目录，如 docs 或 notes/team'
+                          }
+                          className="flex-1 min-w-0 bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleApplyRootPath(rootPathInput)}
+                          disabled={normalizeRootPath(rootPathInput) === activeRootPath}
+                          className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-600 text-white text-xs font-medium shrink-0 disabled:opacity-40 disabled:pointer-events-none"
+                        >
+                          应用
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {showCreatePrivateRepo && (
                   <form
                     onSubmit={handleCreatePrivateRepoSubmit}
@@ -1552,11 +1674,19 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                   <div className="flex items-center gap-2 text-xs font-semibold text-slate-100 theme-light:text-slate-900">
                     <FolderTree className="w-4 h-4 text-sky-400" />
                     <span>整棵工作区树 Commit（全局同步）</span>
+                    {workspaceEncrypted && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                        <ShieldCheck className="w-3 h-3" />
+                        <span>云端加密</span>
+                      </span>
+                    )}
                   </div>
                   <div className="text-[11px] font-mono text-slate-400">
                     <span className="text-sky-400">{syncPrefs.defaultRepoFull || '未选仓库'}</span>
                     {syncPrefs.defaultRepoFull && (
-                      <span className="text-slate-500"> ({syncPrefs.defaultBranch || 'main'})</span>
+                      <span className="text-slate-500">
+                        {' '}({syncPrefs.defaultBranch || 'main'}){activeRootPath ? ` / ${activeRootPath}` : ''}
+                      </span>
                     )}
                   </div>
                 </div>

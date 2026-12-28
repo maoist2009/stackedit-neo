@@ -119,11 +119,15 @@ const ASCII_WORD_RE = /[0-9A-Za-z_]/;
 export function isWordBoundary(text: string, start: number, end: number): boolean {
   const before = start > 0 ? text[start - 1] : '';
   const after = end < text.length ? text[end] : '';
+  if (start === end) {
+    // Zero-width match (e.g., ^, $, (?=...), (?<=...)) is a word boundary iff not strictly inside an ASCII word
+    return !(before && after && ASCII_WORD_RE.test(before) && ASCII_WORD_RE.test(after));
+  }
   // If match edge is ASCII word char, adjacent char must NOT be ASCII word char
-  if (start < end && ASCII_WORD_RE.test(text[start]) && before && ASCII_WORD_RE.test(before)) {
+  if (ASCII_WORD_RE.test(text[start]) && before && ASCII_WORD_RE.test(before)) {
     return false;
   }
-  if (start < end && ASCII_WORD_RE.test(text[end - 1]) && after && ASCII_WORD_RE.test(after)) {
+  if (ASCII_WORD_RE.test(text[end - 1]) && after && ASCII_WORD_RE.test(after)) {
     return false;
   }
   return true;
@@ -190,14 +194,23 @@ function expandRegexReplacement(
   matched: string,
   captures: Array<string | undefined>,
   offset: number,
-  fullStr: string
+  fullStr: string,
+  groups?: Record<string, string | undefined>
 ): string {
-  // Standard JS replacement semantics: $$, $&, $`, $', $1..$99 (with $10 -> $1 + "0" fallback)
-  return template.replace(/\$([&`'$]|\d{1,2})/g, (tok, group: string) => {
+  // Standard JS replacement semantics: $$, $&, $`, $', $<name>, $1..$99 (with $10 -> $1 + "0" fallback)
+  return template.replace(/\$([&`'$]|<[^>]+>|\d{1,2})/g, (tok, group: string) => {
     if (group === '$') return '$';
     if (group === '&') return matched;
     if (group === '`') return fullStr.slice(0, offset);
     if (group === "'") return fullStr.slice(offset + matched.length);
+    if (group.startsWith('<') && group.endsWith('>')) {
+      if (!groups) return tok;
+      const name = group.slice(1, -1);
+      if (Object.prototype.hasOwnProperty.call(groups, name)) {
+        return groups[name] === undefined ? '' : String(groups[name]);
+      }
+      return '';
+    }
     const idx = Number(group);
     if (idx >= 1 && idx <= captures.length) {
       return captures[idx - 1] === undefined ? '' : String(captures[idx - 1]);
@@ -597,7 +610,7 @@ export function replaceSingleMatch(
         m.index + m[0].length === match.end &&
         (!options.wholeWord || isWordBoundary(text, match.start, match.end))
       ) {
-        insertion = expandRegexReplacement(template, m[0], m.slice(1), m.index, text);
+        insertion = expandRegexReplacement(template, m[0], m.slice(1), m.index, text, m.groups);
       } else {
         return { nextText: text, replaced: false };
       }
@@ -633,14 +646,18 @@ export function replaceAllMatches(
     let count = 0;
     const nextText = text.replace(regex, (...args) => {
       const matched = args[0] as string;
-      const offset = args[args.length - 2] as number;
-      const fullStr = args[args.length - 1] as string;
+      const lastArg = args[args.length - 1];
+      const hasGroups = args.length >= 4 && typeof lastArg === 'object' && lastArg !== null;
+      const groups = hasGroups ? (lastArg as Record<string, string | undefined>) : undefined;
+      const metaStart = hasGroups ? args.length - 3 : args.length - 2;
+      const offset = args[metaStart] as number;
+      const fullStr = args[metaStart + 1] as string;
       if (options.wholeWord && !isWordBoundary(fullStr, offset, offset + matched.length)) {
         return matched;
       }
       count++;
-      const captures = args.slice(1, args.length - 2) as Array<string | undefined>;
-      return expandRegexReplacement(template, matched, captures, offset, fullStr);
+      const captures = args.slice(1, metaStart) as Array<string | undefined>;
+      return expandRegexReplacement(template, matched, captures, offset, fullStr, groups);
     });
     return { nextText, count };
   }

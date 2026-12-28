@@ -598,15 +598,16 @@ export const VditorEditor = React.memo(
           }
           return scope;
         };
-        const hasBreakBetween = (a: Node, b: Node): boolean => {
+        const countBreaksBetween = (a: Node, b: Node): number => {
+          if (a.nextSibling === b) return 0;
           const range = document.createRange();
           try {
             range.setStartAfter(a);
             range.setEndBefore(b);
             const frag = range.cloneContents();
-            return Boolean(frag.querySelector('br'));
+            return frag.querySelectorAll('br').length;
           } catch {
-            return false;
+            return 0;
           }
         };
 
@@ -663,8 +664,9 @@ export const VditorEditor = React.memo(
           if (block !== curBlock) {
             flushSegment();
             curBlock = block;
-          } else if (prevNode && hasBreakBetween(prevNode, textNode)) {
-            curText += '\n';
+          } else if (prevNode) {
+            const brCount = countBreaksBetween(prevNode, textNode);
+            if (brCount > 0) curText += '\n'.repeat(brCount);
           }
           const start = curText.length;
           curText += val;

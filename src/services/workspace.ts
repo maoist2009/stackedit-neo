@@ -18,6 +18,17 @@ function createDefaultWorkspace(): WorkspaceMeta {
   };
 }
 
+function normalizeWorkspaceMeta(raw: WorkspaceMeta): WorkspaceMeta {
+  if (raw.kind === 'vault') {
+    return {
+      ...raw,
+      kind: 'personal',
+      encrypted: true,
+    };
+  }
+  return raw;
+}
+
 function readRawWorkspaces(): WorkspaceMeta[] {
   try {
     const raw = localStorage.getItem(WORKSPACES_KEY);
@@ -26,8 +37,9 @@ function readRawWorkspaces(): WorkspaceMeta[] {
     if (!Array.isArray(parsed) || parsed.length === 0) {
       return [createDefaultWorkspace()];
     }
-    const hasDefault = parsed.some((w) => w && w.id === DEFAULT_WORKSPACE_ID);
-    return hasDefault ? parsed : [createDefaultWorkspace(), ...parsed];
+    const normalized = parsed.filter(Boolean).map(normalizeWorkspaceMeta);
+    const hasDefault = normalized.some((w) => w && w.id === DEFAULT_WORKSPACE_ID);
+    return hasDefault ? normalized : [createDefaultWorkspace(), ...normalized];
   } catch {
     return [createDefaultWorkspace()];
   }
@@ -72,7 +84,8 @@ export function getActiveWorkspace(): WorkspaceMeta {
 }
 
 export function isVaultWorkspace(ws?: WorkspaceMeta): boolean {
-  return (ws ?? getActiveWorkspace()).kind === 'vault';
+  const target = ws ?? getActiveWorkspace();
+  return Boolean(target.encrypted || target.kind === 'vault');
 }
 
 export function isCollabWorkspace(ws?: WorkspaceMeta): boolean {
@@ -117,6 +130,7 @@ export function normalizeRootPath(raw?: string): string {
 export function createWorkspace(input: {
   name: string;
   kind: WorkspaceKind;
+  encrypted?: boolean;
   gitBinding?: WorkspaceGitBinding;
   vaultMeta?: VaultMetaEnvelope;
 }): WorkspaceMeta {
@@ -129,14 +143,26 @@ export function createWorkspace(input: {
         rootPath: normalizeRootPath(input.gitBinding.rootPath) || undefined,
       }
     : undefined;
+  const isLegacyVault = input.kind === 'vault';
+  const resolvedKind: WorkspaceKind = isLegacyVault ? 'personal' : input.kind;
+  const resolvedEncrypted = Boolean(input.encrypted ?? isLegacyVault);
   const meta: WorkspaceMeta = {
     id,
-    name: input.name.trim() || (input.kind === 'vault' ? '加密空间' : input.kind === 'collab' ? '协作文档' : '新知识库'),
-    kind: input.kind,
+    name:
+      input.name.trim() ||
+      (resolvedKind === 'collab'
+        ? resolvedEncrypted
+          ? '加密协作文档'
+          : '协作文档'
+        : resolvedEncrypted
+          ? '加密知识库'
+          : '新知识库'),
+    kind: resolvedKind,
+    encrypted: resolvedEncrypted || undefined,
     createdAt: now,
     updatedAt: now,
     gitBinding: cleanedBinding,
-    vaultMeta: input.vaultMeta,
+    vaultMeta: resolvedEncrypted ? input.vaultMeta : undefined,
   };
   writeRawWorkspaces([...list, meta]);
   return meta;

@@ -531,12 +531,12 @@ export async function fetchGitHubBranches(
   return (data as Array<{ name: string }>).map((b) => b.name);
 }
 
-export async function fetchGitHubTree(
+export async function fetchGitHubTreeWithDirs(
   token: string,
   owner: string,
   repo: string,
   branch: string
-): Promise<GitHubTreeFile[]> {
+): Promise<{ files: GitHubTreeFile[]; dirs: string[] }> {
   const resp = await githubApiFetch(
     token,
     `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1&t=${Date.now()}`
@@ -555,13 +555,41 @@ export async function fetchGitHubTree(
   if (data.truncated) {
     throw new Error('仓库文件树过大且已被 API 截断，为防止同步遗漏或误判，已中止目录树拉取');
   }
-  return (data.tree || [])
-    .filter((item) => item.type === 'blob' && /\.(md|markdown|txt)$/i.test(item.path))
-    .map((item) => ({
-      path: item.path,
-      sha: item.sha,
-      size: item.size ?? 0,
-    }));
+  const dirSet = new Set<string>();
+  const files: GitHubTreeFile[] = [];
+  for (const item of data.tree || []) {
+    const cleanPath = normalizeRepoFilePath(item.path);
+    if (!cleanPath) continue;
+    if (item.type === 'tree') {
+      dirSet.add(cleanPath);
+      continue;
+    }
+    if (item.type === 'blob') {
+      const parts = cleanPath.split('/');
+      for (let i = 1; i < parts.length; i++) {
+        dirSet.add(parts.slice(0, i).join('/'));
+      }
+      if (/\.(md|markdown|txt)$/i.test(cleanPath)) {
+        files.push({
+          path: cleanPath,
+          sha: item.sha,
+          size: item.size ?? 0,
+        });
+      }
+    }
+  }
+  const dirs = Array.from(dirSet).sort((a, b) => a.localeCompare(b));
+  return { files, dirs };
+}
+
+export async function fetchGitHubTree(
+  token: string,
+  owner: string,
+  repo: string,
+  branch: string
+): Promise<GitHubTreeFile[]> {
+  const res = await fetchGitHubTreeWithDirs(token, owner, repo, branch);
+  return res.files;
 }
 
 export async function fetchGitVaultTree(
@@ -3392,6 +3420,7 @@ export async function pullVaultWorkspaceFromGitHub(params: {
 
   const boundByPath = new Map<string, DocItem>();
   const matchedLocalDocIds = new Set<string>();
+  const wsRootLowerPrefix = rootPath ? `${rootPath.toLowerCase()}/` : '';
   for (const d of params.docs) {
     if (d.trashed || !d.githubSync) continue;
     if (d.githubSync.apiBase && d.githubSync.apiBase !== cfg.apiBase) continue;
@@ -3400,7 +3429,9 @@ export async function pullVaultWorkspaceFromGitHub(params: {
       d.githubSync.repo.toLowerCase() === params.repo.toLowerCase() &&
       d.githubSync.branch === params.branch
     ) {
-      boundByPath.set(normalizeRepoFilePath(d.githubSync.path).toLowerCase(), d);
+      const normalizedPath = normalizeRepoFilePath(d.githubSync.path).toLowerCase();
+      if (wsRootLowerPrefix && !normalizedPath.startsWith(wsRootLowerPrefix)) continue;
+      boundByPath.set(normalizedPath, d);
     }
   }
 
@@ -3565,6 +3596,7 @@ export async function pullWorkspaceTreeFromGitHub(params: {
 
   const boundByPath = new Map<string, DocItem>();
   const matchedLocalDocIds = new Set<string>();
+  const wsRootLowerPrefix = wsRootPath ? `${wsRootPath.toLowerCase()}/` : '';
   for (const d of params.docs) {
     if (d.trashed || !d.githubSync) continue;
     if (d.githubSync.apiBase && d.githubSync.apiBase !== cfg.apiBase) continue;
@@ -3573,7 +3605,10 @@ export async function pullWorkspaceTreeFromGitHub(params: {
       d.githubSync.repo.toLowerCase() === params.repo.toLowerCase() &&
       d.githubSync.branch === params.branch
     ) {
-      boundByPath.set(normalizeRepoFilePath(d.githubSync.path).toLowerCase(), d);
+      const normalizedPath = normalizeRepoFilePath(d.githubSync.path).toLowerCase();
+      // Ignore linked docs outside the bound subdirectory so they are never falsely marked deleted
+      if (wsRootLowerPrefix && !normalizedPath.startsWith(wsRootLowerPrefix)) continue;
+      boundByPath.set(normalizedPath, d);
     }
   }
 

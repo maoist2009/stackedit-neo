@@ -182,7 +182,8 @@ export interface VaultMetaEnvelope {
 export interface WorkspaceMeta {
   id: string;
   name: string;
-  kind: WorkspaceKind;
+  kind: WorkspaceKind; // canonical UI kinds: 'personal' | 'collab'; legacy 'vault' auto-normalized on read
+  encrypted?: boolean; // independent cloud-boundary E2EE toggle (orthogonal to personal/collab)
   createdAt: number;
   updatedAt: number;
   gitBinding?: WorkspaceGitBinding;

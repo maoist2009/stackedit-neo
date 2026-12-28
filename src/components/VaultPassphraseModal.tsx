@@ -95,7 +95,7 @@ export const VaultPassphraseModal: React.FC<VaultPassphraseModalProps> = ({
         }
         setStatusText('正在派生密钥（PBKDF2-SHA256）...');
         const { meta, dek } = await createVaultMeta(passphrase);
-        updateWorkspace(workspace.id, { vaultMeta: meta });
+        updateWorkspace(workspace.id, { encrypted: true, vaultMeta: meta });
         vaultSession.setDek(workspace.id, dek);
 
         // Upload vault-meta.json immediately if repository binding & token exist

@@ -351,7 +351,7 @@ export function runQuickSearch(
 
   if (useRegex) {
     try {
-      const re = new RegExp(q, 'g');
+      const re = new RegExp(q, 'gm');
       let m: RegExpExecArray | null;
       while ((m = re.exec(article)) !== null) {
         const { col, lineText } = lineTextAt(article, m.index);
@@ -362,7 +362,10 @@ export function runQuickSearch(
           len: m[0].length,
           lineText,
         });
-        if (m[0].length === 0) re.lastIndex++;
+        if (m[0].length === 0) {
+          re.lastIndex++;
+          if (re.lastIndex > article.length) break;
+        }
         if (hits.length >= MAX_HITS) {
           truncated = true;
           break;
