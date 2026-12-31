@@ -6,13 +6,15 @@ import {
   KeyRound,
   Lock,
   Plus,
+  Share2,
   ShieldCheck,
   Trash2,
   Unlock,
   X,
   Edit2,
+  Users,
 } from 'lucide-react';
-import { AppTheme, WorkspaceKind, WorkspaceMeta } from '../types';
+import { AppTheme, WorkspaceMeta } from '../types';
 import {
   createWorkspace,
   DEFAULT_WORKSPACE_ID,
@@ -33,6 +35,7 @@ interface WorkspaceModalProps {
   onSwitchWorkspace: (workspaceId: string) => void;
   onWorkspacesChanged: () => void;
   onOpenVaultModal: (workspace: WorkspaceMeta, mode: 'setup' | 'unlock' | 'change') => void;
+  onShareWorkspace?: (workspace: WorkspaceMeta) => void;
 }
 
 const KIND_META: Record<
@@ -41,15 +44,15 @@ const KIND_META: Record<
 > = {
   personal: {
     label: '个人知识库',
-    desc: '独立数据库与索引，自由本地写作或关联 Git 仓库备份。',
+    desc: '适合个人多端写作与归档；与协作模式共用同一套 Git 同步，可独立开启云端加密。',
     badge: '个人',
     icon: <BookOpen size={16} className="text-blue-400" />,
   },
   collab: {
     label: '协作文档',
-    desc: '面向 Git 团队项目，支持绑定独立仓库与特定子目录前缀。',
+    desc: '面向团队共享仓库或子目录，显示协作者提交动态与冲突裁决；同样可独立开启云端加密。',
     badge: '协作',
-    icon: <FolderGit2 size={16} className="text-amber-400" />,
+    icon: <Users size={16} className="text-amber-400" />,
   },
 };
 
@@ -69,6 +72,7 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
   onSwitchWorkspace,
   onWorkspacesChanged,
   onOpenVaultModal,
+  onShareWorkspace,
 }) => {
   const isDark = theme === 'dark';
   const [tab, setTab] = useState<'list' | 'create'>(initialTab);
@@ -570,6 +574,18 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                               ) : (
                                 <Lock size={14} className="text-amber-400" />
                               )}
+                            </button>
+                          )}
+                          {onShareWorkspace && ws.gitBinding?.owner && ws.gitBinding?.repo && (
+                            <button
+                              type="button"
+                              onClick={() => onShareWorkspace(ws)}
+                              title={ws.kind === 'collab' ? '分享工作区邀请链接' : '分享工作区链接'}
+                              className={`p-1.5 rounded-md transition-colors ${
+                                isDark ? 'hover:bg-[#37373d] text-emerald-400' : 'hover:bg-gray-200 text-emerald-600'
+                              }`}
+                            >
+                              <Share2 size={14} />
                             </button>
                           )}
                           <button

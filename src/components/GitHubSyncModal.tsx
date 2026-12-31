@@ -28,6 +28,10 @@ import {
   ChevronUp,
   FileText,
   SlidersHorizontal,
+  Users,
+  BookOpen,
+  History,
+  Unlock,
 } from 'lucide-react';
 import {
   DocItem,
@@ -38,8 +42,10 @@ import {
   GitHubUser,
   GitProviderType,
   GitSyncPreferences,
+  SyncProgressState,
   WorkspaceMeta,
 } from '../types';
+import { SyncProgressBar } from './SyncProgressBar';
 import {
   clearGitHubToken,
   copyGitHubFileAtomic,
@@ -51,10 +57,12 @@ import {
   fetchGitHubRepos,
   fetchGitHubTreeWithDirs,
   fetchGitHubUser,
+  fetchGitRepoCommits,
   fetchOAuthUrl,
   getPendingCommitDocs,
   getSavedGitHubAuthMode,
   getSavedGitProviderConfig,
+  GitFileCommitItem,
   GitProviderConfig,
   isTrustedOAuthOrigin,
   moveOrRenameGitHubFileAtomic,
@@ -88,7 +96,10 @@ interface GitHubSyncModalProps {
   configured: boolean;
   syncPrefs: GitSyncPreferences;
   onUpdateSyncPrefs: (partial: Partial<GitSyncPreferences>) => void;
-  onCommitWorkspaceTree: (message?: string) => Promise<WorkspaceTreeCommitResult>;
+  onCommitWorkspaceTree: (
+    message?: string,
+    onProgress?: (info: SyncProgressState) => void
+  ) => Promise<WorkspaceTreeCommitResult>;
   onCommitSingleDoc: (
     docId: string,
     options?: { message?: string; repoFull?: string; branch?: string; customPath?: string }
@@ -97,13 +108,15 @@ interface GitHubSyncModalProps {
     owner: string,
     repo: string,
     branch: string,
-    strategy?: 'merge' | 'overwrite_local'
+    strategy?: 'merge' | 'overwrite_local',
+    onProgress?: (info: SyncProgressState) => void
   ) => Promise<{
     updated: number;
     imported: number;
     deleted?: number;
     conflicts: number;
     upToDate: number;
+    failed?: number;
   }>;
   onTokenChanged: (newToken: string | null) => Promise<void>;
   onLinkAndUpdateDoc: (docId: string, updates: Partial<DocItem>) => void;
@@ -119,13 +132,31 @@ interface GitHubSyncModalProps {
     provider?: GitProviderType;
     apiBase?: string;
   }) => void;
-  onSyncDocNow: (doc: DocItem) => Promise<'synced' | 'conflict'>;
+  onSyncDocNow: (doc: DocItem) => Promise<'synced' | 'conflict' | 'remote_deleted'>;
   onSyncAllLinked: () => Promise<{ synced: number; conflicts: number; errors: string[] }>;
   pendingDeletesVersion?: number;
   conflictQueueCount?: number;
   onDiscardPendingDelete?: (opts: { docId?: string; tombstoneId?: string; path: string }) => void;
   activeWorkspace?: WorkspaceMeta;
   onWorkspaceBindingChanged?: () => void;
+  vaultUnlocked?: boolean;
+  onOpenVaultUnlock?: () => void;
+}
+
+function formatCommitRelativeTime(iso: string): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return '刚刚';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr} 小时前`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 30) return `${diffDay} 天前`;
+  const d = new Date(ts);
+  return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
 export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
@@ -152,6 +183,8 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   onDiscardPendingDelete,
   activeWorkspace,
   onWorkspaceBindingChanged,
+  vaultUnlocked = false,
+  onOpenVaultUnlock,
 }) => {
   const [connecting, setConnecting] = useState(false);
   const [patInput, setPatInput] = useState('');
@@ -163,7 +196,11 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   const [branches, setBranches] = useState<string[]>([]);
   const [selectedBranch, setSelectedBranch] = useState(() => syncPrefs.defaultBranch || 'main');
   const [files, setFiles] = useState<GitHubTreeFile[]>([]);
+  const [vaultFiles, setVaultFiles] = useState<GitHubTreeFile[]>([]);
   const [repoDirs, setRepoDirs] = useState<string[]>([]);
+  const [recentCommits, setRecentCommits] = useState<GitFileCommitItem[]>([]);
+  const [loadingCommits, setLoadingCommits] = useState(false);
+  const [showRecentCommits, setShowRecentCommits] = useState(true);
   const [rootPathInput, setRootPathInput] = useState(() =>
     normalizeRootPath(activeWorkspace?.gitBinding?.rootPath)
   );
@@ -182,6 +219,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   const [treeError, setTreeError] = useState<string | null>(null);
   const [repoIsEmpty, setRepoIsEmpty] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
+  const [syncProgress, setSyncProgress] = useState<SyncProgressState | null>(null);
   const [copiedCallback, setCopiedCallback] = useState(false);
 
   const [providerConfig, setProviderConfig] = useState<GitProviderConfig>(() =>
@@ -278,35 +316,20 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     fetchGitHubRepos(token)
       .then((list) => {
         setRepos(list);
-        if (syncPrefs.defaultRepoFull) {
-          setSelectedRepoFull(syncPrefs.defaultRepoFull);
-          setSelectedBranch(syncPrefs.defaultBranch || 'main');
-        } else if (currentDoc?.githubSync) {
-          const linkedFull = `${currentDoc.githubSync.owner}/${currentDoc.githubSync.repo}`;
-          setSelectedRepoFull(linkedFull);
-          setSelectedBranch(currentDoc.githubSync.branch);
-          onUpdateSyncPrefs({
-            defaultRepoFull: linkedFull,
-            defaultBranch: currentDoc.githubSync.branch,
-          });
-        } else if (list.length === 1) {
-          const defaultBranch = list[0].default_branch || 'main';
-          setSelectedRepoFull(list[0].full_name);
-          setSelectedBranch(defaultBranch);
-          onUpdateSyncPrefs({
-            defaultRepoFull: list[0].full_name,
-            defaultBranch,
-          });
-        } else {
-          // Do not blindly auto-bind list[0] when user has multiple repos (could be an unrelated code repo)
-          setSelectedRepoFull('');
-        }
+        // Workspace gitBinding / explicit syncPrefs is the single source of truth; never silently mutate binding on open
+        const boundRepo =
+          activeWorkspace?.gitBinding?.owner && activeWorkspace?.gitBinding?.repo
+            ? `${activeWorkspace.gitBinding.owner}/${activeWorkspace.gitBinding.repo}`
+            : syncPrefs.defaultRepoFull || '';
+        const boundBranch = activeWorkspace?.gitBinding?.branch || syncPrefs.defaultBranch || 'main';
+        setSelectedRepoFull(boundRepo);
+        setSelectedBranch(boundBranch);
       })
       .catch((err) =>
         setBanner({ phase: 'error', headline: err instanceof Error ? err.message : '加载仓库失败' })
       )
       .finally(() => setLoadingRepos(false));
-  }, [isOpen, token]);
+  }, [isOpen, token, activeWorkspace?.id]);
 
   useEffect(() => {
     if (!isOpen || !token || !selectedRepoFull) {
@@ -323,10 +346,8 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
             selectedRepoObj?.default_branch && list.includes(selectedRepoObj.default_branch)
               ? selectedRepoObj.default_branch
               : list[0];
+          // Update local UI selector only; do not silently rewrite workspace.gitBinding on open
           setSelectedBranch(preferred);
-          if (syncPrefs.defaultRepoFull === selectedRepoFull) {
-            onUpdateSyncPrefs({ defaultBranch: preferred });
-          }
         }
       })
       .catch(() => {});
@@ -345,13 +366,38 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
       setRepoIsEmpty(true);
       setTreeError(null);
       setFiles([]);
+      setVaultFiles([]);
       setRepoDirs([]);
     } else {
       setRepoIsEmpty(false);
       setTreeError(msg);
       setFiles([]);
+      setVaultFiles([]);
       setRepoDirs([]);
     }
+  };
+
+  const refreshRecentCommitsBestEffort = (repoFull?: string, branchName?: string) => {
+    const rFull = repoFull || selectedRepoFull;
+    const bName = branchName || selectedBranch;
+    if (!token || !rFull || !bName) {
+      setRecentCommits([]);
+      return;
+    }
+    const [owner, repo] = rFull.split('/');
+    if (!owner || !repo) return;
+    setLoadingCommits(true);
+    fetchGitRepoCommits({
+      token,
+      owner,
+      repo,
+      branch: bName,
+      rootPath: activeRootPath || undefined,
+      perPage: 5,
+    })
+      .then((list) => setRecentCommits(list))
+      .catch(() => setRecentCommits([]))
+      .finally(() => setLoadingCommits(false));
   };
 
   const refreshTreeBestEffort = (repoFull?: string, branchName?: string) => {
@@ -361,8 +407,9 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     const [owner, repo] = rFull.split('/');
     if (!owner || !repo) return;
     fetchGitHubTreeWithDirs(token, owner, repo, bName)
-      .then(({ files: list, dirs }) => {
+      .then(({ files: list, vaultFiles: vList, dirs }) => {
         setFiles(list);
+        setVaultFiles(vList);
         setRepoDirs(dirs);
         setTreeError(null);
         setRepoIsEmpty(false);
@@ -373,7 +420,9 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   useEffect(() => {
     if (!isOpen || !token || !selectedRepoFull || !selectedBranch) {
       setFiles([]);
+      setVaultFiles([]);
       setRepoDirs([]);
+      setRecentCommits([]);
       setTreeError(null);
       setRepoIsEmpty(false);
       return;
@@ -385,9 +434,10 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     setTreeError(null);
     setRepoIsEmpty(false);
     fetchGitHubTreeWithDirs(token, owner, repo, selectedBranch)
-      .then(({ files: list, dirs }) => {
+      .then(({ files: list, vaultFiles: vList, dirs }) => {
         if (cancelled) return;
         setFiles(list);
+        setVaultFiles(vList);
         setRepoDirs(dirs);
         setTreeError(null);
         setRepoIsEmpty(false);
@@ -399,10 +449,28 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
       .finally(() => {
         if (!cancelled) setLoadingTree(false);
       });
+    setLoadingCommits(true);
+    fetchGitRepoCommits({
+      token,
+      owner,
+      repo,
+      branch: selectedBranch,
+      rootPath: activeRootPath || undefined,
+      perPage: 5,
+    })
+      .then((list) => {
+        if (!cancelled) setRecentCommits(list);
+      })
+      .catch(() => {
+        if (!cancelled) setRecentCommits([]);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingCommits(false);
+      });
     return () => {
       cancelled = true;
     };
-  }, [isOpen, token, selectedRepoFull, selectedBranch]);
+  }, [isOpen, token, selectedRepoFull, selectedBranch, activeRootPath]);
 
   useEffect(() => {
     if (!currentDoc) return;
@@ -485,10 +553,17 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   }, [connected, currentDoc, folders, syncPrefs, providerConfig.apiBase, selectedRepoFull, selectedBranch]);
 
   const scopedFiles = useMemo(() => {
-    if (!activeRootPath) return files;
-    const prefixLower = `${activeRootPath.toLowerCase()}/`;
-    return files.filter((f) => f.path.replace(/^\/+/, '').toLowerCase().startsWith(prefixLower));
-  }, [files, activeRootPath]);
+    const source = workspaceEncrypted ? vaultFiles : files;
+    if (!activeRootPath) {
+      return workspaceEncrypted
+        ? source.filter((f) => f.path.replace(/^\/+/, '').toLowerCase().startsWith('objects/'))
+        : source;
+    }
+    const prefixLower = workspaceEncrypted
+      ? `${activeRootPath.toLowerCase()}/objects/`
+      : `${activeRootPath.toLowerCase()}/`;
+    return source.filter((f) => f.path.replace(/^\/+/, '').toLowerCase().startsWith(prefixLower));
+  }, [files, vaultFiles, activeRootPath, workspaceEncrypted]);
 
   const initialSyncStats = useMemo(() => {
     if (!selectedRepoFull || !selectedBranch) {
@@ -528,6 +603,57 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     }
     return { linkedCount, unpulledCount, remoteDeletedCount, unboundLocalCount };
   }, [docs, scopedFiles, activeRootPath, loadingTree, treeError, selectedRepoFull, selectedBranch, providerConfig.apiBase]);
+
+  // Detect local active docs bound to a different repo/branch than the current selection
+  const mismatchStats = useMemo(() => {
+    if (!selectedRepoFull || !selectedBranch) {
+      return { count: 0, topTarget: null as { repoFull: string; branch: string; count: number } | null };
+    }
+    const targetLower = selectedRepoFull.toLowerCase();
+    const counts = new Map<string, { repoFull: string; branch: string; count: number }>();
+    let total = 0;
+    for (const d of docs) {
+      if (d.trashed || !d.githubSync) continue;
+      if (d.githubSync.apiBase && d.githubSync.apiBase !== providerConfig.apiBase) continue;
+      const docRepoFull = `${d.githubSync.owner}/${d.githubSync.repo}`;
+      const docBranch = d.githubSync.branch || 'main';
+      if (docRepoFull.toLowerCase() !== targetLower || docBranch !== selectedBranch) {
+        total++;
+        const key = `${docRepoFull.toLowerCase()}@${docBranch}`;
+        const existing = counts.get(key);
+        if (existing) existing.count++;
+        else counts.set(key, { repoFull: docRepoFull, branch: docBranch, count: 1 });
+      }
+    }
+    let topTarget: { repoFull: string; branch: string; count: number } | null = null;
+    for (const item of counts.values()) {
+      if (!topTarget || item.count > topTarget.count) topTarget = item;
+    }
+    return { count: total, topTarget };
+  }, [docs, selectedRepoFull, selectedBranch, providerConfig.apiBase]);
+
+  // Detect opposite-mode files inside activeRootPath (plaintext .md in encrypted workspace, or objects/*.enc in plaintext workspace)
+  const oppositeFilesCount = useMemo(() => {
+    if (!selectedRepoFull || loadingTree || treeError || repoIsEmpty) return 0;
+    if (workspaceEncrypted) {
+      if (!activeRootPath) return files.length;
+      const prefixLower = `${activeRootPath.toLowerCase()}/`;
+      return files.filter((f) => f.path.replace(/^\/+/, '').toLowerCase().startsWith(prefixLower)).length;
+    }
+    const prefixLower = activeRootPath
+      ? `${activeRootPath.toLowerCase()}/objects/`
+      : 'objects/';
+    return vaultFiles.filter((f) => f.path.replace(/^\/+/, '').toLowerCase().startsWith(prefixLower)).length;
+  }, [files, vaultFiles, activeRootPath, workspaceEncrypted, selectedRepoFull, loadingTree, treeError, repoIsEmpty]);
+
+  const needsInitialSync = Boolean(
+    selectedRepoFull &&
+    !loadingTree &&
+    !treeError &&
+    !repoIsEmpty &&
+    initialSyncStats.unpulledCount > 0 &&
+    initialSyncStats.linkedCount === 0
+  );
 
   if (!isOpen) return null;
 
@@ -641,6 +767,19 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     });
   };
 
+  const handleSwitchToBoundTarget = (repoFull: string, branch: string) => {
+    setSelectedRepoFull(repoFull);
+    setSelectedBranch(branch);
+    onUpdateSyncPrefs({
+      defaultRepoFull: repoFull,
+      defaultBranch: branch,
+    });
+    setBanner({
+      phase: 'success',
+      headline: `已切回原绑定：${repoFull} (${branch})`,
+    });
+  };
+
   const handleApplyRootPath = (rawPath: string) => {
     if (!activeWorkspace) return;
     const clean = normalizeRootPath(rawPath);
@@ -744,12 +883,22 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
 
   const handleCommitTreeNow = async () => {
     setBusyAction(true);
+    setSyncProgress({
+      phase: 'preparing',
+      label: '正在准备待提交变更...',
+      done: 0,
+      total: pendingCommitDocs.length,
+    });
     setBanner({ phase: 'idle' });
     try {
-      const summary = await onCommitWorkspaceTree(treeCommitMessage.trim() || undefined);
+      const summary = await onCommitWorkspaceTree(
+        treeCommitMessage.trim() || undefined,
+        (info) => setSyncProgress(info)
+      );
       setTreeCommitMessage('');
       applyCommitSummaryToBanner('整棵树 Commit', summary);
       refreshTreeBestEffort();
+      refreshRecentCommitsBestEffort();
     } catch (err) {
       setBanner({
         phase: 'error',
@@ -757,29 +906,64 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
       });
     } finally {
       setBusyAction(false);
+      setSyncProgress(null);
     }
   };
 
   const handlePullTreeNow = async (strategy: 'merge' | 'overwrite_local' = 'merge') => {
     const repoTarget = selectedRepoFull || syncPrefs.defaultRepoFull;
     const branchTarget = selectedBranch || syncPrefs.defaultBranch || 'main';
-    if (!token || !repoTarget) return;
+    if (!token) {
+      setBanner({ phase: 'error', headline: '尚未连接 Git 令牌，请先完成授权后再拉取。' });
+      return;
+    }
+    if (!repoTarget) {
+      setBanner({ phase: 'error', headline: '请先选择目标 Git 仓库后再拉取。' });
+      return;
+    }
     const [owner, repo] = repoTarget.split('/');
-    if (!owner || !repo) return;
+    if (!owner || !repo) {
+      setBanner({ phase: 'error', headline: `仓库路径无效：${repoTarget}` });
+      return;
+    }
+    if (workspaceEncrypted && !vaultUnlocked) {
+      onOpenVaultUnlock?.();
+      setBanner({
+        phase: 'error',
+        headline: '当前工作区已启用云端加密，请先输入口令解锁后再执行拉取。',
+      });
+      return;
+    }
     setBusyAction(true);
+    setSyncProgress({
+      phase: 'preparing',
+      label: '正在读取远程目录树...',
+      done: 0,
+      total: 0,
+    });
     setBanner({ phase: 'idle' });
     try {
-      const summary = await onPullWorkspaceTree(owner, repo, branchTarget, strategy);
+      const summary = await onPullWorkspaceTree(
+        owner,
+        repo,
+        branchTarget,
+        strategy,
+        (info) => setSyncProgress(info)
+      );
       const delText =
         summary.deleted && summary.deleted > 0
           ? strategy === 'overwrite_local'
             ? `，旧本地文档移入回收站 ${summary.deleted} 篇`
             : `，远程已删移入回收站 ${summary.deleted} 篇`
           : '';
-      if (summary.conflicts > 0) {
+      const failedText =
+        summary.failed && summary.failed > 0
+          ? `，另有 ${summary.failed} 个文件重试后仍失败（可再次拉取补齐）`
+          : '';
+      if (summary.conflicts > 0 || (summary.failed && summary.failed > 0)) {
         setBanner({
-          phase: 'partial_conflict',
-          headline: `整棵树拉取完成（新导入 ${summary.imported} 篇，更新 ${summary.updated} 篇${delText}），发现 ${summary.conflicts} 篇冲突待裁决`,
+          phase: summary.conflicts > 0 ? 'partial_conflict' : 'error',
+          headline: `整棵树拉取完成（新导入 ${summary.imported} 篇，更新 ${summary.updated} 篇${delText}）${summary.conflicts > 0 ? `，发现 ${summary.conflicts} 篇冲突待裁决` : ''}${failedText}`,
         });
       } else {
         setBanner({
@@ -788,6 +972,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
         });
       }
       refreshTreeBestEffort(repoTarget, branchTarget);
+      refreshRecentCommitsBestEffort(repoTarget, branchTarget);
     } catch (err) {
       setBanner({
         phase: 'error',
@@ -795,6 +980,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
       });
     } finally {
       setBusyAction(false);
+      setSyncProgress(null);
     }
   };
 
@@ -1007,7 +1193,6 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   const pendingCommitDocs = connected
     ? (void pendingDeletesVersion, getPendingCommitDocs(docs, folders, syncPrefs, providerConfig.apiBase))
     : [];
-  const linkedDocsCount = docs.filter((d) => !d.trashed && d.githubSync).length;
   const filteredFiles = scopedFiles.filter((f) =>
     f.path.toLowerCase().includes(fileSearch.trim().toLowerCase())
   );
@@ -1092,6 +1277,45 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
               遇到无法自动合并的远程分歧时自动拦截并启动三方逐块冲突裁决。
             </div>
           </div>
+
+          {/* Deterministic State-Machine Status Banner (visible above the fold) */}
+          {banner.phase !== 'idle' && (
+            <div
+              className={`p-3 rounded-xl border text-xs flex items-start justify-between gap-2.5 ${
+                banner.phase === 'success'
+                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-400 theme-light:text-emerald-800'
+                  : banner.phase === 'up_to_date'
+                    ? 'bg-sky-500/15 border-sky-500/35 text-sky-400 theme-light:text-sky-800'
+                    : banner.phase === 'partial_conflict' || banner.phase === 'partial_error'
+                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 theme-light:text-amber-900'
+                      : 'bg-rose-500/15 border-rose-500/35 text-rose-400 theme-light:text-rose-800'
+              }`}
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                {banner.phase === 'success' || banner.phase === 'up_to_date' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : banner.phase === 'partial_conflict' || banner.phase === 'partial_error' ? (
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <div className="space-y-0.5 min-w-0">
+                  <div className="font-medium break-words">{banner.headline}</div>
+                  {'detail' in banner && banner.detail && (
+                    <div className="text-[11px] opacity-85 break-words">{banner.detail}</div>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBanner({ phase: 'idle' })}
+                className="p-0.5 rounded hover:bg-white/10 shrink-0 opacity-70 hover:opacity-100"
+                title="关闭提示"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {!connected ? (
             <div className="space-y-4">
@@ -1291,15 +1515,15 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                 </div>
 
                 <div className="flex items-center gap-2">
-                  {linkedDocsCount > 0 && (
+                  {!needsInitialSync && !workspaceEncrypted && mismatchStats.count > 0 && (
                     <button
                       onClick={handleBatchSyncAll}
                       disabled={busyAction}
                       className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-slate-200 theme-light:text-slate-800 text-xs font-medium flex items-center gap-1.5 transition-colors disabled:opacity-50"
-                      title="双向同步全部已绑定文档"
+                      title="仅用于同步绑定在其他仓库或分支上的旧文档"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${busyAction ? 'animate-spin' : ''}`} />
-                      <span>双向同步已绑 ({linkedDocsCount})</span>
+                      <span>跨仓库同步已绑 ({mismatchStats.count})</span>
                     </button>
                   )}
                   <button
@@ -1311,6 +1535,54 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                   </button>
                 </div>
               </div>
+
+              {/* Workspace Kind & Cloud Encryption Context Bar */}
+              {activeWorkspace && (
+                <div className="px-3.5 py-2.5 rounded-xl bg-slate-950/50 theme-light:bg-slate-50 border border-slate-800/90 theme-light:border-slate-200 flex items-center justify-between flex-wrap gap-2 text-[11px]">
+                  <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border font-medium ${
+                        activeWorkspace.kind === 'collab'
+                          ? 'bg-amber-500/12 border-amber-500/30 text-amber-300 theme-light:text-amber-800'
+                          : 'bg-sky-500/12 border-sky-500/30 text-sky-300 theme-light:text-sky-800'
+                      }`}
+                    >
+                      {activeWorkspace.kind === 'collab' ? (
+                        <Users className="w-3 h-3" />
+                      ) : (
+                        <BookOpen className="w-3 h-3" />
+                      )}
+                      <span>
+                        {activeWorkspace.kind === 'collab' ? '协作文档' : '个人知识库'} · {activeWorkspace.name}
+                      </span>
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${
+                        workspaceEncrypted
+                          ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-300 theme-light:text-emerald-800'
+                          : 'bg-slate-800/70 theme-light:bg-slate-200/70 border-slate-700/70 theme-light:border-slate-300 text-slate-300 theme-light:text-slate-700'
+                      }`}
+                    >
+                      <ShieldCheck className="w-3 h-3" />
+                      <span>
+                        {workspaceEncrypted
+                          ? '已启用云端加密（个人多端与协作共用同一口令，Git 历史正常）'
+                          : '明文 Markdown（支持 Git 网页直读与 PR 审阅）'}
+                      </span>
+                    </span>
+                  </div>
+                  {workspaceEncrypted && !vaultUnlocked && onOpenVaultUnlock && (
+                    <button
+                      type="button"
+                      onClick={onOpenVaultUnlock}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 theme-light:text-amber-800 font-medium shrink-0"
+                    >
+                      <Unlock className="w-3 h-3" />
+                      <span>先解锁口令</span>
+                    </button>
+                  )}
+                </div>
+              )}
 
               {/* Shared Default Repo & Branch Selector */}
               <div className="p-4 rounded-xl bg-slate-950/60 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-200 space-y-3">
@@ -1540,6 +1812,52 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                 )}
               </div>
 
+              {/* Repo/Branch Mismatch Warning */}
+              {selectedRepoFull && mismatchStats.count > 0 && mismatchStats.topTarget && (
+                <div className="p-3.5 rounded-xl bg-amber-500/12 border border-amber-500/40 text-xs text-amber-200 theme-light:text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="font-semibold">
+                        当前仓库/分支与本地 {mismatchStats.count} 篇已绑定文档不一致
+                      </div>
+                      <div className="text-[11px] opacity-85 break-words">
+                        主要绑定为 <span className="font-mono">{mismatchStats.topTarget.repoFull} @ {mismatchStats.topTarget.branch}</span>；在此分支直接「合并拉取」可能会重复导入相同文档。
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleSwitchToBoundTarget(
+                        mismatchStats.topTarget!.repoFull,
+                        mismatchStats.topTarget!.branch
+                      )
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/45 text-amber-200 theme-light:text-amber-900 text-xs font-medium shrink-0"
+                  >
+                    切回原绑定
+                  </button>
+                </div>
+              )}
+
+              {/* Mixed Plaintext / Encrypted Mode Warning */}
+              {selectedRepoFull && !loadingTree && !treeError && !repoIsEmpty && oppositeFilesCount > 0 && (
+                <div className="p-3.5 rounded-xl bg-amber-500/12 border border-amber-500/40 text-xs text-amber-200 theme-light:text-amber-900 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-semibold">
+                      检测到当前目录{workspaceEncrypted ? '包含明文 Markdown 文件' : '包含云端加密对象（objects/*.enc）'}（{oppositeFilesCount} 个）
+                    </div>
+                    <div className="text-[11px] opacity-85">
+                      {workspaceEncrypted
+                        ? '当前工作区已开启云端加密，不会自动导入明文文件；建议为加密工作区绑定独立子目录或仓库，避免混放。'
+                        : '当前工作区为明文模式，不会解密密文对象；若要同步这些内容，请开启工作区云端加密或切换到对应加密工作区。'}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Initial Sync / Remote Tree Status Guard */}
               {selectedRepoFull && !loadingTree && treeError && (
                 <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-300 theme-light:text-rose-700 flex items-start gap-2.5">
@@ -1563,117 +1881,198 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                 </div>
               )}
 
-              {selectedRepoFull &&
-                !loadingTree &&
-                !treeError &&
-                !repoIsEmpty &&
-                initialSyncStats.unpulledCount > 0 &&
-                initialSyncStats.linkedCount === 0 && (
-                  <div className="p-4 rounded-xl bg-indigo-500/12 border border-indigo-500/40 text-xs text-indigo-200 theme-light:text-indigo-900 space-y-3">
-                    <div className="flex items-start gap-2.5 min-w-0">
-                      <ArrowDownToLine className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
-                      <div className="space-y-0.5 min-w-0">
-                        <div className="font-semibold">
-                          首次连接此仓库：远程已有 {initialSyncStats.unpulledCount} 篇 Markdown 文档尚未拉取
-                        </div>
-                        <div className="text-[11px] opacity-85">
-                          请选择初始同步方式（当前本地有 {initialSyncStats.unboundLocalCount} 篇未绑定文档）：
-                        </div>
+              {needsInitialSync && (
+                <div className="p-4 rounded-xl bg-indigo-500/12 border border-indigo-500/40 text-xs text-indigo-200 theme-light:text-indigo-900 space-y-3">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <ArrowDownToLine className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
+                    <div className="space-y-1 min-w-0">
+                      <div className="font-semibold">
+                        初始同步（只读预检完成，尚未写入本地）
                       </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setInitialPullStrategy('merge')}
-                        className={`p-2.5 rounded-lg border text-left transition-colors ${
-                          initialPullStrategy === 'merge'
-                            ? 'bg-indigo-500/20 border-indigo-400 text-indigo-100 theme-light:text-indigo-950'
-                            : 'bg-slate-950/50 theme-light:bg-white border-slate-700/80 theme-light:border-slate-300 text-slate-300 theme-light:text-slate-700 hover:border-slate-600'
-                        }`}
-                      >
-                        <div className="font-semibold text-[12px]">合并（推荐）</div>
-                        <div className="text-[11px] opacity-80 mt-0.5 leading-snug">
-                          保留本地现有文档，同时拉取远程全部文档并建立绑定
-                        </div>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setInitialPullStrategy('overwrite_local')}
-                        className={`p-2.5 rounded-lg border text-left transition-colors ${
-                          initialPullStrategy === 'overwrite_local'
-                            ? 'bg-amber-500/20 border-amber-400 text-amber-100 theme-light:text-amber-950'
-                            : 'bg-slate-950/50 theme-light:bg-white border-slate-700/80 theme-light:border-slate-300 text-slate-300 theme-light:text-slate-700 hover:border-slate-600'
-                        }`}
-                      >
-                        <div className="font-semibold text-[12px]">远程覆盖本地</div>
-                        <div className="text-[11px] opacity-80 mt-0.5 leading-snug">
-                          以远程仓库为准；旧本地文档会自动备份快照并移入回收站
-                        </div>
-                      </button>
-                    </div>
-
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-0.5">
-                      <span className="text-[11px] opacity-80">
-                        {initialPullStrategy === 'overwrite_local'
-                          ? '注意：现有未匹配文档将移入回收站（可随时恢复），不会直接永久删除。'
-                          : '拉取后可直接与远程对比；如需把本地草稿推到远程，再点下方 Commit 即可。'}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void handlePullTreeNow(initialPullStrategy)}
-                        disabled={busyAction}
-                        className={`px-3.5 py-2 rounded-lg text-white text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0 disabled:opacity-50 ${
-                          initialPullStrategy === 'overwrite_local'
-                            ? 'bg-amber-600 hover:bg-amber-500'
-                            : 'bg-indigo-500 hover:bg-indigo-600'
-                        }`}
-                      >
-                        <ArrowDownToLine className="w-3.5 h-3.5" />
+                      <div className="text-[11px] opacity-85 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
                         <span>
-                          {initialPullStrategy === 'overwrite_local'
-                            ? `用远程覆盖本地 (${initialSyncStats.unpulledCount})`
-                            : `立即合并拉取 (${initialSyncStats.unpulledCount})`}
+                          远程{workspaceEncrypted ? '加密' : ' Markdown '}待导入：
+                          <strong className="font-mono">{initialSyncStats.unpulledCount}</strong>
                         </span>
-                      </button>
+                        <span>
+                          本地未绑定：
+                          <strong className="font-mono">{initialSyncStats.unboundLocalCount}</strong>
+                        </span>
+                      </div>
                     </div>
                   </div>
-                )}
 
-              {selectedRepoFull &&
-                !loadingTree &&
-                !treeError &&
-                initialSyncStats.remoteDeletedCount > 0 && (
-                  <div className="p-3.5 rounded-xl bg-amber-500/12 border border-amber-500/35 text-xs text-amber-200 theme-light:text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                    <div className="flex items-start gap-2 min-w-0">
-                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                      <div className="space-y-0.5">
-                        <div className="font-semibold">
-                          检测到远程仓库已删除 {initialSyncStats.remoteDeletedCount} 篇本地已绑定文档
-                        </div>
-                        <div className="text-[11px] opacity-85">
-                          点击「拉取远程树」可将未修改文档安全移入回收站；有本地修改的文档会弹出删除冲突供您决定。
-                        </div>
-                      </div>
+                  {workspaceEncrypted && !vaultUnlocked && (
+                    <div className="p-2.5 rounded-lg bg-amber-500/15 border border-amber-500/40 flex items-center justify-between gap-2 text-[11px] text-amber-200 theme-light:text-amber-900">
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <Lock className="w-3.5 h-3.5 shrink-0" />
+                        <span>当前工作区已开启云端加密，拉取解密前请先输入共用口令。</span>
+                      </span>
+                      {onOpenVaultUnlock && (
+                        <button
+                          type="button"
+                          onClick={onOpenVaultUnlock}
+                          className="px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold shrink-0"
+                        >
+                          解锁口令
+                        </button>
+                      )}
                     </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <button
                       type="button"
-                      onClick={() => void handlePullTreeNow('merge')}
-                      disabled={busyAction}
-                      className="px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 theme-light:text-amber-800 text-xs font-medium shrink-0 disabled:opacity-50"
+                      onClick={() => setInitialPullStrategy('merge')}
+                      className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                        initialPullStrategy === 'merge'
+                          ? 'bg-indigo-500/20 border-indigo-400 text-indigo-100 theme-light:text-indigo-950'
+                          : 'bg-slate-950/50 theme-light:bg-white border-slate-700/80 theme-light:border-slate-300 text-slate-300 theme-light:text-slate-700 hover:border-slate-600'
+                      }`}
                     >
-                      拉取并同步删除
+                      <div className="font-semibold text-[12px]">合并（推荐）</div>
+                      <div className="text-[11px] opacity-80 mt-0.5 leading-snug">
+                        保留本地未绑定文档，同时拉取并绑定远程全部文档
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setInitialPullStrategy('overwrite_local')}
+                      className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                        initialPullStrategy === 'overwrite_local'
+                          ? 'bg-amber-500/20 border-amber-400 text-amber-100 theme-light:text-amber-950'
+                          : 'bg-slate-950/50 theme-light:bg-white border-slate-700/80 theme-light:border-slate-300 text-slate-300 theme-light:text-slate-700 hover:border-slate-600'
+                      }`}
+                    >
+                      <div className="font-semibold text-[12px]">远程覆盖本地</div>
+                      <div className="text-[11px] opacity-80 mt-0.5 leading-snug">
+                        以远程仓库为准；旧本地文档会自动备份快照并移入回收站
+                      </div>
                     </button>
                   </div>
-                )}
 
-              {/* 1. Whole-Tree Commit & Timed Policy Panel */}
+                  {syncProgress && <SyncProgressBar progress={syncProgress} compact />}
+
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-0.5">
+                    <span className="text-[11px] opacity-80">
+                      {initialPullStrategy === 'overwrite_local'
+                        ? '点击前不会改动本地；执行后未匹配文档移入回收站，可随时恢复。'
+                        : '完成初始同步后，才会解锁日常「拉取 / 提交」操作。'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handlePullTreeNow(initialPullStrategy)}
+                      disabled={busyAction || (workspaceEncrypted && !vaultUnlocked)}
+                      className={`px-3.5 py-2 rounded-lg text-white text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0 transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                        initialPullStrategy === 'overwrite_local'
+                          ? 'bg-amber-600 hover:bg-amber-500'
+                          : 'bg-indigo-500 hover:bg-indigo-600'
+                      }`}
+                    >
+                      {busyAction ? (
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <ArrowDownToLine className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {busyAction
+                          ? '正在写入本地...'
+                          : workspaceEncrypted && !vaultUnlocked
+                            ? '请先解锁口令'
+                            : initialPullStrategy === 'overwrite_local'
+                              ? `执行初始同步：覆盖本地 (${initialSyncStats.unpulledCount})`
+                              : `执行初始同步：合并 (${initialSyncStats.unpulledCount})`}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Recent Collaborator / Commit Activity Strip */}
+              {selectedRepoFull && !repoIsEmpty && (
+                <div className="rounded-xl bg-slate-950/60 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-200 overflow-hidden">
+                  <div className="px-3.5 py-2 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowRecentCommits((v) => !v)}
+                      className="flex items-center gap-1.5 text-xs font-medium text-slate-200 theme-light:text-slate-800 hover:text-sky-400"
+                    >
+                      <History className="w-3.5 h-3.5 text-amber-400" />
+                      <span>
+                        {activeWorkspace?.kind === 'collab' ? '最近协作动态' : '最近提交记录'}
+                      </span>
+                      <span className="text-[10px] text-slate-500 font-mono">
+                        ({selectedBranch}{activeRootPath ? ` · /${activeRootPath}` : ''})
+                      </span>
+                      {showRecentCommits ? (
+                        <ChevronUp className="w-3.5 h-3.5 text-slate-500" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-500" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => refreshRecentCommitsBestEffort()}
+                      disabled={loadingCommits}
+                      className="p-1 rounded text-slate-400 hover:text-slate-200 theme-light:hover:text-slate-800 disabled:opacity-50"
+                      title="刷新最近提交动态"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${loadingCommits ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+                  {showRecentCommits && (
+                    <div className="px-3.5 pb-2.5 space-y-1.5 border-t border-slate-800/70 theme-light:border-slate-200 pt-2">
+                      {loadingCommits && recentCommits.length === 0 ? (
+                        <div className="text-[11px] text-slate-500">正在加载最近提交...</div>
+                      ) : recentCommits.length === 0 ? (
+                        <div className="text-[11px] text-slate-500">
+                          当前分支{activeRootPath ? ` /${activeRootPath}` : ''}暂无提交记录。
+                        </div>
+                      ) : (
+                        recentCommits.map((c) => (
+                          <div
+                            key={c.sha}
+                            className="flex items-center justify-between gap-2 text-[11px] px-2 py-1 rounded-lg bg-slate-900/70 theme-light:bg-white border border-slate-800/60 theme-light:border-slate-200/80"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300 theme-light:text-amber-800 font-medium shrink-0 max-w-28 truncate">
+                                {c.authorName}
+                              </span>
+                              <span className="text-slate-300 theme-light:text-slate-700 truncate">
+                                {c.message.split('\n')[0]}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0 text-[10px] text-slate-500 font-mono">
+                              <span>{formatCommitRelativeTime(c.date)}</span>
+                              {c.htmlUrl ? (
+                                <a
+                                  href={c.htmlUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="text-sky-400 hover:underline"
+                                >
+                                  {c.shortSha}
+                                </a>
+                              ) : (
+                                <span>{c.shortSha}</span>
+                              )}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 1. Whole-Tree Sync Panel (gated behind Initial Sync when applicable) */}
+              {!needsInitialSync && (
               <div className="p-4 rounded-xl bg-slate-950/70 theme-light:bg-slate-50 border border-sky-500/30 space-y-3">
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <div className="flex items-center gap-2 text-xs font-semibold text-slate-100 theme-light:text-slate-900">
                     <FolderTree className="w-4 h-4 text-sky-400" />
-                    <span>整棵工作区树 Commit（全局同步）</span>
+                    <span>工作区整树同步（主入口）</span>
                     {workspaceEncrypted && (
                       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
                         <ShieldCheck className="w-3 h-3" />
@@ -1762,6 +2161,81 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                   </span>
                 </label>
 
+                {/* Step A: Remote -> Local (Read-only preview + explicit Pull) */}
+                {selectedRepoFull && !repoIsEmpty && (
+                  <div className="p-3 rounded-xl bg-slate-900/90 theme-light:bg-white border border-slate-800 theme-light:border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="text-xs font-medium text-slate-200 theme-light:text-slate-800 flex items-center gap-1.5">
+                        <ArrowDownToLine className="w-3.5 h-3.5 text-indigo-400" />
+                        <span>远程 → 本地（只读预检，点击拉取才写入）</span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                        {loadingTree ? (
+                          <span>正在预检远程目录树...</span>
+                        ) : treeError ? (
+                          <span className="text-rose-400">预检失败，请检查上方错误信息</span>
+                        ) : (
+                          <>
+                            <span>
+                              新增待拉取：<strong className="font-mono text-slate-200 theme-light:text-slate-800">{initialSyncStats.unpulledCount}</strong>
+                            </span>
+                            <span
+                              className={
+                                initialSyncStats.remoteDeletedCount > 0
+                                  ? 'text-amber-400 font-medium'
+                                  : ''
+                              }
+                            >
+                              远程已删：<strong className="font-mono">{initialSyncStats.remoteDeletedCount}</strong>
+                            </span>
+                            {initialSyncStats.unpulledCount === 0 &&
+                              initialSyncStats.remoteDeletedCount === 0 && (
+                                <span className="text-emerald-400/90">目录结构一致（点击可检查内容更新）</span>
+                              )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => refreshTreeBestEffort()}
+                        disabled={loadingTree || busyAction}
+                        title="仅重新预检远程目录树（不写入本地）"
+                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 theme-light:hover:bg-slate-300 text-slate-300 theme-light:text-slate-700 disabled:opacity-40"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${loadingTree ? 'animate-spin' : ''}`} />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handlePullTreeNow('merge')}
+                        disabled={busyAction || loadingTree || Boolean(treeError)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap ${
+                          initialSyncStats.remoteDeletedCount > 0
+                            ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                            : 'bg-indigo-500 hover:bg-indigo-600 text-white'
+                        }`}
+                      >
+                        {busyAction ? (
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <ArrowDownToLine className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {busyAction
+                            ? '拉取中...'
+                            : initialSyncStats.unpulledCount > 0 || initialSyncStats.remoteDeletedCount > 0
+                              ? `拉取远程变更 (${initialSyncStats.unpulledCount > 0 ? `+${initialSyncStats.unpulledCount}` : ''}${initialSyncStats.unpulledCount > 0 && initialSyncStats.remoteDeletedCount > 0 ? ' / ' : ''}${initialSyncStats.remoteDeletedCount > 0 ? `-${initialSyncStats.remoteDeletedCount}` : ''})`
+                              : '检查并拉取更新'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {syncProgress && <SyncProgressBar progress={syncProgress} compact />}
+
+                {/* Step B: Local -> Remote (Preview pending changes + explicit Commit & Push) */}
                 <div className="p-3 rounded-xl bg-slate-900/90 theme-light:bg-white border border-slate-800 theme-light:border-slate-200 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <button
@@ -1774,7 +2248,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                       ) : (
                         <ChevronDown className="w-3.5 h-3.5" />
                       )}
-                      <span>全树待 Commit 变更 ({pendingCommitDocs.length} 篇)</span>
+                      <span>本地 → 远程待提交预览 ({pendingCommitDocs.length} 篇，未推送)</span>
                     </button>
                     {syncPrefs.lastAutoCommitAt && (
                       <span className="text-[10px] text-slate-500">
@@ -1848,23 +2322,13 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                       type="text"
                       value={treeCommitMessage}
                       onChange={(e) => setTreeCommitMessage(e.target.value)}
-                      placeholder="整棵树 Commit 备注（留空自动生成）"
+                      placeholder={
+                        activeWorkspace?.kind === 'collab'
+                          ? `整棵树 Commit 备注（将以 ${user?.login ? `@${user.login}` : '当前身份'} 记录，留空自动生成）`
+                          : '整棵树 Commit 备注（留空自动生成）'
+                      }
                       className="flex-1 px-3 py-1.5 rounded-lg bg-slate-950 theme-light:bg-slate-50 border border-slate-700 theme-light:border-slate-300 text-xs text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
                     />
-                    <button
-                      type="button"
-                      onClick={() => void handlePullTreeNow('merge')}
-                      disabled={busyAction || !(selectedRepoFull || syncPrefs.defaultRepoFull)}
-                      title="将选定仓库分支下的整棵 Markdown 目录树拉取到本地对应目录"
-                      className="px-3 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/40 text-indigo-300 theme-light:text-indigo-700 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 whitespace-nowrap"
-                    >
-                      <ArrowDownToLine className="w-3.5 h-3.5" />
-                      <span>
-                        {initialSyncStats.unpulledCount > 0
-                          ? `拉取远程树 (+${initialSyncStats.unpulledCount} 新)`
-                          : '拉取远程树'}
-                      </span>
-                    </button>
                     <button
                       type="button"
                       onClick={handleCommitTreeNow}
@@ -1875,21 +2339,22 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                       <span>
                         {busyAction
                           ? '正在 Commit...'
-                          : `Commit & Push 整棵树 (${pendingCommitDocs.length})`}
+                          : `Commit & Push (${pendingCommitDocs.length})`}
                       </span>
                     </button>
                   </div>
                 </div>
               </div>
+              )}
 
               {/* 2. Single-Doc Commit Panel (focused, clean replacement) */}
-              {currentDoc && (
+              {!needsInitialSync && currentDoc && (
                 <div className="p-4 rounded-xl bg-slate-950/60 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-200 space-y-3">
                   <div className="flex items-center justify-between flex-wrap gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <FileText className="w-4 h-4 text-amber-400 shrink-0" />
                       <span className="text-xs font-semibold text-slate-100 theme-light:text-slate-900 truncate">
-                        单篇 Commit：{currentDoc.title}
+                        单篇快捷操作（特例）：{currentDoc.title}
                       </span>
                       {singleDocStatusBadge && (
                         <span
@@ -1911,33 +2376,41 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                       </button>
                       {currentDoc.githubSync && (
                         <>
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              setBusyAction(true);
-                              setBanner({ phase: 'idle' });
-                              try {
-                                const r = await onSyncDocNow(currentDoc);
-                                setBanner(
-                                  r === 'conflict'
-                                    ? { phase: 'partial_conflict', headline: '检测到远程冲突，请确认裁决方式' }
-                                    : { phase: 'success', headline: `单篇「${currentDoc.title}」同步完成` }
-                                );
-                              } catch (e) {
-                                setBanner({
-                                  phase: 'error',
-                                  headline: e instanceof Error ? e.message : '同步失败',
-                                });
-                              } finally {
-                                setBusyAction(false);
-                              }
-                            }}
-                            disabled={busyAction}
-                            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 text-sky-400 theme-light:text-sky-700 text-[11px] flex items-center gap-1 disabled:opacity-50"
-                          >
-                            <RefreshCw className="w-3 h-3" />
-                            <span>双向同步</span>
-                          </button>
+                          {workspaceEncrypted ? (
+                            <span className="px-2 py-1 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-emerald-400 text-[11px]">
+                              加密空间请用整树同步
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setBusyAction(true);
+                                setBanner({ phase: 'idle' });
+                                try {
+                                  const r = await onSyncDocNow(currentDoc);
+                                  setBanner(
+                                    r === 'conflict'
+                                      ? { phase: 'partial_conflict', headline: '检测到远程冲突或删除冲突，请确认裁决方式' }
+                                      : r === 'remote_deleted'
+                                        ? { phase: 'up_to_date', headline: `远程已删除「${currentDoc.title}」，已备份并移入回收站` }
+                                        : { phase: 'success', headline: `单篇「${currentDoc.title}」同步完成` }
+                                  );
+                                } catch (e) {
+                                  setBanner({
+                                    phase: 'error',
+                                    headline: e instanceof Error ? e.message : '同步失败',
+                                  });
+                                } finally {
+                                  setBusyAction(false);
+                                }
+                              }}
+                              disabled={busyAction}
+                              className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-200 text-sky-400 theme-light:text-sky-700 text-[11px] flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <RefreshCw className="w-3 h-3" />
+                              <span>双向同步</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onLinkAndUpdateDoc(currentDoc.id, { githubSync: undefined })}
@@ -2070,6 +2543,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
               )}
 
               {/* 3. Collapsible Remote File Browser */}
+              {!needsInitialSync && (
               <div className="rounded-xl bg-slate-950/60 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-200 overflow-hidden">
                 <button
                   type="button"
@@ -2110,7 +2584,9 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                       </div>
                     ) : filteredFiles.length === 0 ? (
                       <div className="py-5 text-center text-xs text-slate-500">
-                        该分支下暂无匹配的 .md / .markdown / .txt 文件
+                        {workspaceEncrypted
+                          ? '该分支下暂无匹配的云端加密对象 (.enc)'
+                          : '该分支下暂无匹配的 .md / .markdown / .txt 文件'}
                       </div>
                     ) : (
                       <div className="max-h-48 overflow-y-auto divide-y divide-slate-800/70 theme-light:divide-slate-200 rounded-lg border border-slate-800 theme-light:border-slate-200 bg-slate-900/70 theme-light:bg-white">
@@ -2123,25 +2599,33 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                               {file.path}
                             </span>
                             <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setTargetPath(file.path);
-                                  setShowCustomPathBox(true);
-                                }}
-                                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px]"
-                              >
-                                设为目标
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handlePullFileAsNewDoc(file)}
-                                disabled={busyAction}
-                                className="px-2.5 py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-400 text-[11px] font-medium flex items-center gap-1"
-                              >
-                                <ArrowDownToLine className="w-3 h-3" />
-                                <span>拉取打开</span>
-                              </button>
+                              {workspaceEncrypted || /\.enc$/i.test(file.path) ? (
+                                <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 text-[10px] font-medium">
+                                  密文对象 · 请用整树拉取解密
+                                </span>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setTargetPath(file.path);
+                                      setShowCustomPathBox(true);
+                                    }}
+                                    className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px]"
+                                  >
+                                    设为目标
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handlePullFileAsNewDoc(file)}
+                                    disabled={busyAction}
+                                    className="px-2.5 py-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-400 text-[11px] font-medium flex items-center gap-1"
+                                  >
+                                    <ArrowDownToLine className="w-3 h-3" />
+                                    <span>拉取打开</span>
+                                  </button>
+                                </>
+                              )}
                             </div>
                           </div>
                         ))}
@@ -2150,36 +2634,8 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                   </div>
                 )}
               </div>
-            </>
-          )}
-
-          {/* Deterministic State-Machine Status Banner */}
-          {banner.phase !== 'idle' && (
-            <div
-              className={`p-3 rounded-xl border text-xs flex items-start gap-2.5 ${
-                banner.phase === 'success'
-                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-400'
-                  : banner.phase === 'up_to_date'
-                    ? 'bg-sky-500/15 border-sky-500/35 text-sky-400'
-                    : banner.phase === 'partial_conflict' || banner.phase === 'partial_error'
-                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
-                      : 'bg-rose-500/15 border-rose-500/35 text-rose-400'
-              }`}
-            >
-              {banner.phase === 'success' || banner.phase === 'up_to_date' ? (
-                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-              ) : banner.phase === 'partial_conflict' || banner.phase === 'partial_error' ? (
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              ) : (
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
               )}
-              <div className="space-y-0.5 min-w-0">
-                <div className="font-medium">{banner.headline}</div>
-                {'detail' in banner && banner.detail && (
-                  <div className="text-[11px] opacity-85 break-words">{banner.detail}</div>
-                )}
-              </div>
-            </div>
+            </>
           )}
         </div>
       </div>

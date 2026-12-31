@@ -33,6 +33,7 @@ import {
   Plus,
   Settings2,
   Check,
+  Users,
 } from 'lucide-react';
 import { DocItem, FolderItem, SnapshotItem, WorkspaceMeta } from '../types';
 import { searchIndex } from '../services/searchIndex';
@@ -882,7 +883,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               >
                 <span className="flex items-center gap-1.5 min-w-0">
                   {activeWorkspace.kind === 'collab' ? (
-                    <FolderGit2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <Users className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                   ) : (
                     <BookOpen className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                   )}
@@ -934,7 +935,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                       >
                         <span className="flex items-center gap-1.5 min-w-0">
                           {ws.kind === 'collab' ? (
-                            <FolderGit2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                            <Users className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                           ) : (
                             <BookOpen className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                           )}

@@ -190,3 +190,23 @@ export interface WorkspaceMeta {
   vaultMeta?: VaultMetaEnvelope; // cached non-secret KDF/wrapped-DEK envelope for cloud E2EE
 }
 
+export type SyncProgressPhase =
+  | 'preparing'
+  | 'pulling'
+  | 'decrypting'
+  | 'encrypting'
+  | 'uploading'
+  | 'committing'
+  | 'retrying'
+  | 'done'
+  | 'error';
+
+export interface SyncProgressState {
+  phase: SyncProgressPhase;
+  label: string;
+  done: number;
+  total: number;
+  currentPath?: string;
+  detail?: string;
+}
+

@@ -8,6 +8,7 @@ import {
   GitProviderType,
   GitSyncPreferences,
   PendingRemoteDelete,
+  SyncProgressState,
   VaultMetaEnvelope,
 } from '../types';
 import {
@@ -207,22 +208,23 @@ export function getSavedGitSyncPrefs(): GitSyncPreferences {
   const bindingRepo = ws.gitBinding?.owner && ws.gitBinding?.repo
     ? `${ws.gitBinding.owner}/${ws.gitBinding.repo}`
     : '';
-  const bindingBranch = ws.gitBinding?.branch || 'main';
+  const bindingBranch = ws.gitBinding?.branch || '';
   try {
     const raw = localStorage.getItem(SYNC_PREFS_STORAGE_KEY);
     if (!raw) {
       return {
         ...DEFAULT_SYNC_PREFS,
         defaultRepoFull: bindingRepo,
-        defaultBranch: bindingBranch,
+        defaultBranch: bindingBranch || 'main',
       };
     }
     const parsed = JSON.parse(raw) as Partial<GitSyncPreferences>;
     const savedRepo = typeof parsed.defaultRepoFull === 'string' ? parsed.defaultRepoFull : '';
     const savedBranch = typeof parsed.defaultBranch === 'string' && parsed.defaultBranch ? parsed.defaultBranch : '';
+    // Workspace gitBinding is the single source of truth when bound
     return {
-      defaultRepoFull: savedRepo || bindingRepo,
-      defaultBranch: savedBranch || bindingBranch || 'main',
+      defaultRepoFull: bindingRepo || savedRepo,
+      defaultBranch: (bindingRepo ? bindingBranch : savedBranch) || bindingBranch || 'main',
       commitMode: parsed.commitMode === 'interval' ? 'interval' : 'manual',
       autoCommitMinutes:
         typeof parsed.autoCommitMinutes === 'number' && parsed.autoCommitMinutes >= 1
@@ -235,7 +237,7 @@ export function getSavedGitSyncPrefs(): GitSyncPreferences {
     return {
       ...DEFAULT_SYNC_PREFS,
       defaultRepoFull: bindingRepo,
-      defaultBranch: bindingBranch,
+      defaultBranch: bindingBranch || 'main',
     };
   }
 }
@@ -246,6 +248,32 @@ export function saveGitSyncPrefs(partial: Partial<GitSyncPreferences>): GitSyncP
     localStorage.setItem(SYNC_PREFS_STORAGE_KEY, JSON.stringify(merged));
   } catch {
     // ignore storage errors
+  }
+  if ('defaultRepoFull' in partial || 'defaultBranch' in partial) {
+    const ws = getActiveWorkspace();
+    const nextRepoFull = (merged.defaultRepoFull || '').trim();
+    const nextBranch = (merged.defaultBranch || 'main').trim() || 'main';
+    if (nextRepoFull) {
+      const [owner, repo] = nextRepoFull.split('/');
+      if (owner && repo) {
+        const hadNoRepo = !ws.gitBinding?.owner || !ws.gitBinding?.repo;
+        const sameRepo =
+          hadNoRepo ||
+          (ws.gitBinding?.owner?.toLowerCase() === owner.toLowerCase() &&
+            ws.gitBinding?.repo?.toLowerCase() === repo.toLowerCase());
+        updateWorkspace(ws.id, {
+          gitBinding: {
+            owner,
+            repo,
+            branch: nextBranch,
+            // Preserve rootPath on same-repo branch change; clear when switching to another repo
+            rootPath: sameRepo ? ws.gitBinding?.rootPath : undefined,
+          },
+        });
+      }
+    } else if ('defaultRepoFull' in partial) {
+      updateWorkspace(ws.id, { gitBinding: undefined });
+    }
   }
   return merged;
 }
@@ -386,11 +414,46 @@ async function parseJsonSafe<T = Record<string, unknown>>(resp: Response): Promi
   }
 }
 
+const GITHUB_FETCH_TIMEOUT_MS = 30_000;
+const GITHUB_MAX_RETRIES = 2;
+const RETRYABLE_HTTP_STATUS = new Set([429, 502, 503, 504]);
+
+function isTransientNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === 'TypeError') return true;
+  const msg = err.message.toLowerCase();
+  return (
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('load failed') ||
+    msg.includes('fetch failed') ||
+    msg.includes('connection reset')
+  );
+}
+
+function getRetryDelayMs(attempt: number, retryAfterHeader?: string | null): number {
+  if (retryAfterHeader) {
+    const asSeconds = Number(retryAfterHeader);
+    if (Number.isFinite(asSeconds) && asSeconds > 0) {
+      return Math.min(5000, Math.round(asSeconds * 1000));
+    }
+  }
+  const base = 600 * Math.pow(2, attempt);
+  const jitter = Math.floor(Math.random() * 250);
+  return Math.min(4500, base + jitter);
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => globalThis.setTimeout(resolve, ms));
+}
+
 async function githubApiFetch(
   token: string,
   path: string,
   init?: RequestInit,
-  overrideConfig?: Partial<Pick<GitProviderConfig, 'provider' | 'apiBase'>>
+  overrideConfig?: Partial<Pick<GitProviderConfig, 'provider' | 'apiBase'>> & {
+    idempotentRetry?: boolean;
+  }
 ): Promise<Response> {
   const saved = getSavedGitProviderConfig();
   const provider = overrideConfig?.provider || saved.provider;
@@ -405,15 +468,74 @@ async function githubApiFetch(
           'X-GitHub-Api-Version': '2022-11-28',
         };
 
-  return fetch(`${apiBase}${path}`, {
-    cache: 'no-store',
-    ...init,
-    headers: {
-      ...extraHeaders,
-      Authorization: authHeader,
-      ...(init?.headers || {}),
-    },
-  });
+  const method = (init?.method || 'GET').toUpperCase();
+  const canRetry =
+    method === 'GET' || method === 'HEAD' || overrideConfig?.idempotentRetry === true;
+  const maxAttempts = canRetry ? GITHUB_MAX_RETRIES + 1 : 1;
+  const callerSignal = init?.signal;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timeoutId = globalThis.setTimeout(() => controller.abort(), GITHUB_FETCH_TIMEOUT_MS);
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        controller.abort();
+      } else {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+    }
+
+    try {
+      const resp = await fetch(`${apiBase}${path}`, {
+        cache: 'no-store',
+        ...init,
+        signal: controller.signal,
+        headers: {
+          ...extraHeaders,
+          Authorization: authHeader,
+          ...(init?.headers || {}),
+        },
+      });
+      if (canRetry && RETRYABLE_HTTP_STATUS.has(resp.status) && attempt < maxAttempts - 1) {
+        const delay = getRetryDelayMs(attempt, resp.headers.get('Retry-After'));
+        await sleepMs(delay);
+        continue;
+      }
+      return resp;
+    } catch (err) {
+      if (callerSignal?.aborted) {
+        throw err;
+      }
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      const isNet = isTransientNetworkError(err);
+      if (canRetry && (isTimeout || isNet) && attempt < maxAttempts - 1) {
+        await sleepMs(getRetryDelayMs(attempt));
+        continue;
+      }
+      if (isTimeout) {
+        throw new Error(
+          canRetry
+            ? 'Git API 请求超时（已自动重试仍未成功），请检查网络或代理后重试'
+            : 'Git API 请求超时（30秒），请检查网络或代理后重试'
+        );
+      }
+      if (isNet) {
+        throw new Error(
+          canRetry
+            ? '网络连接中断（Failed to fetch，已自动重试仍未成功），请检查网络、代理或 Git 接口后重试'
+            : '网络连接中断（Failed to fetch），请检查网络、代理或 Git 接口后重试'
+        );
+      }
+      throw err;
+    } finally {
+      globalThis.clearTimeout(timeoutId);
+      if (callerSignal) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+    }
+  }
+  throw new Error('Git API 请求失败，请稍后重试');
 }
 
 function mapRepoItem(r: Record<string, unknown>): GitHubRepo {
@@ -536,7 +658,7 @@ export async function fetchGitHubTreeWithDirs(
   owner: string,
   repo: string,
   branch: string
-): Promise<{ files: GitHubTreeFile[]; dirs: string[] }> {
+): Promise<{ files: GitHubTreeFile[]; vaultFiles: GitHubTreeFile[]; dirs: string[] }> {
   const resp = await githubApiFetch(
     token,
     `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1&t=${Date.now()}`
@@ -557,14 +679,33 @@ export async function fetchGitHubTreeWithDirs(
   }
   const dirSet = new Set<string>();
   const files: GitHubTreeFile[] = [];
+  const vaultFiles: GitHubTreeFile[] = [];
   for (const item of data.tree || []) {
     const cleanPath = normalizeRepoFilePath(item.path);
     if (!cleanPath) continue;
     if (item.type === 'tree') {
-      dirSet.add(cleanPath);
+      if (!/(^|\/)objects(\/|$)/.test(cleanPath)) {
+        dirSet.add(cleanPath);
+      }
       continue;
     }
     if (item.type === 'blob') {
+      if (/(^|\/)objects\/[^/]+\.enc$/i.test(cleanPath)) {
+        vaultFiles.push({
+          path: cleanPath,
+          sha: item.sha,
+          size: item.size ?? 0,
+        });
+        const objIdx = cleanPath.lastIndexOf('/objects/');
+        if (objIdx > 0) {
+          const baseDir = cleanPath.slice(0, objIdx);
+          const baseParts = baseDir.split('/');
+          for (let i = 1; i <= baseParts.length; i++) {
+            dirSet.add(baseParts.slice(0, i).join('/'));
+          }
+        }
+        continue;
+      }
       const parts = cleanPath.split('/');
       for (let i = 1; i < parts.length; i++) {
         dirSet.add(parts.slice(0, i).join('/'));
@@ -579,7 +720,7 @@ export async function fetchGitHubTreeWithDirs(
     }
   }
   const dirs = Array.from(dirSet).sort((a, b) => a.localeCompare(b));
-  return { files, dirs };
+  return { files, vaultFiles, dirs };
 }
 
 export async function fetchGitHubTree(
@@ -811,6 +952,72 @@ export async function fetchGitFileCommits(params: {
     throw new Error(msg || `获取提交历史失败 (HTTP ${resp.status})`);
   }
   if (!Array.isArray(data)) return [];
+
+  return data
+    .map((entry): GitFileCommitItem | null => {
+      if (!entry || typeof entry !== 'object') return null;
+      const obj = entry as Record<string, unknown>;
+      const sha = String(obj['sha'] || '');
+      if (!sha) return null;
+      const commitObj = (obj['commit'] as Record<string, unknown> | undefined) || {};
+      const authorObj =
+        (commitObj['author'] as Record<string, unknown> | undefined) ||
+        (obj['author'] as Record<string, unknown> | undefined) ||
+        {};
+      const message = String(commitObj['message'] || obj['message'] || '(无提交说明)').trim();
+      const authorName = String(
+        authorObj['name'] || authorObj['login'] || authorObj['username'] || '未知作者'
+      );
+      const authorEmail = authorObj['email'] ? String(authorObj['email']) : undefined;
+      const date = String(authorObj['date'] || obj['created'] || '');
+      const htmlUrl = obj['html_url'] ? String(obj['html_url']) : undefined;
+      return {
+        sha,
+        shortSha: sha.slice(0, 7),
+        message,
+        authorName,
+        authorEmail,
+        date,
+        htmlUrl,
+      };
+    })
+    .filter((item): item is GitFileCommitItem => item !== null);
+}
+
+/**
+ * Fetches recent commit activity for a repository branch (optionally scoped to a subdirectory path).
+ */
+export async function fetchGitRepoCommits(params: {
+  token: string;
+  owner: string;
+  repo: string;
+  branch: string;
+  rootPath?: string;
+  perPage?: number;
+  overrideConfig?: Partial<Pick<GitProviderConfig, 'provider' | 'apiBase'>>;
+}): Promise<GitFileCommitItem[]> {
+  const saved = getSavedGitProviderConfig();
+  const provider = params.overrideConfig?.provider || saved.provider;
+  const perPage = params.perPage ?? 6;
+  const qs = new URLSearchParams();
+  const cleanRoot = normalizeRootPath(params.rootPath);
+  if (cleanRoot) qs.set('path', cleanRoot);
+  qs.set('sha', params.branch);
+  if (provider === 'gitea') {
+    qs.set('limit', String(perPage));
+  } else {
+    qs.set('per_page', String(perPage));
+  }
+
+  const resp = await githubApiFetch(
+    params.token,
+    `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/commits?${qs.toString()}`,
+    undefined,
+    params.overrideConfig
+  );
+  if (resp.status === 404 || resp.status === 409) return [];
+  const data = await parseJsonSafe<unknown>(resp);
+  if (!resp.ok || !Array.isArray(data)) return [];
 
   return data
     .map((entry): GitFileCommitItem | null => {
@@ -1079,11 +1286,13 @@ export type SyncActionResult =
   | { status: 'up-to-date' }
   | { status: 'pulled'; content: string; sha: string; htmlUrl?: string }
   | { status: 'pushed'; sha: string; htmlUrl?: string }
+  | { status: 'remote_deleted' }
   | {
       status: 'conflict';
       remoteSha: string;
       remoteContent: string;
       htmlUrl?: string;
+      reason?: 'diverged' | 'remote_deleted_local_modified';
     };
 
 /**
@@ -1110,24 +1319,16 @@ export async function syncLinkedDocWithGitHub(
   const localDirty = doc.content !== meta.lastSyncedContent;
 
   if (!remote) {
-    const pushed = await pushGitHubFile({
-      token,
-      owner: meta.owner,
-      repo: meta.repo,
-      branch: meta.branch,
-      path: meta.path,
-      content: doc.content,
-      message: `Sync ${meta.path} from StackEdit MD Editor`,
-    });
-    if (pushed.status === 'conflict') {
-      return {
-        status: 'conflict',
-        remoteSha: pushed.remoteSha,
-        remoteContent: pushed.remoteContent,
-        htmlUrl: pushed.html_url,
-      };
+    // Unified with workspace tree pull: never silently resurrect remotely deleted files
+    if (!localDirty) {
+      return { status: 'remote_deleted' };
     }
-    return { status: 'pushed', sha: pushed.sha, htmlUrl: pushed.html_url };
+    return {
+      status: 'conflict',
+      remoteSha: '',
+      remoteContent: '',
+      reason: 'remote_deleted_local_modified',
+    };
   }
 
   const remoteDirty = remote.sha !== meta.lastSyncedSha;
@@ -1250,7 +1451,8 @@ async function createGitBlob(
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content, encoding: 'utf-8' }),
-    }
+    },
+    { idempotentRetry: true }
   );
   const blobData = (await blobResp.json()) as { sha?: string; message?: string };
   if (!blobResp.ok || !blobData.sha) {
@@ -2001,6 +2203,7 @@ export async function commitVaultWorkspaceChanges(params: {
   targetRepoFull?: string;
   targetBranch?: string;
   forceDocIds?: string[];
+  onProgress?: (info: SyncProgressState) => void;
 }): Promise<WorkspaceTreeCommitResult> {
   const ws = getActiveWorkspace();
   const dek = vaultSession.getDek(ws.id);
@@ -2102,7 +2305,16 @@ export async function commitVaultWorkspaceChanges(params: {
     }> = [];
     const preparedDeletes: Array<{ docId?: string; tombstoneId?: string; path: string }> = [];
 
+    let vaultItemIdx = 0;
     for (const item of items) {
+      vaultItemIdx++;
+      params.onProgress?.({
+        phase: item.isDeleted ? 'uploading' : 'encrypting',
+        label: item.isDeleted ? '正在检查待删除对象...' : '正在加密并上传对象...',
+        done: vaultItemIdx - 1,
+        total: items.length,
+        currentPath: item.path,
+      });
       try {
         if (item.isDeleted) {
           const cleanPath = normalizeRepoFilePath(item.path);
@@ -2359,6 +2571,13 @@ export async function commitVaultWorkspaceChanges(params: {
     }
 
     if (branchReady && treeUpdates.length > 0) {
+      params.onProgress?.({
+        phase: 'committing',
+        label: '正在创建远程 Commit 并更新分支...',
+        done: items.length,
+        total: items.length,
+        detail: `${treeUpdates.length} 个变更`,
+      });
       try {
         await commitTreeAndFastForward({
           token: params.token,
@@ -2423,6 +2642,7 @@ export async function commitWorkspaceTreeChanges(params: {
   targetBranch?: string;
   customPathByDocId?: Record<string, string>;
   forceDocIds?: string[];
+  onProgress?: (info: SyncProgressState) => void;
 }): Promise<WorkspaceTreeCommitResult> {
   if (isVaultWorkspace()) {
     return commitVaultWorkspaceChanges(params);
@@ -2948,7 +3168,16 @@ export async function commitWorkspaceTreeChanges(params: {
     }> = [];
     const actuallyVacatedOldPaths = new Set<string>();
 
+    let itemIdx = 0;
     for (const item of items) {
+      itemIdx++;
+      params.onProgress?.({
+        phase: 'uploading',
+        label: '正在检查并上传变更文件...',
+        done: itemIdx - 1,
+        total: items.length,
+        currentPath: item.path,
+      });
       try {
         if (item.isDeleted) {
           const remoteEntry = entryByPath.get(item.path);
@@ -3283,6 +3512,13 @@ export async function commitWorkspaceTreeChanges(params: {
     const finalTreeUpdates = Array.from(dedupUpdatesMap.values());
 
     if (finalTreeUpdates.length > 0) {
+      params.onProgress?.({
+        phase: 'committing',
+        label: '正在创建远程 Commit 并更新分支...',
+        done: items.length,
+        total: items.length,
+        detail: `${finalTreeUpdates.length} 个变更`,
+      });
       try {
         await commitTreeAndFastForward({
           token: params.token,
@@ -3375,9 +3611,28 @@ export interface WorkspaceTreePullResult {
     reason?: 'diverged' | 'remote_deleted_local_modified';
   }>;
   upToDateCount: number;
+  failedCount?: number;
+  failedPaths?: string[];
 }
 
 export type WorkspacePullStrategy = 'merge' | 'overwrite_local';
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T, idx: number) => Promise<void>
+): Promise<void> {
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  const runners = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) return;
+      await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+}
 
 export async function pullVaultWorkspaceFromGitHub(params: {
   token: string;
@@ -3387,6 +3642,7 @@ export async function pullVaultWorkspaceFromGitHub(params: {
   docs: DocItem[];
   strategy?: WorkspacePullStrategy;
   rootPath?: string;
+  onProgress?: (info: SyncProgressState) => void;
 }): Promise<WorkspaceTreePullResult> {
   const ws = getActiveWorkspace();
   const rootPath = normalizeRootPath(params.rootPath ?? ws.gitBinding?.rootPath);
@@ -3409,6 +3665,13 @@ export async function pullVaultWorkspaceFromGitHub(params: {
   if (!dek) {
     throw new Error(`${VAULT_LOCKED_PREFIX} 请先输入加密口令解锁加密空间`);
   }
+
+  params.onProgress?.({
+    phase: 'preparing',
+    label: '正在读取远程加密目录树...',
+    done: 0,
+    total: 0,
+  });
 
   const remoteFiles = await fetchGitVaultTree(
     params.token,
@@ -3469,11 +3732,10 @@ export async function pullVaultWorkspaceFromGitHub(params: {
     }
   }
 
+  const toFetch: Array<{ rf: GitHubTreeFile; cleanPath: string; localDoc?: DocItem }> = [];
   for (const rf of remoteFiles) {
     const cleanPath = normalizeRepoFilePath(rf.path);
-    const objectId = extractObjectIdFromPath(cleanPath);
     const localDoc = boundByPath.get(cleanPath.toLowerCase());
-
     if (localDoc && localDoc.githubSync) {
       matchedLocalDocIds.add(localDoc.id);
       const localDirty = localDoc.content !== localDoc.githubSync.lastSyncedContent;
@@ -3481,17 +3743,67 @@ export async function pullVaultWorkspaceFromGitHub(params: {
         out.upToDateCount++;
         continue;
       }
-      const fetched = await fetchGitHubFile(
+      toFetch.push({ rf, cleanPath, localDoc });
+    } else {
+      toFetch.push({ rf, cleanPath });
+    }
+  }
+
+  let doneCount = 0;
+  const totalCount = toFetch.length;
+  const failedPaths: string[] = [];
+  params.onProgress?.({
+    phase: 'pulling',
+    label: '正在拉取并解密云端文档...',
+    done: 0,
+    total: totalCount,
+  });
+
+  await runWithConcurrency(toFetch, 3, async ({ cleanPath, localDoc }) => {
+    const objectId = extractObjectIdFromPath(cleanPath);
+    let fetched: Awaited<ReturnType<typeof fetchGitHubFile>> = null;
+    try {
+      fetched = await fetchGitHubFile(
         params.token,
         params.owner,
         params.repo,
         cleanPath,
         params.branch
       );
-      if (!fetched) continue;
-      const decoded = await decryptVaultObject(dek, objectId, fetched.content);
-      const payloadSig = buildVaultPayloadSig(decoded.title || localDoc.title, decoded.folderPath || '');
+    } catch {
+      failedPaths.push(cleanPath);
+      doneCount++;
+      params.onProgress?.({
+        phase: 'retrying',
+        label: '部分文件拉取失败，继续拉取其余文件...',
+        done: doneCount,
+        total: totalCount,
+        currentPath: cleanPath,
+        detail: `已失败 ${failedPaths.length}`,
+      });
+      return;
+    }
+    doneCount++;
+    params.onProgress?.({
+      phase: 'decrypting',
+      label: '正在拉取并解密云端文档...',
+      done: doneCount,
+      total: totalCount,
+      currentPath: cleanPath,
+      detail: failedPaths.length > 0 ? `已失败 ${failedPaths.length}` : undefined,
+    });
+    if (!fetched) return;
+    let decoded: Awaited<ReturnType<typeof decryptVaultObject>>;
+    try {
+      decoded = await decryptVaultObject(dek, objectId, fetched.content);
+    } catch {
+      failedPaths.push(cleanPath);
+      return;
+    }
 
+    if (localDoc && localDoc.githubSync) {
+      const localDirty = localDoc.content !== localDoc.githubSync.lastSyncedContent;
+      const payloadSig = buildVaultPayloadSig(decoded.title || localDoc.title, decoded.folderPath || '');
       if (strategy === 'merge' && localDirty && localDoc.content !== decoded.content) {
         out.conflicts.push({
           doc: localDoc,
@@ -3519,18 +3831,9 @@ export async function pullVaultWorkspaceFromGitHub(params: {
           },
         });
       }
-      continue;
+      return;
     }
 
-    const fetched = await fetchGitHubFile(
-      params.token,
-      params.owner,
-      params.repo,
-      cleanPath,
-      params.branch
-    );
-    if (!fetched) continue;
-    const decoded = await decryptVaultObject(dek, objectId, fetched.content);
     const decodedTitle = decoded.title || objectId;
     const decodedFolderPath = decoded.folderPath || '';
     out.importedDocs.push({
@@ -3547,9 +3850,15 @@ export async function pullVaultWorkspaceFromGitHub(params: {
       apiBase: cfg.apiBase,
       vaultPayloadSig: buildVaultPayloadSig(decodedTitle, decodedFolderPath),
     });
+  });
+
+  if (failedPaths.length > 0) {
+    out.failedCount = failedPaths.length;
+    out.failedPaths = failedPaths;
   }
 
-  if (strategy === 'overwrite_local') {
+  // Never blindly trash local docs in overwrite_local mode when some remote files failed to download
+  if (strategy === 'overwrite_local' && failedPaths.length === 0) {
     const alreadyQueued = new Set(out.deletedDocs.map((d) => d.docId));
     for (const d of params.docs) {
       if (d.trashed || matchedLocalDocIds.has(d.id) || alreadyQueued.has(d.id)) continue;
@@ -3577,6 +3886,7 @@ export async function pullWorkspaceTreeFromGitHub(params: {
   docs: DocItem[];
   strategy?: WorkspacePullStrategy;
   rootPath?: string;
+  onProgress?: (info: SyncProgressState) => void;
 }): Promise<WorkspaceTreePullResult> {
   if (isVaultWorkspace()) {
     return pullVaultWorkspaceFromGitHub(params);
@@ -3584,6 +3894,12 @@ export async function pullWorkspaceTreeFromGitHub(params: {
   const strategy: WorkspacePullStrategy = params.strategy || 'merge';
   const cfg = getSavedGitProviderConfig();
   const wsRootPath = normalizeRootPath(params.rootPath ?? getActiveWorkspace().gitBinding?.rootPath);
+  params.onProgress?.({
+    phase: 'preparing',
+    label: '正在读取远程目录树...',
+    done: 0,
+    total: 0,
+  });
   const allRemoteFiles = await fetchGitHubTree(
     params.token,
     params.owner,
@@ -3647,28 +3963,69 @@ export async function pullWorkspaceTreeFromGitHub(params: {
     }
   }
 
+  const toFetch: Array<{ rf: GitHubTreeFile; cleanPath: string; localDoc?: DocItem }> = [];
   for (const rf of remoteFiles) {
     const cleanPath = normalizeRepoFilePath(rf.path);
     const localDoc = boundByPath.get(cleanPath.toLowerCase());
-
     if (localDoc && localDoc.githubSync) {
       matchedLocalDocIds.add(localDoc.id);
       const localDirty = localDoc.content !== localDoc.githubSync.lastSyncedContent;
-
       if (rf.sha === localDoc.githubSync.lastSyncedSha && !(strategy === 'overwrite_local' && localDirty)) {
         out.upToDateCount++;
         continue;
       }
+      toFetch.push({ rf, cleanPath, localDoc });
+    } else {
+      toFetch.push({ rf, cleanPath });
+    }
+  }
 
-      const fetched = await fetchGitHubFile(
+  let doneCount = 0;
+  const totalCount = toFetch.length;
+  const failedPaths: string[] = [];
+  params.onProgress?.({
+    phase: 'pulling',
+    label: '正在拉取远程 Markdown 文档...',
+    done: 0,
+    total: totalCount,
+  });
+
+  await runWithConcurrency(toFetch, 3, async ({ cleanPath, localDoc }) => {
+    let fetched: Awaited<ReturnType<typeof fetchGitHubFile>> = null;
+    try {
+      fetched = await fetchGitHubFile(
         params.token,
         params.owner,
         params.repo,
         cleanPath,
         params.branch
       );
-      if (!fetched) continue;
+    } catch {
+      failedPaths.push(cleanPath);
+      doneCount++;
+      params.onProgress?.({
+        phase: 'retrying',
+        label: '部分文件拉取失败，继续拉取其余文件...',
+        done: doneCount,
+        total: totalCount,
+        currentPath: cleanPath,
+        detail: `已失败 ${failedPaths.length}`,
+      });
+      return;
+    }
+    doneCount++;
+    params.onProgress?.({
+      phase: 'pulling',
+      label: '正在拉取远程 Markdown 文档...',
+      done: doneCount,
+      total: totalCount,
+      currentPath: cleanPath,
+      detail: failedPaths.length > 0 ? `已失败 ${failedPaths.length}` : undefined,
+    });
+    if (!fetched) return;
 
+    if (localDoc && localDoc.githubSync) {
+      const localDirty = localDoc.content !== localDoc.githubSync.lastSyncedContent;
       if (strategy === 'merge' && localDirty && localDoc.content !== fetched.content) {
         out.conflicts.push({
           doc: localDoc,
@@ -3693,17 +4050,8 @@ export async function pullWorkspaceTreeFromGitHub(params: {
           },
         });
       }
-      continue;
+      return;
     }
-
-    const fetched = await fetchGitHubFile(
-      params.token,
-      params.owner,
-      params.repo,
-      cleanPath,
-      params.branch
-    );
-    if (!fetched) continue;
 
     const fileName = cleanPath.split('/').pop() || cleanPath;
     const title = fileName.replace(/\.(md|markdown|txt)$/i, '') || 'untitled';
@@ -3719,10 +4067,15 @@ export async function pullWorkspaceTreeFromGitHub(params: {
       provider: cfg.provider,
       apiBase: cfg.apiBase,
     });
+  });
+
+  if (failedPaths.length > 0) {
+    out.failedCount = failedPaths.length;
+    out.failedPaths = failedPaths;
   }
 
-  // In overwrite_local mode, move any remaining local-only active docs to Trash (caller snapshots first)
-  if (strategy === 'overwrite_local') {
+  // In overwrite_local mode, only trash unmatched local-only active docs when all remote downloads succeeded
+  if (strategy === 'overwrite_local' && failedPaths.length === 0) {
     const alreadyQueued = new Set(out.deletedDocs.map((d) => d.docId));
     for (const d of params.docs) {
       if (d.trashed || matchedLocalDocIds.has(d.id) || alreadyQueued.has(d.id)) continue;

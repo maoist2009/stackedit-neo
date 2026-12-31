@@ -21,6 +21,7 @@ import {
   Wand2,
   Lock,
   Unlock,
+  Users,
 } from 'lucide-react';
 import { DocItem, EditorMode, AppTheme } from '../types';
 
@@ -38,6 +39,7 @@ interface HeaderProps {
   isSaving: boolean;
   onOpenSearch: () => void;
   onQuickExport: () => void;
+  onOpenShare?: () => void;
   isPwaInstallable?: boolean;
   onInstallPwa?: () => void;
   githubConnected?: boolean;
@@ -49,6 +51,8 @@ interface HeaderProps {
   isVault?: boolean;
   vaultUnlocked?: boolean;
   onOpenVaultAction?: () => void;
+  workspaceKind?: 'personal' | 'collab';
+  workspaceName?: string;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -65,6 +69,7 @@ export const Header: React.FC<HeaderProps> = ({
   isSaving,
   onOpenSearch,
   onQuickExport,
+  onOpenShare,
   isPwaInstallable,
   onInstallPwa,
   githubConnected,
@@ -76,6 +81,8 @@ export const Header: React.FC<HeaderProps> = ({
   isVault = false,
   vaultUnlocked = false,
   onOpenVaultAction,
+  workspaceKind = 'personal',
+  workspaceName,
 }) => {
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [tempTitle, setTempTitle] = useState('');
@@ -243,6 +250,36 @@ export const Header: React.FC<HeaderProps> = ({
           <Download className="w-4 h-4 text-sky-400" />
           <span className="hidden md:inline">导出</span>
         </button>
+
+        {/* Share Article / Workspace */}
+        {onOpenShare && (
+          <button
+            id="btn-header-share"
+            onClick={onOpenShare}
+            title={
+              workspaceKind === 'collab'
+                ? '分享协作链接或邀请成员加入工作区'
+                : '分享文章查看链接或工作区'
+            }
+            className="p-1.5 sm:px-2 sm:py-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 theme-light:text-slate-600 theme-light:hover:bg-slate-100 text-xs font-medium flex items-center gap-1 transition-colors"
+          >
+            <Share2 className="w-4 h-4 text-emerald-400 theme-light:text-emerald-600" />
+            <span className="hidden md:inline">分享</span>
+          </button>
+        )}
+
+        {/* Collaborator Workspace Indicator */}
+        {workspaceKind === 'collab' && onOpenGitHubSync && (
+          <button
+            type="button"
+            onClick={onOpenGitHubSync}
+            title={`当前为团队协作工作区「${workspaceName || '协作文档'}」（点击打开 Git 同步与协作动态）`}
+            className="hidden sm:flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/12 border border-amber-500/30 text-amber-300 theme-light:text-amber-700 hover:bg-amber-500/20 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0"
+          >
+            <Users className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">协作</span>
+          </button>
+        )}
 
         {/* Vault Cloud-E2EE Lock Status Button */}
         {isVault && onOpenVaultAction && (

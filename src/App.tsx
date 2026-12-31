@@ -10,10 +10,12 @@ import {
   GitSyncPreferences,
   GitHubSyncMeta,
   SyncConflictInfo,
+  SyncProgressState,
   WorkspaceMeta,
 } from './types';
 import { StorageService } from './services/storage';
 import {
+  createWorkspace,
   getActiveWorkspace,
   getWorkspaces,
   isVaultWorkspace,
@@ -53,6 +55,7 @@ import {
   pushGitHubFile,
   removePendingRemoteDelete,
   removePendingRemoteDeletesForRepo,
+  saveGitProviderConfig,
   saveGitSyncPrefs,
   syncLinkedDocWithGitHub,
   WorkspacePullStrategy,
@@ -77,6 +80,16 @@ import { AgentPeekTarget, AgentReplaceModal } from './components/AgentReplaceMod
 import { GitHistoryDiffModal, HistoryViewerTarget } from './components/GitHistoryDiffModal';
 import { WorkspaceModal } from './components/WorkspaceModal';
 import { VaultModalMode, VaultPassphraseModal } from './components/VaultPassphraseModal';
+import { ShareModal } from './components/ShareModal';
+import { JoinWorkspaceModal } from './components/JoinWorkspaceModal';
+import { PublicDocViewer } from './components/PublicDocViewer';
+import {
+  parsePublicDocViewParam,
+  parseWorkspaceJoinParam,
+  PublicDocSharePayload,
+  stripShareQueryParams,
+  WorkspaceSharePayload,
+} from './services/shareLinks';
 
 export default function App() {
   // Persistence state
@@ -102,6 +115,17 @@ export default function App() {
     mode: VaultModalMode;
     targetWorkspace: WorkspaceMeta;
   } | null>(null);
+  const [shareModalState, setShareModalState] = useState<{
+    open: boolean;
+    tab: 'doc' | 'workspace';
+    workspace: WorkspaceMeta | null;
+  }>({ open: false, tab: 'doc', workspace: null });
+  const [pendingJoinPayload, setPendingJoinPayload] = useState<WorkspaceSharePayload | null>(() =>
+    parseWorkspaceJoinParam(window.location.search)
+  );
+  const [publicViewPayload, setPublicViewPayload] = useState<PublicDocSharePayload | null>(() =>
+    parsePublicDocViewParam(window.location.search)
+  );
 
   useEffect(() => {
     return vaultSession.subscribe(() => {
@@ -230,11 +254,17 @@ export default function App() {
     };
   }, [showImportToast]);
 
-  const handleUpdateSyncPrefs = useCallback((partial: Partial<GitSyncPreferences>) => {
-    const next = saveGitSyncPrefs(partial);
-    latestSyncPrefsRef.current = next;
-    setSyncPrefs(next);
-  }, []);
+  const handleUpdateSyncPrefs = useCallback(
+    (partial: Partial<GitSyncPreferences>) => {
+      const next = saveGitSyncPrefs(partial);
+      latestSyncPrefsRef.current = next;
+      setSyncPrefs(next);
+      if ('defaultRepoFull' in partial || 'defaultBranch' in partial) {
+        refreshWorkspaces();
+      }
+    },
+    [refreshWorkspaces]
+  );
 
   // Active document
   const currentDoc = useMemo(() => {
@@ -1405,7 +1435,9 @@ export default function App() {
   };
 
   // Sync a single linked doc deterministically directly against api.github.com
-  const handleSyncDocNow = async (doc: DocItem): Promise<'synced' | 'conflict'> => {
+  const handleSyncDocNow = async (
+    doc: DocItem
+  ): Promise<'synced' | 'conflict' | 'remote_deleted'> => {
     flushActiveEditorContent();
     const freshDoc = latestDocsRef.current.find((d) => d.id === doc.id) || doc;
     if (!freshDoc.githubSync || !githubToken) return 'synced';
@@ -1414,6 +1446,24 @@ export default function App() {
       const result = await syncLinkedDocWithGitHub(githubToken, freshDoc);
       if (result.status === 'up-to-date') {
         return 'synced';
+      }
+      if (result.status === 'remote_deleted') {
+        if (freshDoc.content.trim()) {
+          StorageService.addSnapshot({
+            docId: freshDoc.id,
+            title: freshDoc.title,
+            content: freshDoc.content,
+            note: `远程删除同步前备份 (${freshDoc.githubSync.owner}/${freshDoc.githubSync.repo}@${freshDoc.githubSync.branch})`,
+          });
+          setSnapshots(StorageService.getSnapshots());
+        }
+        handleUpdateDocFields(freshDoc.id, { trashed: true, githubSync: undefined });
+        if (activeDocIdRef.current === freshDoc.id) {
+          const nextActive = latestDocsRef.current.find((x) => !x.trashed && x.id !== freshDoc.id);
+          if (nextActive) setActiveDocId(nextActive.id);
+        }
+        showImportToast('info', `远程已删除「${freshDoc.title}」，已备份并移入回收站`);
+        return 'remote_deleted';
       }
       if (result.status === 'pulled') {
         if (saveTimeoutRef.current) {
@@ -1462,7 +1512,7 @@ export default function App() {
           remoteContent: result.remoteContent,
           remoteSha: result.remoteSha,
           htmlUrl: result.htmlUrl,
-          reason: 'diverged',
+          reason: result.reason || 'diverged',
         },
       ]);
       return 'conflict';
@@ -1741,7 +1791,11 @@ export default function App() {
 
   // Manual or Timed Whole-Tree Commit & Push
   const handleCommitWorkspaceTree = useCallback(
-    async (message?: string, isAuto?: boolean): Promise<WorkspaceTreeCommitResult> => {
+    async (
+      message?: string,
+      isAuto?: boolean,
+      onProgress?: (info: SyncProgressState) => void
+    ): Promise<WorkspaceTreeCommitResult> => {
       const activeToken = githubTokenRef.current;
       if (!activeToken) {
         throw new Error('请先连接 Git 仓库后再执行 Commit');
@@ -1755,6 +1809,7 @@ export default function App() {
           folders: latestFoldersRef.current,
           prefs: latestSyncPrefsRef.current,
           message,
+          onProgress,
         });
         processCommitResult('整棵树 Commit ', res, isAuto);
         return res;
@@ -1864,13 +1919,15 @@ export default function App() {
       owner: string,
       repo: string,
       branch: string,
-      strategy: WorkspacePullStrategy = 'merge'
+      strategy: WorkspacePullStrategy = 'merge',
+      onProgress?: (info: SyncProgressState) => void
     ): Promise<{
       updated: number;
       imported: number;
       deleted: number;
       conflicts: number;
       upToDate: number;
+      failed: number;
     }> => {
       const activeToken = githubTokenRef.current;
       if (!activeToken) {
@@ -1886,6 +1943,7 @@ export default function App() {
           branch,
           docs: docsSnapshot,
           strategy,
+          onProgress,
         });
 
         const nextFolders = [...latestFoldersRef.current];
@@ -2009,7 +2067,7 @@ export default function App() {
         }
 
         // Bottom-up prune: in overwrite_local remove all empty folders;
-        // in merge remove empty folders that lost docs during this pull (or were previously pulled from Git)
+        // in merge only prune empty folders that actually lost docs/moved docs during this pull
         const prunedFolderIds = new Set<string>();
         let removedInPass = true;
         while (removedInPass) {
@@ -2024,9 +2082,7 @@ export default function App() {
             if (prunedFolderIds.has(f.id)) continue;
             if (occupiedFolderIds.has(f.id) || hasRemainingChild.has(f.id)) continue;
             const eligible =
-              strategy === 'overwrite_local' ||
-              affectedFolderIds.has(f.id) ||
-              f.id.startsWith('folder-gh-');
+              strategy === 'overwrite_local' || affectedFolderIds.has(f.id);
             if (eligible) {
               prunedFolderIds.add(f.id);
               removedInPass = true;
@@ -2187,6 +2243,7 @@ export default function App() {
           deleted: deletedById.size,
           conflicts: res.conflicts.length,
           upToDate: res.upToDateCount,
+          failed: res.failedCount || 0,
         };
       } catch (err) {
         if (isVaultLockedError(err)) {
@@ -3085,6 +3142,120 @@ export default function App() {
     [flushActiveEditorContent]
   );
 
+  // One-shot handoff when joining a shared workspace via ?ws_join=
+  useEffect(() => {
+    try {
+      const openSync = sessionStorage.getItem('stackedit_open_git_sync_once');
+      if (openSync === '1') {
+        sessionStorage.removeItem('stackedit_open_git_sync_once');
+        setIsGitHubModalOpen(true);
+      }
+      const targetDocPath = sessionStorage.getItem('stackedit_open_doc_path_once');
+      if (targetDocPath && docsHydrated) {
+        const match = latestDocsRef.current.find(
+          (d) => !d.trashed && d.githubSync?.path?.replace(/^\/+/, '').toLowerCase() === targetDocPath.toLowerCase()
+        );
+        if (match) {
+          setActiveDocId(match.id);
+          sessionStorage.removeItem('stackedit_open_doc_path_once');
+        }
+      }
+    } catch {
+      // ignore sessionStorage errors
+    }
+  }, [docsHydrated, docs.length]);
+
+  const existingJoinWorkspace = useMemo(() => {
+    if (!pendingJoinPayload) return null;
+    const targetOwner = pendingJoinPayload.owner.toLowerCase();
+    const targetRepo = pendingJoinPayload.repo.toLowerCase();
+    const targetBranch = pendingJoinPayload.branch;
+    const targetRoot = normalizeRootPath(pendingJoinPayload.rootPath).toLowerCase();
+    return (
+      workspaces.find(
+        (ws) =>
+          ws.gitBinding?.owner?.toLowerCase() === targetOwner &&
+          ws.gitBinding?.repo?.toLowerCase() === targetRepo &&
+          (ws.gitBinding?.branch || 'main') === targetBranch &&
+          normalizeRootPath(ws.gitBinding?.rootPath).toLowerCase() === targetRoot
+      ) || null
+    );
+  }, [pendingJoinPayload, workspaces]);
+
+  const handleConfirmJoinWorkspace = useCallback(
+    async (payload: WorkspaceSharePayload) => {
+      if (payload.provider && payload.provider !== 'github' && payload.serverUrl) {
+        saveGitProviderConfig(payload.provider, payload.serverUrl);
+      }
+      let targetWs = existingJoinWorkspace;
+      const isNew = !targetWs;
+      if (!targetWs) {
+        targetWs = createWorkspace({
+          name: payload.name,
+          kind: payload.kind,
+          encrypted: payload.encrypted,
+          gitBinding: {
+            owner: payload.owner,
+            repo: payload.repo,
+            branch: payload.branch,
+            rootPath: payload.rootPath,
+          },
+        });
+      }
+      try {
+        if (payload.docPath) {
+          sessionStorage.setItem('stackedit_open_doc_path_once', payload.docPath);
+        }
+        if (isNew) {
+          sessionStorage.setItem('stackedit_open_git_sync_once', '1');
+        }
+      } catch {
+        // ignore storage errors
+      }
+      stripShareQueryParams();
+      setPendingJoinPayload(null);
+      if (targetWs.id === activeWorkspace.id) {
+        refreshWorkspaces();
+        if (payload.docPath) {
+          const match = latestDocsRef.current.find(
+            (d) =>
+              !d.trashed &&
+              d.githubSync?.path?.replace(/^\/+/, '').toLowerCase() ===
+                payload.docPath!.toLowerCase()
+          );
+          if (match) setActiveDocId(match.id);
+        }
+        setIsGitHubModalOpen(true);
+      } else {
+        await handleSwitchWorkspace(targetWs.id);
+      }
+    },
+    [activeWorkspace.id, existingJoinWorkspace, handleSwitchWorkspace, refreshWorkspaces]
+  );
+
+  const handleImportPublicDocCopy = useCallback(
+    (title: string, content: string) => {
+      const now = Date.now();
+      const newDoc: DocItem = {
+        id: `doc_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+        title: title || '导入的分享文章',
+        content,
+        createdAt: now,
+        updatedAt: now,
+      };
+      const next = [newDoc, ...latestDocsRef.current];
+      latestDocsRef.current = next;
+      setDocs(next);
+      StorageService.saveDocs(next);
+      setActiveDocId(newDoc.id);
+      StorageService.saveActiveDocId(newDoc.id);
+      stripShareQueryParams();
+      setPublicViewPayload(null);
+      showImportToast('success', `已将「${newDoc.title}」导入为本地副本`);
+    },
+    [showImportToast]
+  );
+
   return (
     <div
       id="stackedit-app"
@@ -3111,6 +3282,9 @@ export default function App() {
           setIsAgentModalOpen(true);
         }}
         onQuickExport={() => currentDoc && exportAsMarkdown(currentDoc)}
+        onOpenShare={() =>
+          setShareModalState({ open: true, tab: 'doc', workspace: activeWorkspace })
+        }
         isPwaInstallable={!isPwaInstalled && isPwaInstallable}
         onInstallPwa={() => void installPwa()}
         githubConnected={githubConnected}
@@ -3126,6 +3300,8 @@ export default function App() {
             activeWorkspace.vaultMeta ? (vaultUnlocked ? 'change' : 'unlock') : 'setup'
           )
         }
+        workspaceKind={activeWorkspace.kind === 'collab' ? 'collab' : 'personal'}
+        workspaceName={activeWorkspace.name}
       />
 
       {/* Main Workspace Body */}
@@ -3477,7 +3653,9 @@ export default function App() {
         configured={githubConfigured}
         syncPrefs={syncPrefs}
         onUpdateSyncPrefs={handleUpdateSyncPrefs}
-        onCommitWorkspaceTree={(message) => handleCommitWorkspaceTree(message, false)}
+        onCommitWorkspaceTree={(message, onProgress) =>
+          handleCommitWorkspaceTree(message, false, onProgress)
+        }
         onCommitSingleDoc={handleCommitSingleDoc}
         onPullWorkspaceTree={handlePullWorkspaceTree}
         onTokenChanged={refreshGitHubAuth}
@@ -3490,6 +3668,13 @@ export default function App() {
         onDiscardPendingDelete={handleDiscardPendingDelete}
         activeWorkspace={activeWorkspace}
         onWorkspaceBindingChanged={refreshWorkspaces}
+        vaultUnlocked={vaultUnlocked}
+        onOpenVaultUnlock={() =>
+          openVaultModalFor(
+            activeWorkspace,
+            activeWorkspace.vaultMeta ? 'unlock' : 'setup'
+          )
+        }
       />
 
       <GitHubConflictModal
@@ -3625,7 +3810,47 @@ export default function App() {
         onSwitchWorkspace={(id) => void handleSwitchWorkspace(id)}
         onWorkspacesChanged={refreshWorkspaces}
         onOpenVaultModal={(ws, mode) => openVaultModalFor(ws, mode)}
+        onShareWorkspace={(ws) => {
+          setWorkspaceModalOpen(false);
+          setShareModalState({ open: true, tab: 'workspace', workspace: ws });
+        }}
       />
+
+      <ShareModal
+        isOpen={shareModalState.open}
+        initialTab={shareModalState.tab}
+        onClose={() => setShareModalState((prev) => ({ ...prev, open: false }))}
+        workspace={shareModalState.workspace || activeWorkspace}
+        currentDoc={
+          shareModalState.workspace && shareModalState.workspace.id !== activeWorkspace.id
+            ? null
+            : currentDoc
+        }
+        token={githubToken}
+        onOpenGitHubSync={() => setIsGitHubModalOpen(true)}
+      />
+
+      <JoinWorkspaceModal
+        payload={pendingJoinPayload}
+        existingWorkspace={existingJoinWorkspace}
+        onConfirm={(p) => void handleConfirmJoinWorkspace(p)}
+        onCancel={() => {
+          stripShareQueryParams();
+          setPendingJoinPayload(null);
+        }}
+      />
+
+      {publicViewPayload && (
+        <PublicDocViewer
+          payload={publicViewPayload}
+          theme={settings.theme}
+          onImportCopy={handleImportPublicDocCopy}
+          onClose={() => {
+            stripShareQueryParams();
+            setPublicViewPayload(null);
+          }}
+        />
+      )}
 
       {vaultModalState && (
         <VaultPassphraseModal
