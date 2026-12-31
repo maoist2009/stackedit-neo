@@ -742,6 +742,18 @@ class SearchIndexManager {
     return this.dbPromise;
   }
 
+  async closeConnection(): Promise<void> {
+    if (!this.dbPromise) return;
+    try {
+      const db = await this.dbPromise;
+      db?.close();
+    } catch {
+      // ignore
+    } finally {
+      this.dbPromise = null;
+    }
+  }
+
   private countUniqueGrams(): number {
     let total = 0;
     for (const t of this.allTables) {

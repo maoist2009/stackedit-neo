@@ -18,6 +18,7 @@ import {
   createWorkspace,
   getActiveWorkspace,
   getWorkspaces,
+  isLocalWipeInProgress,
   isVaultWorkspace,
   normalizeRootPath,
   setActiveWorkspaceId,
@@ -128,6 +129,8 @@ export default function App() {
   );
 
   useEffect(() => {
+    setVaultUnlocked(vaultSession.isUnlocked(activeWorkspace.id));
+    void vaultSession.hydrateDek(activeWorkspace.id);
     return vaultSession.subscribe(() => {
       setVaultUnlocked(vaultSession.isUnlocked(activeWorkspace.id));
     });
@@ -1211,6 +1214,7 @@ export default function App() {
   // Flush pending debounced edits whenever the tab closes, hides, or enters mobile background
   useEffect(() => {
     const handleFlush = () => {
+      if (isLocalWipeInProgress()) return;
       const nextDocs = flushActiveEditorContent();
       const nextActive = nextDocs.find((d) => d.id === activeDocIdRef.current);
       if (nextActive && !StorageService.isDocPersisted(nextActive)) {
@@ -3864,7 +3868,7 @@ export default function App() {
             showImportToast(
               'success',
               vaultModalState.mode === 'unlock'
-                ? '加密空间云端密钥已解锁（仅保存在当前会话内存中）'
+                ? '加密空间云端密钥已解锁'
                 : vaultModalState.mode === 'change'
                   ? '云端加密口令已更新'
                   : '云端加密口令与密钥已初始化'

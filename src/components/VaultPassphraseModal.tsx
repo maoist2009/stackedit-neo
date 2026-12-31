@@ -72,7 +72,7 @@ export const VaultPassphraseModal: React.FC<VaultPassphraseModalProps> = ({
       ? '将通过 PBKDF2-SHA256 从您的口令派生密钥，仅用于云端（GitHub/Gitea）端到端加密。'
       : mode === 'change'
         ? '仅使用新口令重新包裹数据密钥（DEK），无需重加密云端已有文档。'
-        : `输入口令以在内存中解锁「${workspace.name}」的云端同步密钥（本地检索不受影响）。`;
+        : `输入口令以解锁「${workspace.name}」的云端同步密钥（派生密钥保存在本机浏览器，刷新标签页无需重输）。`;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -96,7 +96,7 @@ export const VaultPassphraseModal: React.FC<VaultPassphraseModalProps> = ({
         setStatusText('正在派生密钥（PBKDF2-SHA256）...');
         const { meta, dek } = await createVaultMeta(passphrase);
         updateWorkspace(workspace.id, { encrypted: true, vaultMeta: meta });
-        vaultSession.setDek(workspace.id, dek);
+        await vaultSession.setDekPersisted(workspace.id, dek);
 
         // Upload vault-meta.json immediately if repository binding & token exist
         if (token && binding?.owner && binding?.repo) {
@@ -156,7 +156,7 @@ export const VaultPassphraseModal: React.FC<VaultPassphraseModalProps> = ({
         }
         setStatusText('正在验证口令并解开密钥...');
         const dek = await unlockVaultMeta(meta, passphrase);
-        vaultSession.setDek(workspace.id, dek);
+        await vaultSession.setDekPersisted(workspace.id, dek);
         setPassphrase('');
         onSuccess?.({ meta, dek });
         onClose();
@@ -176,7 +176,7 @@ export const VaultPassphraseModal: React.FC<VaultPassphraseModalProps> = ({
         setError('两次输入的新口令不一致');
         return;
       }
-      let dek = vaultSession.getDek(workspace.id);
+      let dek = vaultSession.getDek(workspace.id) || (await vaultSession.hydrateDek(workspace.id));
       if (!dek) {
         if (!currentPass) {
           setError('当前处于锁定状态，请先输入原口令');
@@ -188,7 +188,7 @@ export const VaultPassphraseModal: React.FC<VaultPassphraseModalProps> = ({
       setStatusText('正在使用新口令重新包裹密钥...');
       const nextMeta = await rewrapVaultMeta(workspace.vaultMeta, dek, passphrase);
       updateWorkspace(workspace.id, { vaultMeta: nextMeta });
-      vaultSession.setDek(workspace.id, dek);
+      await vaultSession.setDekPersisted(workspace.id, dek);
 
       if (token && binding?.owner && binding?.repo) {
         setStatusText('正在更新远端 vault-meta.json...');
@@ -277,9 +277,9 @@ export const VaultPassphraseModal: React.FC<VaultPassphraseModalProps> = ({
           >
             <ShieldCheck size={15} className="shrink-0 mt-0.5 text-emerald-400" />
             <span>
-              <strong>边界零知识：</strong>云端仅保存 AES-256-GCM 密文与混淆路径（
+              <strong>云端零知识：</strong>GitHub/Gitea 仅保存 AES-256-GCM 密文与混淆路径（
               <code className="font-mono text-[11px]">objects/*.enc</code>
-              ），标题、目录与提交消息均不可见。口令不会写入浏览器存储或服务器。
+              ），标题、目录与提交消息均不可见。口令原文不落盘，仅将派生密钥保存在本机浏览器避免刷新重输；离开公共设备前可清除本机密钥，或在「工作区管理」一键彻底清空本机数据。
             </span>
           </div>
 
@@ -405,7 +405,7 @@ export const VaultPassphraseModal: React.FC<VaultPassphraseModalProps> = ({
                   }`}
                 >
                   <Lock size={12} />
-                  <span>立即锁定</span>
+                  <span>锁定并清除本机密钥</span>
                 </button>
               )}
             </div>

@@ -1840,4 +1840,16 @@ export const StorageService = {
       this.saveActiveDocId('');
     }
   },
+
+  async closeConnection(): Promise<void> {
+    if (!snapshotDbPromise) return;
+    try {
+      const db = await snapshotDbPromise;
+      db?.close();
+    } catch {
+      // ignore
+    } finally {
+      snapshotDbPromise = null;
+    }
+  },
 };

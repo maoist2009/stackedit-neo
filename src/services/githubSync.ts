@@ -635,6 +635,24 @@ export async function createPrivateRepo(
   return mapRepoItem(data);
 }
 
+function isEmptyRepoResponse(status: number, message?: string): boolean {
+  return status === 409 && /empty/i.test(message || '');
+}
+
+function isEmptyRepoError(err: unknown): boolean {
+  return err instanceof Error && err.message.startsWith('EMPTY_REPO:');
+}
+
+function createEmptyPullResult(): WorkspaceTreePullResult {
+  return {
+    updatedDocs: [],
+    importedDocs: [],
+    deletedDocs: [],
+    conflicts: [],
+    upToDateCount: 0,
+  };
+}
+
 export async function fetchGitHubBranches(
   token: string,
   owner: string,
@@ -646,11 +664,14 @@ export async function fetchGitHubBranches(
       ? `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?limit=100`
       : `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?per_page=100`;
   const resp = await githubApiFetch(token, path);
-  const data = await resp.json();
-  if (!resp.ok) {
-    throw new Error((data as { message?: string }).message || '获取分支列表失败');
+  const data = await parseJsonSafe<Array<{ name: string }> | { message?: string }>(resp);
+  if (resp.status === 409 && isEmptyRepoResponse(resp.status, (data as { message?: string } | null)?.message)) {
+    return [];
   }
-  return (data as Array<{ name: string }>).map((b) => b.name);
+  if (!resp.ok || !Array.isArray(data)) {
+    throw new Error((data as { message?: string } | null)?.message || '获取分支列表失败');
+  }
+  return data.map((b) => b.name);
 }
 
 export async function fetchGitHubTreeWithDirs(
@@ -668,8 +689,14 @@ export async function fetchGitHubTreeWithDirs(
     truncated?: boolean;
     message?: string;
   }>(resp);
-  if (resp.status === 409 && /empty/i.test(data?.message || '')) {
+  if (isEmptyRepoResponse(resp.status, data?.message)) {
     throw new Error('EMPTY_REPO: 该仓库当前为空，尚无提交历史');
+  }
+  if (resp.status === 404) {
+    const branches = await fetchGitHubBranches(token, owner, repo).catch(() => null);
+    if (Array.isArray(branches) && branches.length === 0) {
+      throw new Error('EMPTY_REPO: 该仓库当前为空，尚无提交历史');
+    }
   }
   if (!resp.ok || !data) {
     throw new Error(data?.message || `获取仓库目录树失败 (HTTP ${resp.status})`);
@@ -749,8 +776,14 @@ export async function fetchGitVaultTree(
     truncated?: boolean;
     message?: string;
   }>(resp);
-  if (resp.status === 409 && /empty/i.test(data?.message || '')) {
+  if (isEmptyRepoResponse(resp.status, data?.message)) {
     throw new Error('EMPTY_REPO: 该仓库当前为空，尚无提交历史');
+  }
+  if (resp.status === 404) {
+    const branches = await fetchGitHubBranches(token, owner, repo).catch(() => null);
+    if (Array.isArray(branches) && branches.length === 0) {
+      throw new Error('EMPTY_REPO: 该仓库当前为空，尚无提交历史');
+    }
   }
   if (!resp.ok || !data) {
     throw new Error(data?.message || `获取加密仓库目录树失败 (HTTP ${resp.status})`);
@@ -851,6 +884,9 @@ export async function fetchGitHubFile(
     path?: string;
     message?: string;
   }>(resp);
+  if (isEmptyRepoResponse(resp.status, data?.message)) {
+    return null;
+  }
   if (!resp.ok || !data?.sha) {
     throw new Error(data?.message || '读取远程仓库文件失败');
   }
@@ -1085,7 +1121,7 @@ export async function fetchGitFileAtCommit(params: {
     let resolvedFile = file;
     const ws = getActiveWorkspace();
     if (isVaultWorkspace(ws) && isVaultEnvelope(file.content)) {
-      const dek = vaultSession.getDek(ws.id);
+      const dek = vaultSession.getDek(ws.id) || (await vaultSession.hydrateDek(ws.id));
       if (dek) {
         try {
           const payload = await decryptVaultObject(
@@ -2206,7 +2242,7 @@ export async function commitVaultWorkspaceChanges(params: {
   onProgress?: (info: SyncProgressState) => void;
 }): Promise<WorkspaceTreeCommitResult> {
   const ws = getActiveWorkspace();
-  const dek = vaultSession.getDek(ws.id);
+  const dek = vaultSession.getDek(ws.id) || (await vaultSession.hydrateDek(ws.id));
   if (!dek) {
     throw new Error(`${VAULT_LOCKED_PREFIX} 请先输入加密口令解锁加密空间`);
   }
@@ -3012,8 +3048,28 @@ export async function commitWorkspaceTreeChanges(params: {
       }
 
       // Empty repo / uninitialized branch fallback: push sequentially via Contents API with full collision checks
+      let uninitIdx = 0;
       for (const item of items) {
+        uninitIdx++;
+        params.onProgress?.({
+          phase: 'uploading',
+          label: item.isDeleted ? '正在检查待删除文件...' : '正在初始化分支并上传文件...',
+          done: uninitIdx - 1,
+          total: items.length,
+          currentPath: item.path,
+        });
         try {
+          if (item.isDeleted) {
+            result.deleted.push({
+              docId: item.tombstoneId ? undefined : item.doc.id,
+              tombstoneId: item.tombstoneId,
+              owner,
+              repo,
+              branch,
+              path: item.path,
+            });
+            continue;
+          }
           if (item.isPathMoved && item.oldPath) {
             result.errors.push({
               docId: item.doc.id,
@@ -3661,7 +3717,7 @@ export async function pullVaultWorkspaceFromGitHub(params: {
     updateWorkspace(ws.id, { vaultMeta: remoteMeta.meta });
   }
 
-  const dek = vaultSession.getDek(ws.id);
+  const dek = vaultSession.getDek(ws.id) || (await vaultSession.hydrateDek(ws.id));
   if (!dek) {
     throw new Error(`${VAULT_LOCKED_PREFIX} 请先输入加密口令解锁加密空间`);
   }
@@ -3673,13 +3729,21 @@ export async function pullVaultWorkspaceFromGitHub(params: {
     total: 0,
   });
 
-  const remoteFiles = await fetchGitVaultTree(
-    params.token,
-    params.owner,
-    params.repo,
-    params.branch,
-    rootPath
-  );
+  let remoteFiles: GitHubTreeFile[];
+  try {
+    remoteFiles = await fetchGitVaultTree(
+      params.token,
+      params.owner,
+      params.repo,
+      params.branch,
+      rootPath
+    );
+  } catch (err) {
+    if (isEmptyRepoError(err)) {
+      return createEmptyPullResult();
+    }
+    throw err;
+  }
 
   const boundByPath = new Map<string, DocItem>();
   const matchedLocalDocIds = new Set<string>();
@@ -3900,12 +3964,20 @@ export async function pullWorkspaceTreeFromGitHub(params: {
     done: 0,
     total: 0,
   });
-  const allRemoteFiles = await fetchGitHubTree(
-    params.token,
-    params.owner,
-    params.repo,
-    params.branch
-  );
+  let allRemoteFiles: GitHubTreeFile[];
+  try {
+    allRemoteFiles = await fetchGitHubTree(
+      params.token,
+      params.owner,
+      params.repo,
+      params.branch
+    );
+  } catch (err) {
+    if (isEmptyRepoError(err)) {
+      return createEmptyPullResult();
+    }
+    throw err;
+  }
   const remoteFiles = wsRootPath
     ? allRemoteFiles.filter((rf) => normalizeRepoFilePath(rf.path).startsWith(`${wsRootPath}/`))
     : allRemoteFiles;

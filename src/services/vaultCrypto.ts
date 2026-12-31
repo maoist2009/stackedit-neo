@@ -341,10 +341,77 @@ export function buildVaultMetaPath(rootPath?: string): string {
   return prefix ? `${prefix}/${VAULT_META_FILENAME}` : VAULT_META_FILENAME;
 }
 
-// In-memory session DEK registry — NEVER persisted to localStorage or IndexedDB.
-// Users enter their passphrase to derive KEK and unwrap DEK when syncing/unlocking cloud E2EE.
+// Local DEK persistence registry — prevents GitHub/remote Git from ever seeing plaintext or passphrase.
+// Only the derived AES-256-GCM DEK raw bytes (base64) are cached on this device when the user opts in
+// (enabled by default for convenience on personal devices). Shared-device users can uncheck "remember"
+// or click "Lock & clear local key" at any time.
+const PERSISTED_DEKS_STORAGE_KEY = 'stackedit_vault_deks_v1';
 const sessionDeks = new Map<string, CryptoKey>();
 const sessionListeners = new Set<() => void>();
+const inflightHydrations = new Map<string, Promise<CryptoKey | null>>();
+const dekGenerations = new Map<string, number>();
+
+function nextGeneration(workspaceId: string): number {
+  const next = (dekGenerations.get(workspaceId) ?? 0) + 1;
+  dekGenerations.set(workspaceId, next);
+  return next;
+}
+
+function readPersistedDeks(): Record<string, string> {
+  if (typeof localStorage === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(PERSISTED_DEKS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.length > 0) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writePersistedDeks(map: Record<string, string>): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    if (Object.keys(map).length === 0) {
+      localStorage.removeItem(PERSISTED_DEKS_STORAGE_KEY);
+    } else {
+      localStorage.setItem(PERSISTED_DEKS_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Storage unavailable or quota exceeded; memory session still works
+  }
+}
+
+function hasPersistedDek(workspaceId: string): boolean {
+  return Boolean(readPersistedDeks()[workspaceId]);
+}
+
+function removePersistedDek(workspaceId: string): void {
+  const map = readPersistedDeks();
+  if (!(workspaceId in map)) return;
+  delete map[workspaceId];
+  writePersistedDeks(map);
+}
+
+async function persistDekBytes(workspaceId: string, dek: CryptoKey, gen: number): Promise<void> {
+  try {
+    const subtle = getSubtle();
+    const raw = new Uint8Array(await subtle.exportKey('raw', dek));
+    if ((dekGenerations.get(workspaceId) ?? 0) !== gen) return;
+    const map = readPersistedDeks();
+    map[workspaceId] = bytesToBase64(raw);
+    writePersistedDeks(map);
+  } catch {
+    // Non-extractable key or unavailable storage; keep in-memory only
+  }
+}
 
 function notifySession() {
   sessionListeners.forEach((cb) => {
@@ -361,15 +428,75 @@ export const vaultSession = {
     return sessionDeks.get(workspaceId) ?? null;
   },
   setDek(workspaceId: string, dek: CryptoKey): void {
+    const gen = nextGeneration(workspaceId);
     sessionDeks.set(workspaceId, dek);
+    void persistDekBytes(workspaceId, dek, gen);
     notifySession();
   },
+  async setDekPersisted(workspaceId: string, dek: CryptoKey): Promise<void> {
+    const gen = nextGeneration(workspaceId);
+    sessionDeks.set(workspaceId, dek);
+    await persistDekBytes(workspaceId, dek, gen);
+    notifySession();
+  },
+  async hydrateDek(workspaceId: string): Promise<CryptoKey | null> {
+    const cached = sessionDeks.get(workspaceId);
+    if (cached) return cached;
+    const existing = inflightHydrations.get(workspaceId);
+    if (existing) return existing;
+    const b64 = readPersistedDeks()[workspaceId];
+    if (!b64) return null;
+    const gen = dekGenerations.get(workspaceId) ?? 0;
+    const task = (async (): Promise<CryptoKey | null> => {
+      try {
+        const subtle = getSubtle();
+        const rawBytes = base64ToBytes(b64);
+        const imported = await subtle.importKey(
+          'raw',
+          rawBytes,
+          { name: 'AES-GCM', length: 256 },
+          true,
+          ['encrypt', 'decrypt']
+        );
+        if ((dekGenerations.get(workspaceId) ?? 0) !== gen) {
+          return sessionDeks.get(workspaceId) ?? null;
+        }
+        sessionDeks.set(workspaceId, imported);
+        notifySession();
+        return imported;
+      } catch {
+        if ((dekGenerations.get(workspaceId) ?? 0) === gen) {
+          removePersistedDek(workspaceId);
+          notifySession();
+        }
+        return null;
+      } finally {
+        inflightHydrations.delete(workspaceId);
+      }
+    })();
+    inflightHydrations.set(workspaceId, task);
+    return task;
+  },
   clearDek(workspaceId: string): void {
+    nextGeneration(workspaceId);
     sessionDeks.delete(workspaceId);
+    removePersistedDek(workspaceId);
+    notifySession();
+  },
+  clearAll(): void {
+    const ids = new Set<string>([
+      ...sessionDeks.keys(),
+      ...Object.keys(readPersistedDeks()),
+      ...inflightHydrations.keys(),
+    ]);
+    ids.forEach((id) => nextGeneration(id));
+    sessionDeks.clear();
+    inflightHydrations.clear();
+    writePersistedDeks({});
     notifySession();
   },
   isUnlocked(workspaceId: string): boolean {
-    return sessionDeks.has(workspaceId);
+    return sessionDeks.has(workspaceId) || hasPersistedDek(workspaceId);
   },
   subscribe(listener: () => void): () => void {
     sessionListeners.add(listener);
@@ -378,3 +505,4 @@ export const vaultSession = {
     };
   },
 };
+

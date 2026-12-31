@@ -1,4 +1,5 @@
 import { WorkspaceGitBinding, WorkspaceKind, WorkspaceMeta, VaultMetaEnvelope } from '../types';
+import { vaultSession } from './vaultCrypto';
 
 export const DEFAULT_WORKSPACE_ID = 'default';
 const WORKSPACES_KEY = 'stackedit_workspaces_v1';
@@ -228,6 +229,22 @@ function clearWorkspaceLocalStorage(wsId: string): void {
   }
 }
 
+let localWipeInProgress = false;
+
+export function isLocalWipeInProgress(): boolean {
+  return localWipeInProgress;
+}
+
+function deleteIndexedDbWithTimeout(name: string, timeoutMs = 1500): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(resolve, timeoutMs);
+    deleteIndexedDb(name).finally(() => {
+      window.clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
 export async function deleteWorkspace(id: string): Promise<{ deleted: boolean; nextActiveId: string }> {
   if (id === DEFAULT_WORKSPACE_ID) {
     return { deleted: false, nextActiveId: getActiveWorkspaceId() };
@@ -235,6 +252,7 @@ export async function deleteWorkspace(id: string): Promise<{ deleted: boolean; n
   const list = readRawWorkspaces();
   const next = list.filter((w) => w.id !== id);
   writeRawWorkspaces(next);
+  vaultSession.clearDek(id);
   clearWorkspaceLocalStorage(id);
   await Promise.all([
     deleteIndexedDb(getWorkspaceDocsDbName(id)),
@@ -246,6 +264,71 @@ export async function deleteWorkspace(id: string): Promise<{ deleted: boolean; n
     return { deleted: true, nextActiveId: DEFAULT_WORKSPACE_ID };
   }
   return { deleted: true, nextActiveId: activeId };
+}
+
+/**
+ * Thoroughly erase all local browser data created by this app (tokens, DEKs, workspaces,
+ * docs, snapshots, search indexes, caches, and session storage) before leaving a public device.
+ */
+export async function wipeAllLocalData(closeOpenConnections?: () => Promise<void>): Promise<void> {
+  localWipeInProgress = true;
+  const workspaces = readRawWorkspaces();
+  const dbNames = new Set<string>([
+    DEFAULT_DOCS_DB_NAME,
+    DEFAULT_SEARCH_DB_NAME,
+    'vitepress-tikzjax-cache',
+  ]);
+  for (const ws of workspaces) {
+    dbNames.add(getWorkspaceDocsDbName(ws.id));
+    dbNames.add(getWorkspaceSearchDbName(ws.id));
+  }
+
+  if (typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
+    try {
+      const existing = await indexedDB.databases();
+      for (const info of existing) {
+        if (
+          info.name &&
+          (info.name.startsWith('stackedit') || info.name.startsWith('vitepress-tikzjax'))
+        ) {
+          dbNames.add(info.name);
+        }
+      }
+    } catch {
+      // ignore unsupported or restricted browsers
+    }
+  }
+
+  try {
+    await closeOpenConnections?.();
+  } catch {
+    // ignore
+  }
+
+  vaultSession.clearAll();
+
+  try {
+    const toRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith('stackedit_')) {
+        toRemove.push(key);
+      }
+    }
+    for (const key of toRemove) {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // ignore
+  }
+
+  try {
+    sessionStorage.clear();
+  } catch {
+    // ignore
+  }
+
+  await Promise.all(Array.from(dbNames).map((name) => deleteIndexedDbWithTimeout(name)));
 }
 
 export function setActiveWorkspaceId(id: string): void {

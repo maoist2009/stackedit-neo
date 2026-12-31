@@ -23,8 +23,11 @@ import {
   isVaultWorkspace,
   normalizeRootPath,
   updateWorkspace,
+  wipeAllLocalData,
 } from '../services/workspace';
 import { createVaultMeta, vaultSession } from '../services/vaultCrypto';
+import { StorageService } from '../services/storage';
+import { searchIndex } from '../services/searchIndex';
 
 interface WorkspaceModalProps {
   isOpen: boolean;
@@ -99,6 +102,8 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
   const [editRootPath, setEditRootPath] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [confirmDisableEncryptId, setConfirmDisableEncryptId] = useState<string | null>(null);
+  const [confirmWipeAll, setConfirmWipeAll] = useState(false);
+  const [wipingAll, setWipingAll] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -108,6 +113,8 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
     setEditingId(null);
     setConfirmDeleteId(null);
     setConfirmDisableEncryptId(null);
+    setConfirmWipeAll(false);
+    setWipingAll(false);
     setNewEncrypted(false);
     setNewPassphrase('');
     setNewConfirmPass('');
@@ -181,7 +188,7 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
       });
 
       if (initialDek) {
-        vaultSession.setDek(ws.id, initialDek);
+        await vaultSession.setDekPersisted(ws.id, initialDek);
       }
 
       setNewName('');
@@ -250,6 +257,15 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
     if (res.deleted && ws.id === activeWorkspaceId) {
       onSwitchWorkspace(res.nextActiveId);
     }
+  };
+
+  const handleWipeAllLocalData = async () => {
+    if (wipingAll) return;
+    setWipingAll(true);
+    await wipeAllLocalData(async () => {
+      await Promise.all([StorageService.closeConnection(), searchIndex.closeConnection()]);
+    });
+    window.location.replace(`${window.location.origin}${window.location.pathname}`);
   };
 
   return (
@@ -649,8 +665,52 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                 );
               })}
               <p className={`text-[11px] pt-1 ${isDark ? 'text-gray-500' : 'text-gray-500'}`}>
-                每个工作区拥有独立的 IndexedDB 文档库与搜索索引；切换时会自动保存并刷新页面以彻底释放内存。删除工作区仅清除本地数据，不会删除 Git 远端仓库。
+                每个工作区拥有独立的 IndexedDB 文档库与搜索索引；切换时会自动保存并刷新页面以彻底释放内存。删除工作区仅清除本地数据与密钥，不会删除 Git 远端仓库。
               </p>
+              <div
+                className={`mt-2 pt-3 border-t flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 ${
+                  isDark ? 'border-[#333]' : 'border-gray-200'
+                }`}
+              >
+                <span className={`text-[11px] ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
+                  在公共设备上用完离开？一键彻底清除本机文档、索引、Token 与所有加密密钥。
+                </span>
+                {confirmWipeAll ? (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={wipingAll}
+                      onClick={() => void handleWipeAllLocalData()}
+                      className="px-2.5 py-1 rounded-md text-[11px] font-medium bg-red-600 hover:bg-red-500 disabled:opacity-60 text-white"
+                    >
+                      {wipingAll ? '正在清除...' : '确认彻底清空'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={wipingAll}
+                      onClick={() => setConfirmWipeAll(false)}
+                      className={`px-2 py-1 rounded-md text-[11px] ${
+                        isDark ? 'bg-[#333] text-gray-300' : 'bg-gray-200 text-gray-700'
+                      }`}
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmWipeAll(true)}
+                    className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-medium shrink-0 transition-colors ${
+                      isDark
+                        ? 'bg-red-500/10 hover:bg-red-500/20 text-red-300 border border-red-500/30'
+                        : 'bg-red-50 hover:bg-red-100 text-red-700 border border-red-200'
+                    }`}
+                  >
+                    <Trash2 size={12} />
+                    <span>彻底清空本机数据</span>
+                  </button>
+                )}
+              </div>
             </div>
           ) : (
             <form onSubmit={handleCreate} className="space-y-4">
