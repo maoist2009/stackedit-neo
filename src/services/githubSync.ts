@@ -32,10 +32,10 @@ import {
 
 const DEFAULT_GITHUB_API_BASE = 'https://api.github.com';
 const DEFAULT_GITHUB_WEB_BASE = 'https://github.com';
-const TOKEN_STORAGE_KEY = 'stackedit_github_token_v1';
-const AUTH_MODE_KEY = 'stackedit_github_auth_mode_v1';
-const PROVIDER_STORAGE_KEY = 'stackedit_git_provider_v1';
-const SERVER_URL_STORAGE_KEY = 'stackedit_git_server_url_v1';
+const TOKEN_BASE_KEY = 'stackedit_github_token_v1';
+const AUTH_MODE_BASE_KEY = 'stackedit_github_auth_mode_v1';
+const PROVIDER_BASE_KEY = 'stackedit_git_provider_v1';
+const SERVER_URL_BASE_KEY = 'stackedit_git_server_url_v1';
 const SYNC_PREFS_STORAGE_KEY = getWorkspaceStorageKey('stackedit_git_sync_prefs_v1');
 const PENDING_DELETES_STORAGE_KEY = getWorkspaceStorageKey('stackedit_git_pending_deletes_v1');
 
@@ -172,23 +172,27 @@ export function resolveGitEndpoints(
   };
 }
 
-export function getSavedGitProviderConfig(): GitProviderConfig {
+export function getSavedGitProviderConfig(wsId?: string): GitProviderConfig {
   try {
-    const rawProvider = localStorage.getItem(PROVIDER_STORAGE_KEY);
+    const rawProvider = localStorage.getItem(getWorkspaceStorageKey(PROVIDER_BASE_KEY, wsId));
     const provider: GitProviderType =
       rawProvider === 'ghe' || rawProvider === 'gitea' ? rawProvider : 'github';
-    const serverUrl = localStorage.getItem(SERVER_URL_STORAGE_KEY) || '';
+    const serverUrl = localStorage.getItem(getWorkspaceStorageKey(SERVER_URL_BASE_KEY, wsId)) || '';
     return resolveGitEndpoints(provider, serverUrl);
   } catch {
     return resolveGitEndpoints('github', '');
   }
 }
 
-export function saveGitProviderConfig(provider: GitProviderType, serverUrl: string): GitProviderConfig {
+export function saveGitProviderConfig(
+  provider: GitProviderType,
+  serverUrl: string,
+  wsId?: string
+): GitProviderConfig {
   const resolved = resolveGitEndpoints(provider, serverUrl);
   try {
-    localStorage.setItem(PROVIDER_STORAGE_KEY, resolved.provider);
-    localStorage.setItem(SERVER_URL_STORAGE_KEY, resolved.serverUrl);
+    localStorage.setItem(getWorkspaceStorageKey(PROVIDER_BASE_KEY, wsId), resolved.provider);
+    localStorage.setItem(getWorkspaceStorageKey(SERVER_URL_BASE_KEY, wsId), resolved.serverUrl);
   } catch {
     // ignore storage errors
   }
@@ -322,31 +326,70 @@ export function isTrustedOAuthOrigin(origin: string): boolean {
   return origin === window.location.origin;
 }
 
-export function getSavedGitHubToken(): string | null {
+export function getSavedGitHubToken(wsId?: string): string | null {
   try {
-    return localStorage.getItem(TOKEN_STORAGE_KEY);
+    return localStorage.getItem(getWorkspaceStorageKey(TOKEN_BASE_KEY, wsId));
   } catch {
     return null;
   }
 }
 
-export function getSavedGitHubAuthMode(): GitHubAuthMode {
+export function getSavedGitHubAuthMode(wsId?: string): GitHubAuthMode {
   try {
-    const mode = localStorage.getItem(AUTH_MODE_KEY);
+    const mode = localStorage.getItem(getWorkspaceStorageKey(AUTH_MODE_BASE_KEY, wsId));
     return mode === 'pat' ? 'pat' : 'oauth';
   } catch {
     return 'oauth';
   }
 }
 
-export function saveGitHubToken(token: string, mode: GitHubAuthMode): void {
-  localStorage.setItem(TOKEN_STORAGE_KEY, token.trim());
-  localStorage.setItem(AUTH_MODE_KEY, mode);
+export function saveGitHubToken(token: string, mode: GitHubAuthMode, wsId?: string): void {
+  try {
+    localStorage.setItem(getWorkspaceStorageKey(TOKEN_BASE_KEY, wsId), token.trim());
+    localStorage.setItem(getWorkspaceStorageKey(AUTH_MODE_BASE_KEY, wsId), mode);
+  } catch {
+    // ignore storage errors
+  }
 }
 
-export function clearGitHubToken(): void {
-  localStorage.removeItem(TOKEN_STORAGE_KEY);
-  localStorage.removeItem(AUTH_MODE_KEY);
+export function clearGitHubToken(wsId?: string): void {
+  try {
+    localStorage.removeItem(getWorkspaceStorageKey(TOKEN_BASE_KEY, wsId));
+    localStorage.removeItem(getWorkspaceStorageKey(AUTH_MODE_BASE_KEY, wsId));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export interface WorkspaceGitAuthSummary {
+  connected: boolean;
+  provider: GitProviderType;
+  serverUrl: string;
+  authMode: GitHubAuthMode;
+}
+
+export function getWorkspaceGitAuthSummary(wsId: string): WorkspaceGitAuthSummary {
+  const cfg = getSavedGitProviderConfig(wsId);
+  const token = getSavedGitHubToken(wsId);
+  return {
+    connected: Boolean(token),
+    provider: cfg.provider,
+    serverUrl: cfg.serverUrl,
+    authMode: getSavedGitHubAuthMode(wsId),
+  };
+}
+
+export function copyWorkspaceGitAuth(
+  fromWsId: string,
+  toWsId?: string
+): { providerConfig: GitProviderConfig; authMode: GitHubAuthMode; token: string } | null {
+  const token = getSavedGitHubToken(fromWsId);
+  if (!token) return null;
+  const srcCfg = getSavedGitProviderConfig(fromWsId);
+  const authMode = getSavedGitHubAuthMode(fromWsId);
+  const savedCfg = saveGitProviderConfig(srcCfg.provider, srcCfg.serverUrl, toWsId);
+  saveGitHubToken(token, authMode, toWsId);
+  return { providerConfig: savedCfg, authMode, token };
 }
 
 export async function fetchOAuthConfiguredStatus(): Promise<AuthConfigStatus> {

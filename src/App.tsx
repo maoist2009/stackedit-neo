@@ -3188,9 +3188,6 @@ export default function App() {
 
   const handleConfirmJoinWorkspace = useCallback(
     async (payload: WorkspaceSharePayload) => {
-      if (payload.provider && payload.provider !== 'github' && payload.serverUrl) {
-        saveGitProviderConfig(payload.provider, payload.serverUrl);
-      }
       let targetWs = existingJoinWorkspace;
       const isNew = !targetWs;
       if (!targetWs) {
@@ -3205,6 +3202,9 @@ export default function App() {
             rootPath: payload.rootPath,
           },
         });
+      }
+      if (payload.provider && payload.provider !== 'github' && payload.serverUrl) {
+        saveGitProviderConfig(payload.provider, payload.serverUrl, targetWs.id);
       }
       try {
         if (payload.docPath) {

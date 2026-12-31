@@ -26,6 +26,7 @@ import {
   wipeAllLocalData,
 } from '../services/workspace';
 import { createVaultMeta, vaultSession } from '../services/vaultCrypto';
+import { getWorkspaceGitAuthSummary } from '../services/githubSync';
 import { StorageService } from '../services/storage';
 import { searchIndex } from '../services/searchIndex';
 
@@ -342,6 +343,13 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                 const info = KIND_META[displayKind];
                 const isVault = isVaultWorkspace(ws);
                 const unlocked = isVault && vaultSession.isUnlocked(ws.id);
+                const authSummary = getWorkspaceGitAuthSummary(ws.id);
+                const authProviderLabel =
+                  authSummary.provider === 'github'
+                    ? 'GitHub'
+                    : authSummary.provider === 'gitea'
+                      ? 'Gitea'
+                      : 'GHE';
                 const isEditing = editingId === ws.id;
 
                 return (
@@ -558,6 +566,21 @@ export const WorkspaceModal: React.FC<WorkspaceModalProps> = ({
                             ) : (
                               <span>未预设 Git 仓库</span>
                             )}
+                            <span
+                              className={
+                                authSummary.connected
+                                  ? isDark
+                                    ? 'text-sky-400'
+                                    : 'text-sky-600'
+                                  : isDark
+                                    ? 'text-gray-500'
+                                    : 'text-gray-400'
+                              }
+                            >
+                              {authSummary.connected
+                                ? `${authProviderLabel} · ${authSummary.authMode === 'pat' ? 'Token' : 'OAuth'}`
+                                : 'Git 未授权'}
+                            </span>
                             {isVault && (
                               <span className={unlocked ? 'text-emerald-400' : 'text-amber-400'}>
                                 {ws.vaultMeta ? (unlocked ? '云端密钥已解锁' : '云端密钥已锁定') : '待初始化口令'}

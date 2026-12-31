@@ -49,6 +49,7 @@ import { SyncProgressBar } from './SyncProgressBar';
 import {
   clearGitHubToken,
   copyGitHubFileAtomic,
+  copyWorkspaceGitAuth,
   createGitHubBranch,
   createGitHubRepo,
   createPrivateRepo,
@@ -64,6 +65,7 @@ import {
   getPendingCommitDocs,
   getSavedGitHubAuthMode,
   getSavedGitProviderConfig,
+  getWorkspaceGitAuthSummary,
   GitFileCommitItem,
   GitProviderConfig,
   isTrustedOAuthOrigin,
@@ -74,6 +76,7 @@ import {
   WorkspaceTreeCommitResult,
 } from '../services/githubSync';
 import {
+  getWorkspaces,
   isVaultWorkspace,
   normalizeRootPath,
   updateWorkspace,
@@ -265,8 +268,18 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   }, [conflictQueueCount]);
 
   const connected = Boolean(token);
-  const authMode = getSavedGitHubAuthMode();
+  const authMode = getSavedGitHubAuthMode(activeWorkspace?.id);
   const resolvedPreview = resolveGitEndpoints(providerInput, serverUrlInput);
+  const otherAuthorizedWorkspaces = useMemo(() => {
+    if (!isOpen || !activeWorkspace) return [];
+    return getWorkspaces()
+      .filter((ws) => ws.id !== activeWorkspace.id)
+      .map((ws) => ({
+        ws,
+        auth: getWorkspaceGitAuthSummary(ws.id),
+      }))
+      .filter((item) => item.auth.connected);
+  }, [isOpen, activeWorkspace, token]);
   const selectedRepoObj = repos.find((r) => r.full_name === selectedRepoFull) || null;
   const callbackUrl =
     typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : '/auth/callback';
@@ -751,13 +764,45 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     }
   };
 
+  const handleCopyAuthFromWorkspace = async (sourceWsId: string, sourceWsName: string) => {
+    if (verifyingPat) return;
+    setBanner({ phase: 'idle' });
+    setVerifyingPat(true);
+    try {
+      const copied = copyWorkspaceGitAuth(sourceWsId, activeWorkspace?.id);
+      if (!copied) {
+        setBanner({ phase: 'error', headline: `「${sourceWsName}」当前没有可复用的授权` });
+        return;
+      }
+      setProviderConfig(copied.providerConfig);
+      setProviderInput(copied.providerConfig.provider);
+      setServerUrlInput(copied.providerConfig.serverUrl);
+      const u = await fetchGitHubUser(copied.token);
+      setBanner({
+        phase: 'success',
+        headline: `已从「${sourceWsName}」复制授权并连接 @${u.login}（仅作用于当前工作区）`,
+      });
+      await onTokenChanged(copied.token);
+    } catch (err) {
+      setBanner({
+        phase: 'error',
+        headline: err instanceof Error ? err.message : '复用授权验证失败，请重新填写 Token 或登录',
+      });
+    } finally {
+      setVerifyingPat(false);
+    }
+  };
+
   const handleDisconnect = async () => {
-    clearGitHubToken();
+    clearGitHubToken(activeWorkspace?.id);
     await onTokenChanged(null);
     setRepos([]);
     setFiles([]);
     setSelectedRepoFull('');
-    setBanner({ phase: 'up_to_date', headline: '已退出 Git 仓库同步会话' });
+    setBanner({
+      phase: 'up_to_date',
+      headline: `已断开「${activeWorkspace?.name || '当前工作区'}」的 Git 授权（不影响其他工作区）`,
+    });
   };
 
   const handleSelectRepoChange = (repoFull: string) => {
@@ -1387,10 +1432,10 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
           <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 flex items-start gap-2.5 text-xs">
             <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
             <div className="text-slate-300 theme-light:text-slate-700 leading-relaxed">
-              <strong className="text-emerald-400">前端直连 + SHA 乐观锁防护：</strong>
-              Token 仅保存在本地浏览器，直接请求{' '}
-              <code className="text-sky-400">{providerConfig.apiBase}</code>；
-              遇到无法自动合并的远程分歧时自动拦截并启动三方逐块冲突裁决。
+              <strong className="text-emerald-400">按工作区独立授权 + 前端直连：</strong>
+              {activeWorkspace ? `当前配置仅作用于「${activeWorkspace.name}」，` : ''}
+              不同工作区可各自使用不同的 Git 服务、OAuth 或 Token；请求直连{' '}
+              <code className="text-sky-400">{providerConfig.apiBase}</code>。
             </div>
           </div>
 
@@ -1435,11 +1480,52 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
 
           {!connected ? (
             <div className="space-y-4">
+              {/* Reuse Auth from Another Workspace (explicit opt-in copy) */}
+              {otherAuthorizedWorkspaces.length > 0 && (
+                <div className="p-3.5 rounded-xl bg-indigo-500/10 border border-indigo-500/30 space-y-2">
+                  <div className="text-xs font-semibold text-indigo-300 theme-light:text-indigo-800">
+                    快捷复用其他工作区的授权（复制一份到当前工作区）
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {otherAuthorizedWorkspaces.map(({ ws, auth }) => {
+                      const providerLabel =
+                        auth.provider === 'github'
+                          ? 'GitHub'
+                          : auth.provider === 'gitea'
+                            ? 'Gitea'
+                            : 'GHE';
+                      const modeLabel = auth.authMode === 'pat' ? 'Token' : 'OAuth';
+                      return (
+                        <button
+                          key={ws.id}
+                          type="button"
+                          disabled={verifyingPat}
+                          onClick={() => void handleCopyAuthFromWorkspace(ws.id, ws.name)}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-900 theme-light:bg-white hover:bg-indigo-500/20 border border-indigo-500/35 text-[11px] text-slate-200 theme-light:text-slate-800 flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          <span className="font-medium">{ws.name}</span>
+                          <span className="opacity-70 font-mono">
+                            {providerLabel} · {modeLabel}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* Server / Provider Selector */}
               <div className="p-4 rounded-xl bg-slate-950/70 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-200 space-y-3">
-                <div className="flex items-center gap-2 text-xs font-semibold text-slate-200 theme-light:text-slate-800">
-                  <Server className="w-4 h-4 text-sky-400" />
-                  <span>选择 Git 服务与实例地址</span>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-200 theme-light:text-slate-800">
+                    <Server className="w-4 h-4 text-sky-400" />
+                    <span>选择 Git 服务与实例地址</span>
+                  </div>
+                  {activeWorkspace && (
+                    <span className="text-[10.5px] text-slate-400 truncate max-w-[200px]">
+                      仅用于：{activeWorkspace.name}
+                    </span>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-3 gap-2">
@@ -1644,10 +1730,11 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                   )}
                   <button
                     onClick={handleDisconnect}
+                    title={`仅断开「${activeWorkspace?.name || '当前工作区'}」的授权与 Token，不影响其他工作区`}
                     className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs flex items-center gap-1.5 transition-colors"
                   >
                     <LogOut className="w-3.5 h-3.5" />
-                    <span>断开</span>
+                    <span>断开此工作区</span>
                   </button>
                 </div>
               </div>
