@@ -49,6 +49,8 @@ import { SyncProgressBar } from './SyncProgressBar';
 import {
   clearGitHubToken,
   copyGitHubFileAtomic,
+  createGitHubBranch,
+  createGitHubRepo,
   createPrivateRepo,
   deriveDocTreePath,
   fetchGitHubBranches,
@@ -217,7 +219,13 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
   const [loadingRepos, setLoadingRepos] = useState(false);
   const [loadingTree, setLoadingTree] = useState(false);
   const [treeError, setTreeError] = useState<string | null>(null);
+  const [treeErrorKind, setTreeErrorKind] = useState<
+    'none' | 'repo_not_found' | 'missing_branch' | 'other'
+  >('none');
   const [repoIsEmpty, setRepoIsEmpty] = useState(false);
+  const [showCreateBranch, setShowCreateBranch] = useState(false);
+  const [newBranchName, setNewBranchName] = useState('');
+  const [creatingBranch, setCreatingBranch] = useState(false);
   const [busyAction, setBusyAction] = useState(false);
   const [syncProgress, setSyncProgress] = useState<SyncProgressState | null>(null);
   const [copiedCallback, setCopiedCallback] = useState(false);
@@ -341,16 +349,13 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     fetchGitHubBranches(token, owner, repo)
       .then((list) => {
         setBranches(list);
-        if (list.length > 0 && !list.includes(selectedBranch)) {
-          const preferred =
-            selectedRepoObj?.default_branch && list.includes(selectedRepoObj.default_branch)
-              ? selectedRepoObj.default_branch
-              : list[0];
-          // Update local UI selector only; do not silently rewrite workspace.gitBinding on open
-          setSelectedBranch(preferred);
+        if (list.length === 0) {
+          setRepoIsEmpty(true);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        setBranches([]);
+      });
   }, [isOpen, token, selectedRepoFull]);
 
   const activeRootPath = normalizeRootPath(activeWorkspace?.gitBinding?.rootPath);
@@ -362,18 +367,25 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
 
   const applyTreeError = (err: unknown) => {
     const msg = err instanceof Error ? err.message : '获取仓库目录树失败';
+    setFiles([]);
+    setVaultFiles([]);
+    setRepoDirs([]);
     if (msg.startsWith('EMPTY_REPO:')) {
       setRepoIsEmpty(true);
       setTreeError(null);
-      setFiles([]);
-      setVaultFiles([]);
-      setRepoDirs([]);
+      setTreeErrorKind('none');
+    } else if (msg.startsWith('REPO_NOT_FOUND:')) {
+      setRepoIsEmpty(false);
+      setTreeErrorKind('repo_not_found');
+      setTreeError(msg.replace(/^REPO_NOT_FOUND:\s*/, ''));
+    } else if (msg.startsWith('MISSING_BRANCH:')) {
+      setRepoIsEmpty(false);
+      setTreeErrorKind('missing_branch');
+      setTreeError(msg.replace(/^MISSING_BRANCH:\s*/, ''));
     } else {
       setRepoIsEmpty(false);
+      setTreeErrorKind('other');
       setTreeError(msg);
-      setFiles([]);
-      setVaultFiles([]);
-      setRepoDirs([]);
     }
   };
 
@@ -412,6 +424,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
         setVaultFiles(vList);
         setRepoDirs(dirs);
         setTreeError(null);
+        setTreeErrorKind('none');
         setRepoIsEmpty(false);
       })
       .catch((err) => applyTreeError(err));
@@ -424,6 +437,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
       setRepoDirs([]);
       setRecentCommits([]);
       setTreeError(null);
+      setTreeErrorKind('none');
       setRepoIsEmpty(false);
       return;
     }
@@ -432,6 +446,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     let cancelled = false;
     setLoadingTree(true);
     setTreeError(null);
+    setTreeErrorKind('none');
     setRepoIsEmpty(false);
     fetchGitHubTreeWithDirs(token, owner, repo, selectedBranch)
       .then(({ files: list, vaultFiles: vList, dirs }) => {
@@ -440,6 +455,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
         setVaultFiles(vList);
         setRepoDirs(dirs);
         setTreeError(null);
+        setTreeErrorKind('none');
         setRepoIsEmpty(false);
       })
       .catch((err) => {
@@ -826,6 +842,9 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
         phase: 'success',
         headline: `已创建并设为默认 Private 私有仓库：${created.full_name}`,
       });
+      setTreeError(null);
+      setTreeErrorKind('none');
+      window.setTimeout(() => refreshTreeBestEffort(created.full_name, nextBranch), 600);
     } catch (err) {
       setBanner({
         phase: 'error',
@@ -834,6 +853,103 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
     } finally {
       setCreatingRepo(false);
     }
+  };
+
+  const handleQuickCreateMissingRepo = async (isPrivate: boolean) => {
+    if (!token || !selectedRepoFull || creatingRepo) return;
+    const [owner, repo] = selectedRepoFull.split('/');
+    if (!owner || !repo) return;
+    setCreatingRepo(true);
+    setBanner({ phase: 'idle' });
+    try {
+      const created = await createGitHubRepo({
+        token,
+        owner,
+        name: repo,
+        currentUserLogin: user?.login,
+        isPrivate,
+        autoInit: true,
+      });
+      const nextBranch = created.default_branch || selectedBranch || 'main';
+      setRepos((prev) => [created, ...prev.filter((r) => r.full_name !== created.full_name)]);
+      setSelectedRepoFull(created.full_name);
+      setSelectedBranch(nextBranch);
+      setBranches([nextBranch]);
+      setTreeError(null);
+      setTreeErrorKind('none');
+      setRepoIsEmpty(false);
+      onUpdateSyncPrefs({
+        defaultRepoFull: created.full_name,
+        defaultBranch: nextBranch,
+      });
+      setBanner({
+        phase: 'success',
+        headline: `已创建${isPrivate ? '私有' : '公开'}仓库：${created.full_name}（默认分支 ${nextBranch}）`,
+      });
+      window.setTimeout(() => {
+        refreshTreeBestEffort(created.full_name, nextBranch);
+        refreshRecentCommitsBestEffort(created.full_name, nextBranch);
+      }, 650);
+    } catch (err) {
+      setBanner({
+        phase: 'error',
+        headline: err instanceof Error ? err.message : '创建仓库失败',
+      });
+    } finally {
+      setCreatingRepo(false);
+    }
+  };
+
+  const handleQuickCreateBranch = async (branchName: string) => {
+    const target = branchName.trim();
+    if (!token || !selectedRepoFull || !target || creatingBranch) return;
+    const [owner, repo] = selectedRepoFull.split('/');
+    if (!owner || !repo) return;
+    setCreatingBranch(true);
+    setBanner({ phase: 'idle' });
+    try {
+      const base =
+        selectedRepoObj?.default_branch && branches.includes(selectedRepoObj.default_branch)
+          ? selectedRepoObj.default_branch
+          : branches[0];
+      const res = await createGitHubBranch({
+        token,
+        owner,
+        repo,
+        branch: target,
+        fromBranch: base,
+      });
+      setBranches((prev) => (prev.includes(res.branch) ? prev : [...prev, res.branch]));
+      setSelectedBranch(res.branch);
+      setTreeError(null);
+      setTreeErrorKind('none');
+      setRepoIsEmpty(false);
+      setNewBranchName('');
+      setShowCreateBranch(false);
+      onUpdateSyncPrefs({
+        defaultRepoFull: selectedRepoFull,
+        defaultBranch: res.branch,
+      });
+      setBanner({
+        phase: 'success',
+        headline: `已创建并切换到分支：${res.branch}（基于 ${res.fromBranch}）`,
+      });
+      refreshTreeBestEffort(selectedRepoFull, res.branch);
+      refreshRecentCommitsBestEffort(selectedRepoFull, res.branch);
+    } catch (err) {
+      setBanner({
+        phase: 'error',
+        headline: err instanceof Error ? err.message : '创建分支失败',
+      });
+    } finally {
+      setCreatingBranch(false);
+    }
+  };
+
+  const handleCreateBranchSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newBranchName.trim()) return;
+    await handleQuickCreateBranch(newBranchName);
   };
 
   const handleManualRepoLookup = async (e: React.FormEvent) => {
@@ -1646,7 +1762,19 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                   </div>
 
                   <div>
-                    <label className="text-[11px] text-slate-400 mb-1 block">分支 (Branch)</label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-[11px] text-slate-400">分支 (Branch)</label>
+                      {selectedRepoFull && branches.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowCreateBranch((v) => !v)}
+                          className="text-[11px] text-sky-400 hover:underline flex items-center gap-0.5"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>新建分支</span>
+                        </button>
+                      )}
+                    </div>
                     <div className="flex items-center gap-1.5">
                       <GitBranch className="w-4 h-4 text-slate-500 shrink-0" />
                       <select
@@ -1657,14 +1785,39 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                         {branches.length === 0 ? (
                           <option value={selectedBranch}>{selectedBranch}</option>
                         ) : (
-                          branches.map((b) => (
-                            <option key={b} value={b}>
-                              {b}
-                            </option>
-                          ))
+                          <>
+                            {!branches.includes(selectedBranch) && (
+                              <option value={selectedBranch}>
+                                {selectedBranch}（未创建）
+                              </option>
+                            )}
+                            {branches.map((b) => (
+                              <option key={b} value={b}>
+                                {b}
+                              </option>
+                            ))}
+                          </>
                         )}
                       </select>
                     </div>
+                    {showCreateBranch && (
+                      <form onSubmit={handleCreateBranchSubmit} className="mt-1.5 flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={newBranchName}
+                          onChange={(e) => setNewBranchName(e.target.value)}
+                          placeholder="新分支名，如 main / docs"
+                          className="flex-1 min-w-0 px-2.5 py-1 rounded-lg bg-slate-900 theme-light:bg-white border border-slate-700 theme-light:border-slate-300 text-xs font-mono text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-sky-500"
+                        />
+                        <button
+                          type="submit"
+                          disabled={creatingBranch || !newBranchName.trim()}
+                          className="px-2.5 py-1 rounded-lg bg-sky-500 hover:bg-sky-600 text-white text-[11px] font-medium disabled:opacity-50 shrink-0"
+                        >
+                          {creatingBranch ? '创建中...' : '创建'}
+                        </button>
+                      </form>
+                    )}
                   </div>
                 </div>
 
@@ -1860,12 +2013,74 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
 
               {/* Initial Sync / Remote Tree Status Guard */}
               {selectedRepoFull && !loadingTree && treeError && (
-                <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-300 theme-light:text-rose-700 flex items-start gap-2.5">
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <div className="space-y-1 min-w-0">
-                    <div className="font-semibold">读取远程仓库目录树失败</div>
-                    <div className="text-[11px] opacity-90 break-words">{treeError}</div>
+                <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-300 theme-light:text-rose-700 flex flex-col gap-2.5">
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div className="space-y-1 min-w-0">
+                      <div className="font-semibold">
+                        {treeErrorKind === 'repo_not_found'
+                          ? '远程仓库不存在或无权限'
+                          : treeErrorKind === 'missing_branch'
+                            ? '目标分支不存在'
+                            : '读取远程仓库目录树失败'}
+                      </div>
+                      <div className="text-[11px] opacity-90 break-words">{treeError}</div>
+                    </div>
                   </div>
+                  {treeErrorKind === 'repo_not_found' && (
+                    <div className="flex flex-wrap items-center gap-2 pl-6">
+                      <button
+                        type="button"
+                        disabled={creatingRepo}
+                        onClick={() => void handleQuickCreateMissingRepo(true)}
+                        className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-600 disabled:opacity-50 text-white text-[11px] font-medium flex items-center gap-1"
+                      >
+                        <Lock className="w-3 h-3" />
+                        <span>{creatingRepo ? '正在创建...' : `创建私有仓库 ${selectedRepoFull}`}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={creatingRepo}
+                        onClick={() => void handleQuickCreateMissingRepo(false)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-800 theme-light:bg-white hover:bg-slate-700 theme-light:hover:bg-slate-100 border border-slate-600 theme-light:border-slate-300 text-slate-200 theme-light:text-slate-800 text-[11px] font-medium disabled:opacity-50"
+                      >
+                        创建公开仓库
+                      </button>
+                    </div>
+                  )}
+                  {treeErrorKind === 'missing_branch' && (
+                    <div className="flex flex-wrap items-center gap-2 pl-6">
+                      <button
+                        type="button"
+                        disabled={creatingBranch}
+                        onClick={() => void handleQuickCreateBranch(selectedBranch)}
+                        className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-600 disabled:opacity-50 text-white text-[11px] font-medium flex items-center gap-1"
+                      >
+                        <GitBranch className="w-3 h-3" />
+                        <span>{creatingBranch ? '正在创建...' : `创建分支 ${selectedBranch}`}</span>
+                      </button>
+                      {branches.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleSelectBranchChange(
+                              selectedRepoObj?.default_branch &&
+                                branches.includes(selectedRepoObj.default_branch)
+                                ? selectedRepoObj.default_branch
+                                : branches[0]
+                            )
+                          }
+                          className="px-3 py-1.5 rounded-lg bg-slate-800 theme-light:bg-white hover:bg-slate-700 theme-light:hover:bg-slate-100 border border-slate-600 theme-light:border-slate-300 text-slate-200 theme-light:text-slate-800 text-[11px] font-medium"
+                        >
+                          切换到{' '}
+                          {selectedRepoObj?.default_branch &&
+                          branches.includes(selectedRepoObj.default_branch)
+                            ? selectedRepoObj.default_branch
+                            : branches[0]}
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 

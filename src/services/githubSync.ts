@@ -609,30 +609,163 @@ export async function fetchGitHubRepo(
   return mapRepoItem(data);
 }
 
+export async function createGitHubRepo(params: {
+  token: string;
+  name: string;
+  owner?: string;
+  currentUserLogin?: string;
+  description?: string;
+  isPrivate?: boolean;
+  autoInit?: boolean;
+}): Promise<GitHubRepo> {
+  const cleanName = params.name.trim();
+  if (!cleanName) {
+    throw new Error('仓库名称不能为空');
+  }
+  const cleanOwner = params.owner?.trim();
+  const isOrgTarget = Boolean(
+    cleanOwner &&
+      params.currentUserLogin &&
+      cleanOwner.toLowerCase() !== params.currentUserLogin.toLowerCase()
+  );
+  const endpoint = isOrgTarget ? `/orgs/${encodeURIComponent(cleanOwner!)}/repos` : '/user/repos';
+  const resp = await githubApiFetch(params.token, endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: cleanName,
+      description: params.description?.trim() || 'Markdown notes workspace',
+      private: params.isPrivate ?? true,
+      auto_init: params.autoInit ?? true,
+    }),
+  });
+  const data = (await parseJsonSafe<Record<string, unknown>>(resp)) || {};
+  if (!resp.ok) {
+    throw new Error(String(data['message'] || '创建仓库失败（请确认 Token 拥有建库权限）'));
+  }
+  return mapRepoItem(data);
+}
+
 export async function createPrivateRepo(
   token: string,
   name: string,
   description?: string
 ): Promise<GitHubRepo> {
-  const cleanName = name.trim();
-  if (!cleanName) {
-    throw new Error('仓库名称不能为空');
-  }
-  const resp = await githubApiFetch(token, '/user/repos', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      name: cleanName,
-      description: description?.trim() || 'Markdown notes workspace',
-      private: true,
-      auto_init: true,
-    }),
+  return createGitHubRepo({
+    token,
+    name,
+    description,
+    isPrivate: true,
+    autoInit: true,
   });
-  const data = (await resp.json()) as Record<string, unknown>;
-  if (!resp.ok) {
-    throw new Error(String(data['message'] || '创建私有仓库失败（请确认 Token 拥有建库权限）'));
+}
+
+export async function createGitHubBranch(params: {
+  token: string;
+  owner: string;
+  repo: string;
+  branch: string;
+  fromBranch?: string;
+}): Promise<{ branch: string; fromBranch: string }> {
+  const targetBranch = params.branch.trim().replace(/^refs\/heads\//, '').replace(/^\/+|\/+$/g, '');
+  if (!targetBranch) {
+    throw new Error('分支名称不能为空');
   }
-  return mapRepoItem(data);
+  const cfg = getSavedGitProviderConfig();
+  const existingBranches = await fetchGitHubBranches(params.token, params.owner, params.repo);
+  if (existingBranches.length === 0) {
+    throw new Error(
+      `EMPTY_REPO: 仓库 ${params.owner}/${params.repo} 当前为空，尚无提交历史；请直接提交首个文件来创建分支 ${targetBranch}`
+    );
+  }
+  if (existingBranches.includes(targetBranch)) {
+    return { branch: targetBranch, fromBranch: targetBranch };
+  }
+
+  let baseBranch = params.fromBranch?.trim() || '';
+  if (!baseBranch || !existingBranches.includes(baseBranch)) {
+    const repoInfo = await fetchGitHubRepo(params.token, params.owner, params.repo).catch(() => null);
+    if (repoInfo?.default_branch && existingBranches.includes(repoInfo.default_branch)) {
+      baseBranch = repoInfo.default_branch;
+    } else {
+      baseBranch = existingBranches[0];
+    }
+  }
+
+  if (cfg.provider === 'gitea') {
+    const resp = await githubApiFetch(
+      params.token,
+      `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/branches`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          new_branch_name: targetBranch,
+          old_branch_name: baseBranch,
+        }),
+      }
+    );
+    const data = await parseJsonSafe<{ message?: string }>(resp);
+    if (!resp.ok) {
+      throw new Error(data?.message || `创建分支 ${targetBranch} 失败 (HTTP ${resp.status})`);
+    }
+    return { branch: targetBranch, fromBranch: baseBranch };
+  }
+
+  const refResp = await githubApiFetch(
+    params.token,
+    `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/git/ref/heads/${encodeGitHubPath(baseBranch)}`
+  );
+  const refData = await parseJsonSafe<{ object?: { sha?: string }; message?: string }>(refResp);
+  if (!refResp.ok || !refData?.object?.sha) {
+    throw new Error(refData?.message || `无法读取基准分支 ${baseBranch} 的 HEAD 提交`);
+  }
+
+  const createResp = await githubApiFetch(
+    params.token,
+    `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/git/refs`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ref: `refs/heads/${targetBranch}`,
+        sha: refData.object.sha,
+      }),
+    }
+  );
+  const createData = await parseJsonSafe<{ message?: string }>(createResp);
+  if (!createResp.ok) {
+    throw new Error(createData?.message || `创建分支 ${targetBranch} 失败 (HTTP ${createResp.status})`);
+  }
+  return { branch: targetBranch, fromBranch: baseBranch };
+}
+
+async function classifyNotFoundTreeError(
+  token: string,
+  owner: string,
+  repo: string,
+  branch: string
+): Promise<Error | null> {
+  try {
+    const branches = await fetchGitHubBranches(token, owner, repo);
+    if (branches.length === 0) {
+      return new Error('EMPTY_REPO: 该仓库当前为空，尚无提交历史');
+    }
+    if (!branches.includes(branch)) {
+      return new Error(
+        `MISSING_BRANCH: 分支 "${branch}" 不存在（现有分支：${branches.join(', ')}）`
+      );
+    }
+    return null;
+  } catch {
+    const repoOk = await fetchGitHubRepo(token, owner, repo)
+      .then(() => true)
+      .catch(() => false);
+    if (!repoOk) {
+      return new Error(`REPO_NOT_FOUND: 仓库 ${owner}/${repo} 不存在或无访问权限`);
+    }
+    return null;
+  }
 }
 
 function isEmptyRepoResponse(status: number, message?: string): boolean {
@@ -693,10 +826,8 @@ export async function fetchGitHubTreeWithDirs(
     throw new Error('EMPTY_REPO: 该仓库当前为空，尚无提交历史');
   }
   if (resp.status === 404) {
-    const branches = await fetchGitHubBranches(token, owner, repo).catch(() => null);
-    if (Array.isArray(branches) && branches.length === 0) {
-      throw new Error('EMPTY_REPO: 该仓库当前为空，尚无提交历史');
-    }
+    const classified = await classifyNotFoundTreeError(token, owner, repo, branch);
+    if (classified) throw classified;
   }
   if (!resp.ok || !data) {
     throw new Error(data?.message || `获取仓库目录树失败 (HTTP ${resp.status})`);
@@ -780,10 +911,8 @@ export async function fetchGitVaultTree(
     throw new Error('EMPTY_REPO: 该仓库当前为空，尚无提交历史');
   }
   if (resp.status === 404) {
-    const branches = await fetchGitHubBranches(token, owner, repo).catch(() => null);
-    if (Array.isArray(branches) && branches.length === 0) {
-      throw new Error('EMPTY_REPO: 该仓库当前为空，尚无提交历史');
-    }
+    const classified = await classifyNotFoundTreeError(token, owner, repo, branch);
+    if (classified) throw classified;
   }
   if (!resp.ok || !data) {
     throw new Error(data?.message || `获取加密仓库目录树失败 (HTTP ${resp.status})`);
@@ -1240,7 +1369,13 @@ export async function pushGitHubFile(params: {
   }
 
   if (!resp.ok) {
-    throw new Error(data?.message || `推送到远程仓库失败 (HTTP ${resp.status})`);
+    const rawMsg = data?.message || '';
+    if (resp.status === 404) {
+      throw new Error(
+        `仓库 ${params.owner}/${params.repo} 或分支 "${params.branch}" 不存在，请先创建仓库/分支后再推送`
+      );
+    }
+    throw new Error(rawMsg || `推送到远程仓库失败 (HTTP ${resp.status})`);
   }
 
   // Some Gitea/proxy setups return 200/201 with an omitted content.sha even though the commit succeeded.
@@ -3043,6 +3178,15 @@ export async function commitWorkspaceTreeChanges(params: {
         result.errors.push({
           path: `${owner}/${repo}@${branch}`,
           message: branchInitError || '无法读取远程分支状态，已安全中止提交',
+        });
+        continue;
+      }
+
+      const classified = await classifyNotFoundTreeError(params.token, owner, repo, branch);
+      if (classified && !isEmptyRepoError(classified)) {
+        result.errors.push({
+          path: `${owner}/${repo}@${branch}`,
+          message: classified.message.replace(/^(MISSING_BRANCH|REPO_NOT_FOUND):\s*/, ''),
         });
         continue;
       }
