@@ -1,12 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Ban,
   Check,
   CheckCircle2,
   ChevronDown,
   ClipboardCopy,
   Code2,
   Download,
+  Edit3,
   ExternalLink,
   FileText,
   History,
@@ -26,10 +28,13 @@ import {
   AGENT_PROMPT_PRESETS,
   AgentExecutionResult,
   AgentLogEntry,
+  DiffSegment,
   buildAgentSystemPrompt,
   executeAgentCommands,
   formatOutlineMarkdown,
   normalizeNewlines,
+  removeCommandBlockLines,
+  replaceCommandBlockLines,
 } from '../services/agentPatchEngine';
 import { getWorkspaceStorageKey } from '../services/workspace';
 
@@ -77,6 +82,42 @@ const SAMPLE_CONTEXT_TEMPLATE = `<<<CONTEXT>>>
 160
 <<<END>>>`;
 
+function renderVisibleText(text: string, highlightWhitespace: boolean): string {
+  if (!highlightWhitespace) return text;
+  return text.replace(/\n/g, '↵\n').replace(/ /g, '·');
+}
+
+function renderDiffSegments(
+  segments: DiffSegment[],
+  mode: 'both' | 'expected' | 'actual' = 'both'
+): React.ReactNode {
+  return segments.map((seg, i) => {
+    if (seg.kind === 'equal') {
+      return <span key={i}>{seg.text}</span>;
+    }
+    if (seg.kind === 'del') {
+      const cls =
+        mode === 'expected'
+          ? 'bg-amber-500/30 text-amber-100 theme-light:bg-amber-200 theme-light:text-amber-950 font-semibold rounded-[3px] px-0.5 ring-1 ring-amber-400/40'
+          : 'bg-rose-500/25 text-rose-200 theme-light:bg-rose-100 theme-light:text-rose-800 line-through decoration-rose-400/80 rounded-[3px] px-0.5';
+      return (
+        <span key={i} className={cls}>
+          {renderVisibleText(seg.text, mode !== 'both' || seg.text.trim() === '')}
+        </span>
+      );
+    }
+    const cls =
+      mode === 'actual'
+        ? 'bg-sky-500/30 text-sky-100 theme-light:bg-sky-200 theme-light:text-sky-950 font-semibold rounded-[3px] px-0.5 ring-1 ring-sky-400/40'
+        : 'bg-emerald-500/25 text-emerald-200 theme-light:bg-emerald-100 theme-light:text-emerald-800 rounded-[3px] px-0.5';
+    return (
+      <span key={i} className={cls}>
+        {renderVisibleText(seg.text, mode !== 'both' || seg.text.trim() === '')}
+      </span>
+    );
+  });
+}
+
 export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
   isOpen,
   onClose,
@@ -96,6 +137,14 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
+
+  // Inline per-block edit & skip state
+  const [skippedStartLines, setSkippedStartLines] = useState<Set<number>>(new Set());
+  const [editingLogId, setEditingLogId] = useState<string | null>(null);
+  const [editFind, setEditFind] = useState('');
+  const [editReplace, setEditReplace] = useState('');
+  const [editAnchorStart, setEditAnchorStart] = useState(false);
+  const [editAnchorEnd, setEditAnchorEnd] = useState(false);
 
   // Prompt generator state
   const [presetIndex, setPresetIndex] = useState(0);
@@ -120,6 +169,8 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
     setLogFilter('all');
     setMoreMenuOpen(false);
     setHistoryOpen(false);
+    setSkippedStartLines(new Set());
+    setEditingLogId(null);
     onExecutionSummaryChange?.(0, 0);
 
     if (docId) {
@@ -237,21 +288,29 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
     }
   };
 
-  const handleRun = (preview: boolean) => {
+  const handleRun = (
+    preview: boolean,
+    opts?: { commands?: string; skipLines?: Set<number>; keepFilter?: boolean }
+  ) => {
     if (!currentDoc) return;
     const before = currentDoc.content;
-    const result = executeAgentCommands(before, commandsText, {
+    const activeCommands = opts?.commands ?? commandsText;
+    const activeSkipLines = opts?.skipLines ?? skippedStartLines;
+    const result = executeAgentCommands(before, activeCommands, {
       preview,
       useRegex,
+      skipStartLines: activeSkipLines,
     });
     setExecResult(result);
     onExecutionSummaryChange?.(result.summary.err, result.summary.warn);
 
     // Focus filter directly on problems when errors/warnings occur, otherwise show all
-    if (result.summary.err > 0 || result.summary.warn > 0) {
-      setLogFilter('issues');
-    } else {
-      setLogFilter('all');
+    if (!opts?.keepFilter) {
+      if (result.summary.err > 0 || result.summary.warn > 0) {
+        setLogFilter('issues');
+      } else {
+        setLogFilter('all');
+      }
     }
 
     if (!preview && result.changed) {
@@ -280,6 +339,91 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
         `检查完成：成功 ${result.summary.ok} · 警告 ${result.summary.warn} · 失败 ${result.summary.err}`
       );
     }
+  };
+
+  const shiftSkippedLines = (
+    prev: Set<number>,
+    pivotStartLine: number,
+    oldEndLine: number,
+    delta: number
+  ): Set<number> => {
+    const next = new Set<number>();
+    prev.forEach((line) => {
+      if (line >= pivotStartLine && line <= oldEndLine) return;
+      if (line > oldEndLine) {
+        next.add(line + delta);
+      } else {
+        next.add(line);
+      }
+    });
+    return next;
+  };
+
+  const openInlineEditor = (log: AgentLogEntry, overrideFind?: string) => {
+    if (!log.startLine || !log.endLine) return;
+    setEditingLogId(log.id);
+    setEditFind(overrideFind !== undefined ? overrideFind : (log.rawFind ?? ''));
+    setEditReplace(log.rawReplace ?? '');
+    setEditAnchorStart(Boolean(log.anchorStart));
+    setEditAnchorEnd(Boolean(log.anchorEnd));
+  };
+
+  const handleSaveInlineEdit = (log: AgentLogEntry) => {
+    if (!log.startLine || !log.endLine) return;
+    const oldLineCount = normalizeNewlines(commandsText).split('\n').length;
+    const nextCommands = replaceCommandBlockLines(
+      commandsText,
+      log.startLine,
+      log.endLine,
+      editFind,
+      editReplace,
+      editAnchorStart,
+      editAnchorEnd
+    );
+    const newLineCount = normalizeNewlines(nextCommands).split('\n').length;
+    const nextSkipped = shiftSkippedLines(
+      skippedStartLines,
+      log.startLine,
+      log.endLine,
+      newLineCount - oldLineCount
+    );
+    setCommandsText(nextCommands);
+    setSkippedStartLines(nextSkipped);
+    setEditingLogId(null);
+    handleRun(true, { commands: nextCommands, skipLines: nextSkipped, keepFilter: true });
+    flashFeedback(`已更新 ${log.tag} 并重新检查`);
+  };
+
+  const handleToggleSkip = (log: AgentLogEntry) => {
+    if (!log.startLine) return;
+    const nextSkipped = new Set<number>(skippedStartLines);
+    const wasSkipped = nextSkipped.has(log.startLine);
+    if (wasSkipped) {
+      nextSkipped.delete(log.startLine);
+    } else {
+      nextSkipped.add(log.startLine);
+    }
+    setSkippedStartLines(nextSkipped);
+    handleRun(true, { skipLines: nextSkipped, keepFilter: true });
+    flashFeedback(wasSkipped ? `已恢复 ${log.tag}` : `已跳过 ${log.tag}`);
+  };
+
+  const handleRemoveBlock = (log: AgentLogEntry) => {
+    if (!log.startLine || !log.endLine) return;
+    const oldLineCount = normalizeNewlines(commandsText).split('\n').length;
+    const nextCommands = removeCommandBlockLines(commandsText, log.startLine, log.endLine);
+    const newLineCount = normalizeNewlines(nextCommands).split('\n').length;
+    const nextSkipped = shiftSkippedLines(
+      skippedStartLines,
+      log.startLine,
+      log.endLine,
+      newLineCount - oldLineCount
+    );
+    setCommandsText(nextCommands);
+    setSkippedStartLines(nextSkipped);
+    setEditingLogId(null);
+    handleRun(true, { commands: nextCommands, skipLines: nextSkipped, keepFilter: true });
+    flashFeedback(`已删除 ${log.tag} 并重新检查`);
   };
 
   const handleUndo = () => {
@@ -634,7 +778,7 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
                   }
                 }}
                 spellCheck={false}
-                placeholder={`在此粘贴 AI 输出的 <<<FIND>>> / <<<REPLACE>>> / <<<END>>> 指令块\n快捷键：Ctrl/Cmd+Shift+Enter 检查 · Ctrl/Cmd+Enter 应用`}
+                placeholder={`在此粘贴 AI 输出的指令块（支持 \`\`\`text 代码围栏、多文件 <<<FILE: 文件名>>>、以及 <<<SOF>>> / <<<EOF>>> 首尾锚点）\n快捷键：Ctrl/Cmd+Shift+Enter 检查 · Ctrl/Cmd+Enter 应用`}
                 className="flex-1 min-h-28 w-full p-3 rounded-xl bg-slate-950 theme-light:bg-slate-50 border border-slate-800 theme-light:border-slate-200 text-xs font-mono leading-[19.5px] text-slate-200 theme-light:text-slate-900 focus:outline-none focus:border-violet-500 resize-none"
               />
 
@@ -645,6 +789,8 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
                     onClick={() => {
                       setCommandsText('');
                       setExecResult(null);
+                      setSkippedStartLines(new Set());
+                      setEditingLogId(null);
                       onExecutionSummaryChange?.(0, 0);
                     }}
                     disabled={!commandsText.trim()}
@@ -792,7 +938,7 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
                     <Terminal className="w-5 h-5 opacity-40" />
                     <p>粘贴指令并点击「应用修改」或「检查」。</p>
                     <p className="text-[11px] text-slate-600 theme-light:text-slate-400">
-                      报错时可一键复制精简回显给 AI，或直接点「定位原文 / 定位指令」自己修改。
+                      报错时会高亮显示真实差异字符（不省略），支持一键采用原文片段、手动编辑或跳过单条替换。
                     </p>
                   </div>
                 ) : filteredLogs.length === 0 ? (
@@ -800,97 +946,299 @@ export const AgentReplaceModal: React.FC<AgentReplaceModalProps> = ({
                     当前筛选下暂无条目
                   </div>
                 ) : (
-                  filteredLogs.map((log) => (
-                    <div
-                      key={log.id}
-                      className="px-4 py-2.5 text-xs hover:bg-slate-900/40 theme-light:hover:bg-white transition-colors space-y-1.5"
-                    >
-                      <div className="flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap">
-                        <div className="flex items-center gap-2 min-w-0">
-                          {log.type === 'ok' && (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 theme-light:text-emerald-600 shrink-0" />
-                          )}
-                          {log.type === 'warn' && (
-                            <AlertTriangle className="w-3.5 h-3.5 text-amber-400 theme-light:text-amber-600 shrink-0" />
-                          )}
-                          {log.type === 'err' && (
-                            <XCircle className="w-3.5 h-3.5 text-rose-400 theme-light:text-rose-600 shrink-0" />
-                          )}
-                          {log.type === 'info' && (
-                            <Info className="w-3.5 h-3.5 text-sky-400 theme-light:text-sky-600 shrink-0" />
-                          )}
-                          <span className="font-mono font-semibold text-slate-200 theme-light:text-slate-800 shrink-0 tabular-nums">
-                            {log.tag}
-                          </span>
-                          <span className="text-slate-300 theme-light:text-slate-700 truncate">
-                            {log.message}
-                          </span>
-                        </div>
+                  filteredLogs.map((log) => {
+                    const isEditing = editingLogId === log.id;
+                    const canEditBlock =
+                      log.kind === 'replace' && Boolean(log.startLine && log.endLine);
 
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {log.hitLine && (
-                            <button
-                              type="button"
-                              onClick={() => handlePeekFromLog(log)}
-                              title="暂隐工作台，跳转到主界面原文对应位置"
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800/80 hover:bg-sky-500/20 theme-light:bg-slate-100 theme-light:hover:bg-sky-50 text-sky-300 theme-light:text-sky-700 text-[11px] font-medium whitespace-nowrap transition-colors"
-                            >
-                              <ExternalLink className="w-3 h-3" />
-                              <span className="tabular-nums">
-                                {log.type === 'ok' ? '看原文' : '定位原文'} L{log.hitLine}
+                    return (
+                      <div
+                        key={log.id}
+                        className={`px-4 py-2.5 text-xs transition-colors space-y-2 ${
+                          log.skipped
+                            ? 'opacity-65 bg-slate-900/20 theme-light:bg-slate-100/60'
+                            : 'hover:bg-slate-900/40 theme-light:hover:bg-white'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                            {log.skipped ? (
+                              <Ban className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                            ) : log.type === 'ok' ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 theme-light:text-emerald-600 shrink-0" />
+                            ) : log.type === 'warn' ? (
+                              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 theme-light:text-amber-600 shrink-0" />
+                            ) : log.type === 'err' ? (
+                              <XCircle className="w-3.5 h-3.5 text-rose-400 theme-light:text-rose-600 shrink-0" />
+                            ) : (
+                              <Info className="w-3.5 h-3.5 text-sky-400 theme-light:text-sky-600 shrink-0" />
+                            )}
+                            <span className="font-mono font-semibold text-slate-200 theme-light:text-slate-800 shrink-0 tabular-nums">
+                              {log.tag}
+                            </span>
+                            {log.fileLabel && (
+                              <span className="px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 theme-light:bg-violet-50 theme-light:text-violet-700 font-mono text-[10px] max-w-44 truncate">
+                                {log.fileLabel}
                               </span>
-                            </button>
-                          )}
+                            )}
+                            {log.anchorNote && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-medium whitespace-nowrap ${
+                                  log.anchorWarn
+                                    ? 'bg-amber-500/15 text-amber-300 theme-light:bg-amber-50 theme-light:text-amber-700'
+                                    : 'bg-sky-500/15 text-sky-300 theme-light:bg-sky-50 theme-light:text-sky-700'
+                                }`}
+                              >
+                                {log.anchorNote}
+                              </span>
+                            )}
+                            <span className="text-slate-300 theme-light:text-slate-700 break-words">
+                              {log.message}
+                            </span>
+                          </div>
 
-                          {log.cmdLine && (log.type === 'err' || log.type === 'warn') && (
-                            <button
-                              type="button"
-                              onClick={() => jumpToCommandLine(log.cmdLine!)}
-                              title="定位到上方指令输入框对应行自行修改"
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800/80 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:hover:bg-slate-200 text-slate-300 theme-light:text-slate-700 text-[11px] whitespace-nowrap transition-colors"
-                            >
-                              <Code2 className="w-3 h-3" />
-                              <span className="tabular-nums">指令 L{log.cmdLine}</span>
-                            </button>
-                          )}
+                          <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                            {canEditBlock && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  isEditing ? setEditingLogId(null) : openInlineEditor(log)
+                                }
+                                title="手动编辑这条替换指令的 FIND / REPLACE"
+                                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors ${
+                                  isEditing
+                                    ? 'bg-violet-500/25 text-violet-200 theme-light:bg-violet-100 theme-light:text-violet-800'
+                                    : 'bg-slate-800/80 hover:bg-violet-500/20 theme-light:bg-slate-100 theme-light:hover:bg-violet-50 text-violet-300 theme-light:text-violet-700'
+                                }`}
+                              >
+                                <Edit3 className="w-3 h-3" />
+                                <span>{isEditing ? '收起编辑' : '手动编辑'}</span>
+                              </button>
+                            )}
 
-                          {log.copyText && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void copyText(log.copyText!, log.id, '已复制该条回显')
-                              }
-                              className="px-2 py-1 rounded-md bg-slate-800/80 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:hover:bg-slate-200 text-slate-300 theme-light:text-slate-700 text-[11px] whitespace-nowrap transition-colors"
-                            >
-                              {copiedKey === log.id ? '已复制' : '复制'}
-                            </button>
-                          )}
+                            {canEditBlock && !isEditing && (
+                              <button
+                                type="button"
+                                onClick={() => handleToggleSkip(log)}
+                                title={log.skipped ? '恢复执行此替换块' : '本次跳过此替换块'}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800/80 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:hover:bg-slate-200 text-slate-300 theme-light:text-slate-700 text-[11px] whitespace-nowrap transition-colors"
+                              >
+                                <Ban className="w-3 h-3" />
+                                <span>{log.skipped ? '恢复' : '跳过'}</span>
+                              </button>
+                            )}
+
+                            {log.hitLine && (
+                              <button
+                                type="button"
+                                onClick={() => handlePeekFromLog(log)}
+                                title="暂隐工作台，跳转到主界面原文对应位置"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800/80 hover:bg-sky-500/20 theme-light:bg-slate-100 theme-light:hover:bg-sky-50 text-sky-300 theme-light:text-sky-700 text-[11px] font-medium whitespace-nowrap transition-colors"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span className="tabular-nums">
+                                  {log.type === 'ok' ? '看原文' : '定位原文'} L{log.hitLine}
+                                </span>
+                              </button>
+                            )}
+
+                            {log.cmdLine && (log.type === 'err' || log.type === 'warn') && (
+                              <button
+                                type="button"
+                                onClick={() => jumpToCommandLine(log.cmdLine!)}
+                                title="定位到上方指令输入框对应行自行修改"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800/80 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:hover:bg-slate-200 text-slate-300 theme-light:text-slate-700 text-[11px] whitespace-nowrap transition-colors"
+                              >
+                                <Code2 className="w-3 h-3" />
+                                <span className="tabular-nums">指令 L{log.cmdLine}</span>
+                              </button>
+                            )}
+
+                            {log.copyText && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void copyText(log.copyText!, log.id, '已复制该条回显')
+                                }
+                                className="px-2 py-1 rounded-md bg-slate-800/80 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:hover:bg-slate-200 text-slate-300 theme-light:text-slate-700 text-[11px] whitespace-nowrap transition-colors"
+                              >
+                                {copiedKey === log.id ? '已复制' : '复制'}
+                              </button>
+                            )}
+                          </div>
                         </div>
+
+                        {/* Focused character-level inline diff (never elides changed characters) */}
+                        {log.inlineDiff && log.inlineDiff.length > 0 && !log.skipped && (
+                          <div className="ml-5 px-2.5 py-1.5 rounded-lg bg-slate-950/75 theme-light:bg-white border border-slate-800/80 theme-light:border-slate-200 font-mono text-[11px] leading-relaxed text-slate-300 theme-light:text-slate-700 whitespace-pre-wrap break-words">
+                            {renderDiffSegments(log.inlineDiff, 'both')}
+                          </div>
+                        )}
+
+                        {/* Prominent mismatch diagnosis (never truncates or omits the diff) */}
+                        {log.diagnosis && !isEditing && (
+                          <div className="ml-5 p-2.5 rounded-lg bg-rose-950/25 theme-light:bg-rose-50/70 border border-rose-500/30 theme-light:border-rose-200 space-y-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {log.diagnosis.reasons.map((r, ri) => (
+                                  <span
+                                    key={ri}
+                                    className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-200 theme-light:bg-rose-100 theme-light:text-rose-800 text-[10px] font-medium"
+                                  >
+                                    {r}
+                                  </span>
+                                ))}
+                                <span className="text-[10px] font-mono text-slate-400 theme-light:text-slate-600 tabular-nums">
+                                  行 {log.diagnosis.line} 列 {log.diagnosis.col}
+                                  {log.diagnosis.matchCount && log.diagnosis.matchCount > 1
+                                    ? ` · 忽略格式命中 ${log.diagnosis.matchCount} 处`
+                                    : ''}
+                                </span>
+                              </div>
+
+                              {canEditBlock && log.diagnosis.actualExactSpan && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openInlineEditor(log, log.diagnosis!.actualExactSpan)
+                                  }
+                                  className="px-2 py-0.5 rounded-md bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/35 text-amber-200 theme-light:bg-amber-100 theme-light:text-amber-900 text-[10px] font-medium whitespace-nowrap transition-colors"
+                                >
+                                  用原文片段填入编辑
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="space-y-1 font-mono text-[11px] leading-relaxed">
+                              <div className="flex items-start gap-2">
+                                <span className="shrink-0 w-8 text-[10px] text-amber-300 theme-light:text-amber-700 font-sans pt-0.5">
+                                  指令
+                                </span>
+                                <div className="flex-1 min-w-0 px-2 py-1 rounded bg-slate-950/85 theme-light:bg-white border border-slate-800/80 theme-light:border-slate-200 text-slate-200 theme-light:text-slate-800 whitespace-pre-wrap break-words">
+                                  {renderDiffSegments(log.diagnosis.expectedSegments, 'expected')}
+                                </div>
+                              </div>
+                              <div className="flex items-start gap-2">
+                                <span className="shrink-0 w-8 text-[10px] text-sky-300 theme-light:text-sky-700 font-sans pt-0.5">
+                                  原文
+                                </span>
+                                <div className="flex-1 min-w-0 px-2 py-1 rounded bg-slate-950/85 theme-light:bg-white border border-slate-800/80 theme-light:border-slate-200 text-slate-200 theme-light:text-slate-800 whitespace-pre-wrap break-words">
+                                  {renderDiffSegments(log.diagnosis.actualSegments, 'actual')}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Inline Manual Editor for a Single Block */}
+                        {isEditing && canEditBlock && (
+                          <div className="ml-5 p-3 rounded-xl bg-slate-950/90 theme-light:bg-white border border-violet-500/40 space-y-2.5">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <span className="text-[11px] font-semibold text-violet-300 theme-light:text-violet-700">
+                                编辑 {log.tag}（保留 ** / 空格 / 换行原样）
+                              </span>
+                              <div className="flex items-center gap-3 text-[11px] text-slate-300 theme-light:text-slate-700">
+                                <label className="inline-flex items-center gap-1 cursor-pointer select-none">
+                                  <input
+                                    type="checkbox"
+                                    checked={editAnchorStart}
+                                    onChange={(e) => setEditAnchorStart(e.target.checked)}
+                                    className="accent-violet-500"
+                                  />
+                                  <span className="font-mono text-[10px]">SOF(文首)</span>
+                                </label>
+                                <label className="inline-flex items-center gap-1 cursor-pointer select-none">
+                                  <input
+                                    type="checkbox"
+                                    checked={editAnchorEnd}
+                                    onChange={(e) => setEditAnchorEnd(e.target.checked)}
+                                    className="accent-violet-500"
+                                  />
+                                  <span className="font-mono text-[10px]">EOF(文尾)</span>
+                                </label>
+                              </div>
+                            </div>
+
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <label className="text-[10px] font-mono text-slate-400">
+                                  FIND（建议保留少量前后文防重复替换）
+                                </label>
+                                {log.diagnosis?.actualExactSpan &&
+                                  editFind !== log.diagnosis.actualExactSpan && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditFind(log.diagnosis!.actualExactSpan!)}
+                                      className="text-[10px] text-amber-300 theme-light:text-amber-700 hover:underline whitespace-nowrap"
+                                    >
+                                      采用原文片段
+                                    </button>
+                                  )}
+                              </div>
+                              <textarea
+                                value={editFind}
+                                onChange={(e) => setEditFind(e.target.value)}
+                                rows={Math.min(8, Math.max(2, editFind.split('\n').length + 1))}
+                                spellCheck={false}
+                                className="w-full p-2 rounded-lg bg-slate-900 theme-light:bg-slate-50 border border-slate-700 theme-light:border-slate-300 font-mono text-[11px] leading-relaxed text-slate-100 theme-light:text-slate-900 focus:outline-none focus:border-violet-500 resize-y"
+                              />
+                            </div>
+
+                            <div className="space-y-1">
+                              <label className="text-[10px] font-mono text-slate-400">
+                                REPLACE
+                              </label>
+                              <textarea
+                                value={editReplace}
+                                onChange={(e) => setEditReplace(e.target.value)}
+                                rows={Math.min(8, Math.max(2, editReplace.split('\n').length + 1))}
+                                spellCheck={false}
+                                className="w-full p-2 rounded-lg bg-slate-900 theme-light:bg-slate-50 border border-slate-700 theme-light:border-slate-300 font-mono text-[11px] leading-relaxed text-slate-100 theme-light:text-slate-900 focus:outline-none focus:border-violet-500 resize-y"
+                              />
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 pt-0.5">
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveBlock(log)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] text-rose-400 hover:bg-rose-500/15 transition-colors"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>删除此块</span>
+                              </button>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingLogId(null)}
+                                  className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 theme-light:bg-slate-100 theme-light:hover:bg-slate-200 text-slate-300 theme-light:text-slate-700 text-[11px]"
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveInlineEdit(log)}
+                                  className="px-3 py-1 rounded-md bg-violet-600 hover:bg-violet-500 text-white text-[11px] font-semibold"
+                                >
+                                  保存并重检
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {log.detail && !log.diagnosis && (
+                          <details className="ml-5" open={log.type === 'err'}>
+                            <summary className="cursor-pointer text-[11px] text-slate-500 hover:text-slate-300 theme-light:hover:text-slate-700 select-none w-fit">
+                              {log.type === 'err' ? '近似原文诊断' : '查看详情'}
+                            </summary>
+                            <pre className="mt-1.5 p-2.5 rounded-lg bg-slate-950/90 theme-light:bg-white border border-slate-800 theme-light:border-slate-200 text-[11px] font-mono text-slate-300 theme-light:text-slate-800 whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
+                              {log.detail}
+                            </pre>
+                          </details>
+                        )}
                       </div>
-
-                      {log.diff && (
-                        <div className="ml-5 font-mono text-[11px] text-slate-400 theme-light:text-slate-600 flex flex-col gap-0.5">
-                          <div className="text-rose-400/90 theme-light:text-rose-600 truncate">
-                            - {log.diff.del}
-                          </div>
-                          <div className="text-emerald-400/90 theme-light:text-emerald-700 truncate">
-                            + {log.diff.add || '(空)'}
-                          </div>
-                        </div>
-                      )}
-
-                      {log.detail && (
-                        <details className="ml-5" open={log.type === 'err'}>
-                          <summary className="cursor-pointer text-[11px] text-slate-500 hover:text-slate-300 theme-light:hover:text-slate-700 select-none w-fit">
-                            {log.type === 'err' ? '近似原文诊断' : '查看详情'}
-                          </summary>
-                          <pre className="mt-1.5 p-2.5 rounded-lg bg-slate-950/90 theme-light:bg-white border border-slate-800 theme-light:border-slate-200 text-[11px] font-mono text-slate-300 theme-light:text-slate-800 whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
-                            {log.detail}
-                          </pre>
-                        </details>
-                      )}
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </section>

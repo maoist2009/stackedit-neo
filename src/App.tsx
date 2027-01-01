@@ -16,6 +16,7 @@ import {
 import { StorageService } from './services/storage';
 import {
   createWorkspace,
+  DEFAULT_WORKSPACE_ID,
   getActiveWorkspace,
   getWorkspaces,
   isLocalWipeInProgress,
@@ -84,6 +85,16 @@ import { VaultModalMode, VaultPassphraseModal } from './components/VaultPassphra
 import { ShareModal } from './components/ShareModal';
 import { JoinWorkspaceModal } from './components/JoinWorkspaceModal';
 import { PublicDocViewer } from './components/PublicDocViewer';
+import { WelcomeGuidePage } from './components/WelcomeGuidePage';
+import {
+  buildMissingTutorialItems,
+  loadOnboardingState,
+  OnboardingState,
+  saveOnboardingState,
+  TUTORIAL_TRACKS,
+  TutorialLesson,
+  TutorialQuickAction,
+} from './data/tutorialFramework';
 import {
   parsePublicDocViewParam,
   parseWorkspaceJoinParam,
@@ -165,6 +176,16 @@ export default function App() {
   const [isResetModalOpen, setIsResetModalOpen] = useState(false);
   const [isGitHubModalOpen, setIsGitHubModalOpen] = useState(false);
   const [isAgentModalOpen, setIsAgentModalOpen] = useState(false);
+  const [onboardingState, setOnboardingState] = useState<OnboardingState>(() =>
+    loadOnboardingState()
+  );
+  const [isWelcomeGuideOpen, setIsWelcomeGuideOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    if (parseWorkspaceJoinParam(window.location.search)) return false;
+    if (parsePublicDocViewParam(window.location.search)) return false;
+    if (getActiveWorkspace().id !== DEFAULT_WORKSPACE_ID) return false;
+    return !loadOnboardingState().seen;
+  });
   const [agentPeekState, setAgentPeekState] = useState<{
     label: string;
     errorCount: number;
@@ -3017,7 +3038,150 @@ export default function App() {
     setSettings(StorageService.getSettings());
     setSnapshots([]);
     setActiveDocId('doc-welcome');
+    if (activeWorkspace.id === DEFAULT_WORKSPACE_ID) {
+      const resetState = loadOnboardingState();
+      setOnboardingState(resetState);
+      setIsWelcomeGuideOpen(true);
+    }
   };
+
+  const handleUpdateOnboardingState = useCallback((next: OnboardingState) => {
+    setOnboardingState(next);
+    saveOnboardingState(next);
+  }, []);
+
+  const handleCloseWelcomeGuide = useCallback(
+    (dontShowAgain: boolean) => {
+      setIsWelcomeGuideOpen(false);
+      if (dontShowAgain) {
+        setOnboardingState((prev) => {
+          const next: OnboardingState = {
+            ...prev,
+            seen: true,
+            dismissedAt: Date.now(),
+          };
+          saveOnboardingState(next);
+          return next;
+        });
+      }
+    },
+    []
+  );
+
+  const handleRestoreAllTutorials = useCallback((): number => {
+    const { nextDocs, nextFolders, addedDocs, addedFolders } = buildMissingTutorialItems(
+      latestDocsRef.current,
+      latestFoldersRef.current
+    );
+    if (addedFolders > 0) {
+      latestFoldersRef.current = nextFolders;
+      setFolders(nextFolders);
+      StorageService.saveFolders(nextFolders);
+    }
+    if (addedDocs > 0) {
+      latestDocsRef.current = nextDocs;
+      setDocs(nextDocs);
+      StorageService.saveDocs(nextDocs);
+    }
+    return addedDocs;
+  }, []);
+
+  const handleOpenTutorialDoc = useCallback((lesson: TutorialLesson) => {
+    const track = TUTORIAL_TRACKS.find((t) => t.id === lesson.trackId);
+    const folderId = track?.folderId || 'folder-guides';
+
+    if (!latestFoldersRef.current.some((f) => f.id === folderId) && track) {
+      const nextFolders = [
+        ...latestFoldersRef.current,
+        { id: track.folderId, name: track.folderName, createdAt: Date.now() },
+      ];
+      latestFoldersRef.current = nextFolders;
+      setFolders(nextFolders);
+      StorageService.saveFolders(nextFolders);
+    }
+
+    const existing = latestDocsRef.current.find((d) => d.id === lesson.docId);
+    if (existing) {
+      if (existing.trashed) {
+        const restored = latestDocsRef.current.map((d) =>
+          d.id === lesson.docId ? { ...d, trashed: false, updatedAt: Date.now() } : d
+        );
+        latestDocsRef.current = restored;
+        setDocs(restored);
+        StorageService.saveDocs(restored);
+      }
+    } else {
+      const now = Date.now();
+      const newDoc: DocItem = {
+        id: lesson.docId,
+        title: `${lesson.chapter} · ${lesson.title}`,
+        folderId,
+        createdAt: now,
+        updatedAt: now,
+        content: lesson.content,
+      };
+      const nextDocs = [newDoc, ...latestDocsRef.current];
+      latestDocsRef.current = nextDocs;
+      setDocs(nextDocs);
+      StorageService.saveDocs(nextDocs);
+    }
+
+    setActiveDocId(lesson.docId);
+    setOnboardingState((prev) => {
+      const nextLessons = prev.completedLessons.includes(lesson.id)
+        ? prev.completedLessons
+        : [...prev.completedLessons, lesson.id];
+      const next: OnboardingState = {
+        ...prev,
+        seen: true,
+        completedLessons: nextLessons,
+        dismissedAt: Date.now(),
+      };
+      saveOnboardingState(next);
+      return next;
+    });
+    setIsWelcomeGuideOpen(false);
+  }, []);
+
+  const handleGuideQuickAction = useCallback(
+    (action: TutorialQuickAction, lesson?: TutorialLesson) => {
+      if (action === 'open-doc' && lesson) {
+        handleOpenTutorialDoc(lesson);
+        return;
+      }
+      if (action === 'open-shortcuts') {
+        handleCloseWelcomeGuide(false);
+        setIsShortcutsModalOpen(true);
+        return;
+      }
+      handleCloseWelcomeGuide(true);
+      if (action === 'open-new-doc') {
+        const now = Date.now();
+        const currentDocs = latestDocsRef.current;
+        const newDoc: DocItem = {
+          id: 'doc-' + now + '-' + Math.random().toString(36).substring(2, 6),
+          title: '未命名文档 ' + (currentDocs.length + 1),
+          content: '# 未命名文档\n\n开始记录你的精彩灵感...\n',
+          createdAt: now,
+          updatedAt: now,
+        };
+        const updated = [newDoc, ...currentDocs];
+        latestDocsRef.current = updated;
+        setDocs(updated);
+        StorageService.saveDocs(updated);
+        setActiveDocId(newDoc.id);
+        setPendingRenameDocId(newDoc.id);
+      } else if (action === 'open-git') {
+        setIsGitHubModalOpen(true);
+      } else if (action === 'open-workspace') {
+        setWorkspaceModalTab('list');
+        setWorkspaceModalOpen(true);
+      } else if (action === 'open-agent') {
+        setIsAgentModalOpen(true);
+      }
+    },
+    [handleCloseWelcomeGuide, handleOpenTutorialDoc]
+  );
 
   const restoreMainUiShell = useCallback((clearHighlight = true) => {
     if (clearHighlight) {
@@ -3623,6 +3787,7 @@ export default function App() {
                 : '当前没有可清理的自动历史'
             );
           }}
+          onOpenGuide={() => setIsWelcomeGuideOpen(true)}
         />
       </div>
 
@@ -3876,6 +4041,21 @@ export default function App() {
           }}
         />
       )}
+      <WelcomeGuidePage
+        isOpen={isWelcomeGuideOpen}
+        mode={settings.mode}
+        theme={settings.theme}
+        onboardingState={onboardingState}
+        onUpdateOnboardingState={handleUpdateOnboardingState}
+        onChangeMode={(nextMode) => setSettings((prev) => ({ ...prev, mode: nextMode }))}
+        onToggleTheme={() =>
+          setSettings((prev) => ({ ...prev, theme: prev.theme === 'dark' ? 'light' : 'dark' }))
+        }
+        onClose={handleCloseWelcomeGuide}
+        onOpenTutorialDoc={handleOpenTutorialDoc}
+        onRestoreAllTutorials={handleRestoreAllTutorials}
+        onRunQuickAction={handleGuideQuickAction}
+      />
     </div>
   );
 }

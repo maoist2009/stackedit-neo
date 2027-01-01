@@ -5,6 +5,7 @@ import {
   Upload,
   Settings,
   BarChart2,
+  BookOpen,
   HelpCircle,
   HardDrive,
   Copy,
@@ -80,6 +81,7 @@ interface RightSidebarProps {
   onQuickSaveSnapshot?: () => void;
   onOpenHistoryViewer?: (target: HistoryViewerTarget) => void;
   onClearAutoSnapshots?: () => void;
+  onOpenGuide?: () => void;
 }
 
 type TopTab = 'outline' | 'history' | 'menu';
@@ -126,6 +128,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   onQuickSaveSnapshot,
   onOpenHistoryViewer,
   onClearAutoSnapshots,
+  onOpenGuide,
 }) => {
   const [topTab, setTopTab] = useState<TopTab>('outline');
   const [subPanel, setSubPanel] = useState<MenuSubPanel>(null);
@@ -801,6 +804,14 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
 
               {/* Group 3: Help */}
               <div className="pt-1.5">
+                {onOpenGuide && (
+                  <MenuRow
+                    icon={<BookOpen className="w-4 h-4" />}
+                    title="使用指引与教程"
+                    subtitle="首开导览、教程目录与快速开始"
+                    onClick={onOpenGuide}
+                  />
+                )}
                 <MenuRow
                   icon={<HelpCircle className="w-4 h-4" />}
                   title="Markdown 速查"

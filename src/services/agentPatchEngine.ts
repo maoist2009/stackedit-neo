@@ -2,6 +2,9 @@ export interface AgentSearchCmd {
   type: 'search';
   idx: number;
   line: number;
+  startLine: number;
+  endLine: number;
+  fileLabel?: string;
   query: string;
 }
 
@@ -9,6 +12,9 @@ export interface AgentContextCmd {
   type: 'context';
   idx: number;
   line: number;
+  startLine: number;
+  endLine: number;
+  fileLabel?: string;
   anchor: string;
   occurrence: string;
   radius: string;
@@ -18,6 +24,11 @@ export interface AgentReplaceCmd {
   type: 'replace';
   idx: number;
   line: number;
+  startLine: number;
+  endLine: number;
+  fileLabel?: string;
+  anchorStart?: boolean;
+  anchorEnd?: boolean;
   find: string;
   replace: string;
 }
@@ -34,6 +45,24 @@ export type ParsedAgentBlock =
   | AgentContextCmd
   | AgentReplaceCmd
   | AgentSyntaxError;
+
+export interface DiffSegment {
+  kind: 'equal' | 'del' | 'add';
+  text: string;
+}
+
+export interface AgentMismatchDiagnosis {
+  reasons: string[];
+  line: number;
+  col: number;
+  expectedSegments: DiffSegment[];
+  actualSegments: DiffSegment[];
+  /** Exact span from the original article that matched after normalization (for user review / one-click adopt). */
+  actualExactSpan?: string;
+  matchCount?: number;
+  anchorStart?: boolean;
+  anchorEnd?: boolean;
+}
 
 export interface AgentSearchHit {
   index: number;
@@ -63,6 +92,8 @@ export interface AgentTodoItem {
   hitLine?: number;
   hitSnippet?: string;
   cmdLine?: number;
+  startLine?: number;
+  endLine?: number;
 }
 
 export interface AgentLogEntry {
@@ -75,11 +106,21 @@ export interface AgentLogEntry {
   detail?: string;
   copyText?: string;
   diff?: { del: string; add: string };
+  inlineDiff?: DiffSegment[];
+  diagnosis?: AgentMismatchDiagnosis;
   rawFind?: string;
   rawReplace?: string;
+  anchorStart?: boolean;
+  anchorEnd?: boolean;
+  anchorNote?: string;
+  anchorWarn?: boolean;
+  fileLabel?: string;
+  skipped?: boolean;
   hitLine?: number;
   hitSnippet?: string;
   cmdLine?: number;
+  startLine?: number;
+  endLine?: number;
 }
 
 export interface AgentOutlineItem {
@@ -182,13 +223,417 @@ export function formatOutlineMarkdown(rawText: string, detailed: boolean): strin
     .join('\n');
 }
 
+function pushDiffSegment(out: DiffSegment[], kind: DiffSegment['kind'], text: string): void {
+  if (!text) return;
+  const last = out[out.length - 1];
+  if (last && last.kind === kind) {
+    last.text += text;
+  } else {
+    out.push({ kind, text });
+  }
+}
+
+/**
+ * Character-level diff with common prefix/suffix trimming and bounded LCS for the changed core.
+ * Never silently hides differing characters.
+ */
+export function computeInlineDiff(expected: string, actual: string): DiffSegment[] {
+  if (expected === actual) {
+    return expected ? [{ kind: 'equal', text: expected }] : [];
+  }
+  const minLen = Math.min(expected.length, actual.length);
+  let prefix = 0;
+  while (prefix < minLen && expected.charCodeAt(prefix) === actual.charCodeAt(prefix)) {
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    expected.charCodeAt(expected.length - 1 - suffix) ===
+      actual.charCodeAt(actual.length - 1 - suffix)
+  ) {
+    suffix++;
+  }
+  const midA = expected.slice(prefix, expected.length - suffix);
+  const midB = actual.slice(prefix, actual.length - suffix);
+  const out: DiffSegment[] = [];
+  if (prefix > 0) pushDiffSegment(out, 'equal', expected.slice(0, prefix));
+
+  if (midA.length === 0 || midB.length === 0) {
+    if (midA) pushDiffSegment(out, 'del', midA);
+    if (midB) pushDiffSegment(out, 'add', midB);
+  } else if (midA.length <= 450 && midB.length <= 450 && midA.length * midB.length <= 90_000) {
+    // Bounded DP LCS for crisp inline highlighting of **, quotes, typos, spaces
+    const n = midA.length;
+    const m = midB.length;
+    const dp = new Uint16Array((n + 1) * (m + 1));
+    const stride = m + 1;
+    for (let i = n - 1; i >= 0; i--) {
+      const ca = midA.charCodeAt(i);
+      for (let j = m - 1; j >= 0; j--) {
+        if (ca === midB.charCodeAt(j)) {
+          dp[i * stride + j] = dp[(i + 1) * stride + (j + 1)] + 1;
+        } else {
+          const d1 = dp[(i + 1) * stride + j];
+          const d2 = dp[i * stride + (j + 1)];
+          dp[i * stride + j] = d1 >= d2 ? d1 : d2;
+        }
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < n && j < m) {
+      if (midA.charCodeAt(i) === midB.charCodeAt(j)) {
+        pushDiffSegment(out, 'equal', midA[i]);
+        i++;
+        j++;
+      } else if (dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
+        pushDiffSegment(out, 'del', midA[i]);
+        i++;
+      } else {
+        pushDiffSegment(out, 'add', midB[j]);
+        j++;
+      }
+    }
+    if (i < n) pushDiffSegment(out, 'del', midA.slice(i));
+    if (j < m) pushDiffSegment(out, 'add', midB.slice(j));
+  } else {
+    pushDiffSegment(out, 'del', midA);
+    pushDiffSegment(out, 'add', midB);
+  }
+
+  if (suffix > 0) pushDiffSegment(out, 'equal', expected.slice(expected.length - suffix));
+  return out;
+}
+
+/**
+ * Truncates only long unchanged leading/trailing `equal` edges (and collapses huge unchanged middle
+ * stretches), guaranteeing every differing character remains visible.
+ */
+export function focusDiffSegments(
+  segments: DiffSegment[],
+  edgeContext = 32,
+  midContext = 24
+): DiffSegment[] {
+  const hasDiff = segments.some((s) => s.kind !== 'equal');
+  if (!hasDiff) return segments;
+  const out: DiffSegment[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (seg.kind !== 'equal') {
+      out.push(seg);
+      continue;
+    }
+    const isFirst = i === 0;
+    const isLast = i === segments.length - 1;
+    if (isFirst && seg.text.length > edgeContext + 4) {
+      out.push({ kind: 'equal', text: '…' + seg.text.slice(-edgeContext) });
+    } else if (isLast && seg.text.length > edgeContext + 4) {
+      out.push({ kind: 'equal', text: seg.text.slice(0, edgeContext) + '…' });
+    } else if (!isFirst && !isLast && seg.text.length > midContext * 2 + 12) {
+      out.push({
+        kind: 'equal',
+        text: seg.text.slice(0, midContext) + ' … ' + seg.text.slice(-midContext),
+      });
+    } else {
+      out.push(seg);
+    }
+  }
+  return out;
+}
+
+function splitSegmentsBySide(
+  segments: DiffSegment[],
+  side: 'expected' | 'actual'
+): DiffSegment[] {
+  const targetKind = side === 'expected' ? 'del' : 'add';
+  const out: DiffSegment[] = [];
+  for (const s of segments) {
+    if (s.kind === 'equal') {
+      pushDiffSegment(out, 'equal', s.text);
+    } else if (s.kind === targetKind) {
+      pushDiffSegment(out, targetKind, s.text);
+    }
+  }
+  return out;
+}
+
+function stripWithMap(
+  input: string,
+  mode: 'bold' | 'emphasis' | 'ws' | 'punct_ws'
+): { text: string; map: number[] } {
+  const chars: string[] = [];
+  const map: number[] = [];
+  let i = 0;
+  let prevSpace = false;
+
+  const normalizePunct = (ch: string): string => {
+    switch (ch) {
+      case '“':
+      case '”':
+      case '「':
+      case '」':
+        return '"';
+      case '‘':
+      case '’':
+        return "'";
+      case '，':
+        return ',';
+      case '。':
+        return '.';
+      case '：':
+        return ':';
+      case '；':
+        return ';';
+      case '！':
+        return '!';
+      case '？':
+        return '?';
+      case '（':
+        return '(';
+      case '）':
+        return ')';
+      case '【':
+        return '[';
+      case '】':
+        return ']';
+      case '\u3000':
+      case '\u00a0':
+        return ' ';
+      default:
+        return ch;
+    }
+  };
+
+  while (i < input.length) {
+    if (mode === 'bold' || mode === 'emphasis' || mode === 'punct_ws') {
+      if ((input[i] === '*' && input[i + 1] === '*') || (input[i] === '_' && input[i + 1] === '_')) {
+        i += 2;
+        continue;
+      }
+    }
+    if (mode === 'emphasis' || mode === 'punct_ws') {
+      if (input[i] === '*') {
+        i += 1;
+        continue;
+      }
+    }
+    const ch = mode === 'punct_ws' ? normalizePunct(input[i]) : input[i];
+    if (mode === 'ws' || mode === 'punct_ws') {
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+        if (!prevSpace) {
+          chars.push(' ');
+          map.push(i);
+          prevSpace = true;
+        }
+        i += 1;
+        continue;
+      }
+      prevSpace = false;
+    }
+    chars.push(ch);
+    map.push(i);
+    i += 1;
+  }
+  return { text: chars.join(''), map };
+}
+
+function expandAroundEmphasis(haystack: string, start: number, end: number, needle: string): [number, number] {
+  let s = start;
+  let e = end;
+  const expandPair = (marker: string) => {
+    const len = marker.length;
+    if (
+      !needle.startsWith(marker) &&
+      !needle.endsWith(marker) &&
+      s - len >= 0 &&
+      e + len <= haystack.length &&
+      haystack.slice(s - len, s) === marker &&
+      haystack.slice(e, e + len) === marker
+    ) {
+      s -= len;
+      e += len;
+    }
+  };
+  expandPair('**');
+  expandPair('__');
+  expandPair('*');
+  return [s, e];
+}
+
+function classifyDiffReasons(expected: string, actual: string): string[] {
+  const reasons: string[] = [];
+  if (expected === actual) return reasons;
+
+  const expNoBold = stripWithMap(expected, 'bold').text;
+  const actNoBold = stripWithMap(actual, 'bold').text;
+  if (expNoBold === actNoBold) {
+    reasons.push('加粗号（** / __）不一致');
+    return reasons;
+  }
+  if (expNoBold.length !== expected.length || actNoBold.length !== actual.length) {
+    const expBoldCount = (expected.match(/\*\*|__/g) || []).length;
+    const actBoldCount = (actual.match(/\*\*|__/g) || []).length;
+    if (expBoldCount !== actBoldCount) {
+      reasons.push(`加粗号数量不同（指令 ${expBoldCount} 个 vs 原文 ${actBoldCount} 个）`);
+    }
+  }
+
+  const expNoEmp = stripWithMap(expected, 'emphasis').text;
+  const actNoEmp = stripWithMap(actual, 'emphasis').text;
+  if (expNoEmp === actNoEmp) {
+    reasons.push('强调标记（* / ** / __）不一致');
+    return reasons;
+  }
+
+  if (stripWithMap(expected, 'ws').text === stripWithMap(actual, 'ws').text) {
+    reasons.push('空格或换行不一致');
+    return reasons;
+  }
+
+  if (stripWithMap(expected, 'punct_ws').text === stripWithMap(actual, 'punct_ws').text) {
+    reasons.push('标点、引号或强调/空白存在差异');
+    return reasons;
+  }
+
+  const expLines = expected.split('\n').length;
+  const actLines = actual.split('\n').length;
+  if (expLines !== actLines) {
+    reasons.push(`换行数不同（指令 ${expLines} 行 vs 原文 ${actLines} 行）`);
+  }
+  if (reasons.length === 0) {
+    reasons.push('文字或符号与原文存在差异');
+  }
+  return reasons;
+}
+
+function diagnoseMismatch(
+  article: string,
+  cmdFind: string,
+  anchorStart?: boolean,
+  anchorEnd?: boolean
+): AgentMismatchDiagnosis | null {
+  if (!cmdFind || !article) return null;
+
+  // 1) Boundary mismatch: exact text exists, just not at SOF/EOF
+  const exactAnyIdx = article.indexOf(cmdFind);
+  if (exactAnyIdx >= 0) {
+    const ln = lineOfIndex(article, exactAnyIdx) + 1;
+    const { col } = lineTextAt(article, exactAnyIdx);
+    const reasons: string[] = [];
+    if (anchorStart && exactAnyIdx !== 0) {
+      reasons.push(`原文虽包含该文本（第 ${ln} 行），但不在文件开头（<<<SOF>>>）`);
+    }
+    if (anchorEnd && exactAnyIdx + cmdFind.length !== article.length) {
+      reasons.push(`原文虽包含该文本（第 ${ln} 行），但不在文件末尾（<<<EOF>>>）`);
+    }
+    const segs = focusDiffSegments([{ kind: 'equal', text: cmdFind }]);
+    return {
+      reasons,
+      line: ln,
+      col,
+      expectedSegments: segs,
+      actualSegments: segs,
+      actualExactSpan: cmdFind,
+      anchorStart,
+      anchorEnd,
+    };
+  }
+
+  // 2) Normalized exact search (bold -> emphasis -> ws -> punct_ws)
+  const modes: Array<{ mode: 'bold' | 'emphasis' | 'ws' | 'punct_ws'; label: string }> = [
+    { mode: 'bold', label: '加粗号（** / __）不一致' },
+    { mode: 'emphasis', label: '强调标记（* / ** / __）不一致' },
+    { mode: 'ws', label: '空格或换行不一致' },
+    { mode: 'punct_ws', label: '标点、引号、强调标记或空白不一致' },
+  ];
+
+  for (const m of modes) {
+    const nNeedle = stripWithMap(cmdFind, m.mode).text;
+    if (nNeedle.length < 2) continue;
+    const aStripped = stripWithMap(article, m.mode);
+    const hit = aStripped.text.indexOf(nNeedle);
+    if (hit < 0) continue;
+
+    // Count normalized occurrences for user awareness
+    let count = 0;
+    let p = 0;
+    while ((p = aStripped.text.indexOf(nNeedle, p)) !== -1) {
+      count++;
+      p += Math.max(1, nNeedle.length);
+      if (count > 20) break;
+    }
+
+    const rawStart = aStripped.map[hit];
+    const lastIdx = hit + nNeedle.length - 1;
+    const rawEnd = aStripped.map[lastIdx] + 1;
+    const [expStart, expEnd] =
+      m.mode === 'bold' || m.mode === 'emphasis' || m.mode === 'punct_ws'
+        ? expandAroundEmphasis(article, rawStart, rawEnd, cmdFind)
+        : [rawStart, rawEnd];
+    const actualSpan = article.slice(expStart, expEnd);
+    const ln = lineOfIndex(article, expStart) + 1;
+    const { col } = lineTextAt(article, expStart);
+    const rawDiff = computeInlineDiff(cmdFind, actualSpan);
+    const focused = focusDiffSegments(rawDiff, 36, 24);
+    const reasons = classifyDiffReasons(cmdFind, actualSpan);
+    if (reasons.length === 0) reasons.push(m.label);
+
+    return {
+      reasons,
+      line: ln,
+      col,
+      expectedSegments: splitSegmentsBySide(focused, 'expected'),
+      actualSegments: splitSegmentsBySide(focused, 'actual'),
+      actualExactSpan: actualSpan,
+      matchCount: count,
+      anchorStart,
+      anchorEnd,
+    };
+  }
+
+  // 3) Fallback closest substring (down to 4 chars for short phrases), centered on actual diff!
+  const closest = findClosest(article, cmdFind);
+  if (!closest) return null;
+
+  const estStart = Math.max(0, closest.index);
+  const estEnd = Math.min(article.length, Math.max(estStart, closest.index + cmdFind.length));
+  // Pad slightly if the candidate is a bit longer/shorter than FIND
+  const candStart = Math.max(0, estStart - 16);
+  const candEnd = Math.min(article.length, estEnd + 16);
+  const candidateSlice = article.slice(candStart, candEnd);
+
+  // Align strictly around the matched core when possible
+  const coreStart = Math.max(0, estStart);
+  const coreEnd = Math.min(article.length, Math.max(coreStart, estEnd));
+  const bestActual =
+    Math.abs(candidateSlice.length - cmdFind.length) <= 32
+      ? article.slice(coreStart, coreEnd)
+      : candidateSlice;
+  const ln = lineOfIndex(article, coreStart) + 1;
+  const { col } = lineTextAt(article, coreStart);
+  const rawDiff = computeInlineDiff(cmdFind, bestActual);
+  const focused = focusDiffSegments(rawDiff, 36, 24);
+  const reasons = classifyDiffReasons(cmdFind, bestActual);
+
+  return {
+    reasons,
+    line: ln,
+    col,
+    expectedSegments: splitSegmentsBySide(focused, 'expected'),
+    actualSegments: splitSegmentsBySide(focused, 'actual'),
+    anchorStart,
+    anchorEnd,
+  };
+}
+
 function findClosest(
   haystack: string,
   needle: string
 ): { index: number; length: number; pos: 'prefix' | 'suffix' | 'middle' } | null {
   if (!needle || !haystack) return null;
   const maxLen = Math.min(needle.length, 100);
-  for (let len = Math.min(60, maxLen); len >= 10; len -= 5) {
+  for (let len = Math.min(60, maxLen); len >= 4; len -= len > 12 ? 5 : 2) {
     const p = needle.slice(0, len);
     const i1 = haystack.indexOf(p);
     if (i1 >= 0) return { index: i1, length: len, pos: 'prefix' };
@@ -196,9 +641,9 @@ function findClosest(
     const i2 = haystack.indexOf(s);
     if (i2 >= 0) return { index: i2 - (needle.length - len), length: len, pos: 'suffix' };
   }
-  for (let len2 = Math.min(60, maxLen); len2 >= 10; len2 -= 5) {
+  for (let len2 = Math.min(60, maxLen); len2 >= 6; len2 -= len2 > 14 ? 5 : 2) {
     const step = Math.max(2, Math.floor(len2 / 3));
-    for (let s2 = 4; s2 + len2 <= needle.length; s2 += step) {
+    for (let s2 = 2; s2 + len2 <= needle.length; s2 += step) {
       const mid = needle.slice(s2, s2 + len2);
       const idx = haystack.indexOf(mid);
       if (idx >= 0) return { index: idx - s2, length: len2, pos: 'middle' };
@@ -207,14 +652,167 @@ function findClosest(
   return null;
 }
 
-function getContextSnippet(haystack: string, index: number, radius: number): string {
-  if (index < 0) return '';
-  const start = Math.max(0, index - radius);
-  const end = Math.min(haystack.length, index + radius);
-  let ctx = haystack.slice(start, end);
-  if (start > 0) ctx = '…' + ctx;
-  if (end < haystack.length) ctx += '…';
-  return ctx;
+function formatDiffSummaryLine(segs: DiffSegment[]): string {
+  return segs
+    .map((s) => {
+      if (s.kind === 'del') return `[-${s.text}-]`;
+      if (s.kind === 'add') return `[+${s.text}+]`;
+      return s.text;
+    })
+    .join('')
+    .replace(/\n/g, '↵');
+}
+
+function analyzeBoundaryAnchors(
+  cmd: AgentReplaceCmd,
+  article: string,
+  matchIdx: number
+): { note?: string; warn?: boolean } {
+  const atSof = matchIdx === 0;
+  const atEof = matchIdx + cmd.find.length === article.length;
+
+  // Compute unchanged leading & trailing context inside FIND relative to REPLACE
+  const minLen = Math.min(cmd.find.length, cmd.replace.length);
+  let prefix = 0;
+  while (prefix < minLen && cmd.find.charCodeAt(prefix) === cmd.replace.charCodeAt(prefix)) {
+    prefix++;
+  }
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    cmd.find.charCodeAt(cmd.find.length - 1 - suffix) ===
+      cmd.replace.charCodeAt(cmd.replace.length - 1 - suffix)
+  ) {
+    suffix++;
+  }
+
+  const tags: string[] = [];
+  if (cmd.anchorStart) tags.push('已锚定开头(SOF)');
+  if (cmd.anchorEnd) tags.push('已锚定结尾(EOF)');
+
+  if (cmd.find === cmd.replace) {
+    return tags.length > 0 ? { note: tags.join(' · ') } : {};
+  }
+
+  const missingLeft = !atSof && !cmd.anchorStart && prefix === 0;
+  const missingRight = !atEof && !cmd.anchorEnd && suffix === 0;
+
+  if (missingLeft && missingRight) {
+    return {
+      note: [...tags, '无前后不变锚点（易误匹配/重复替换）'].join(' · '),
+      warn: true,
+    };
+  }
+  if (missingLeft) {
+    return {
+      note: [...tags, '缺上文锚点（建议前侧也带原文）'].join(' · '),
+      warn: true,
+    };
+  }
+  if (missingRight) {
+    return {
+      note: [...tags, '缺下文锚点（仅尾部带上下文易重复命中）'].join(' · '),
+      warn: true,
+    };
+  }
+  if (tags.length > 0) {
+    return { note: tags.join(' · ') };
+  }
+  return {};
+}
+
+function findAnchoredMatches(
+  article: string,
+  find: string,
+  anchorStart?: boolean,
+  anchorEnd?: boolean
+): number[] {
+  if (!find) return [];
+  if (anchorStart && anchorEnd) {
+    return article === find ? [0] : [];
+  }
+  if (anchorStart) {
+    return article.startsWith(find) ? [0] : [];
+  }
+  if (anchorEnd) {
+    return article.endsWith(find) ? [article.length - find.length] : [];
+  }
+  const positions: number[] = [];
+  let p = 0;
+  let ix = -1;
+  while ((ix = article.indexOf(find, p)) !== -1) {
+    positions.push(ix);
+    p = ix + Math.max(1, find.length);
+    if (positions.length > 100) break;
+  }
+  return positions;
+}
+
+function extractBoundaryMarkers(rawFindLines: string[]): {
+  find: string;
+  anchorStart: boolean;
+  anchorEnd: boolean;
+} {
+  let lines = rawFindLines;
+  let anchorStart = false;
+  let anchorEnd = false;
+  if (lines.length > 0 && lines[0].trim() === '<<<SOF>>>') {
+    anchorStart = true;
+    lines = lines.slice(1);
+  }
+  if (lines.length > 0 && lines[lines.length - 1].trim() === '<<<EOF>>>') {
+    anchorEnd = true;
+    lines = lines.slice(0, -1);
+  }
+  return { find: lines.join('\n'), anchorStart, anchorEnd };
+}
+
+/**
+ * Surgically replace one <<<FIND>>>...<<<END>>> block inside rawCommands using its 1-indexed lines.
+ */
+export function replaceCommandBlockLines(
+  rawCommands: string,
+  startLine: number,
+  endLine: number,
+  nextFind: string,
+  nextReplace: string,
+  anchorStart?: boolean,
+  anchorEnd?: boolean
+): string {
+  const lines = normalizeNewlines(rawCommands).split('\n');
+  const sIdx = Math.max(0, startLine - 1);
+  const eIdx = Math.min(lines.length - 1, endLine - 1);
+  if (sIdx > eIdx) return rawCommands;
+
+  const block: string[] = ['<<<FIND>>>'];
+  if (anchorStart) block.push('<<<SOF>>>');
+  block.push(normalizeNewlines(nextFind));
+  if (anchorEnd) block.push('<<<EOF>>>');
+  block.push('<<<REPLACE>>>');
+  block.push(normalizeNewlines(nextReplace));
+  block.push('<<<END>>>');
+
+  return [...lines.slice(0, sIdx), ...block, ...lines.slice(eIdx + 1)].join('\n');
+}
+
+/**
+ * Surgically remove one command block inside rawCommands using its 1-indexed line range.
+ */
+export function removeCommandBlockLines(
+  rawCommands: string,
+  startLine: number,
+  endLine: number
+): string {
+  const lines = normalizeNewlines(rawCommands).split('\n');
+  let sIdx = Math.max(0, startLine - 1);
+  let eIdx = Math.min(lines.length, endLine);
+  // Collapse one adjacent blank separator line cleanly
+  if (eIdx < lines.length && lines[eIdx].trim() === '') {
+    eIdx++;
+  } else if (sIdx > 0 && lines[sIdx - 1].trim() === '') {
+    sIdx--;
+  }
+  return [...lines.slice(0, sIdx), ...lines.slice(eIdx)].join('\n');
 }
 
 export function parseAgentCommands(raw: string): ParsedAgentBlock[] {
@@ -223,15 +821,31 @@ export function parseAgentCommands(raw: string): ParsedAgentBlock[] {
   let idxCounter = 0;
 
   type CurState =
-    | { type: 'search'; line: number; query: string }
-    | { type: 'context'; line: number; anchor: string; occurrence: string; radius: string }
-    | { type: 'replace'; line: number; find: string | null; replace: string }
+    | { type: 'search'; line: number; fileLabel?: string; query: string }
+    | {
+        type: 'context';
+        line: number;
+        fileLabel?: string;
+        anchor: string;
+        occurrence: string;
+        radius: string;
+      }
+    | {
+        type: 'replace';
+        line: number;
+        fileLabel?: string;
+        find: string | null;
+        anchorStart?: boolean;
+        anchorEnd?: boolean;
+        replace: string;
+      }
     | null;
 
   let cur: CurState = null;
   let section: 'query' | 'anchor' | 'occurrence' | 'radius' | 'find' | 'replace' | null = null;
   let buf: string[] = [];
   let startLine = 0;
+  let currentFileLabel: string | undefined;
 
   const pushError = (msg: string, line: number) => {
     out.push({ type: 'syntax', idx: ++idxCounter, line, error: msg });
@@ -239,21 +853,41 @@ export function parseAgentCommands(raw: string): ParsedAgentBlock[] {
 
   for (let i = 0; i < lines.length; i++) {
     const t = lines[i].trim();
+    if (!section) {
+      const fileMatch = t.match(/^<<<FILE:\s*(.+?)\s*>>>$/i);
+      if (fileMatch) {
+        currentFileLabel = fileMatch[1].trim() || undefined;
+        continue;
+      }
+    }
     if (t === '<<<SEARCH>>>') {
       if (section) pushError(`上一个指令块未闭合（缺少 END，起始于第 ${startLine} 行）`, startLine);
-      cur = { type: 'search', line: i + 1, query: '' };
+      cur = { type: 'search', line: i + 1, fileLabel: currentFileLabel, query: '' };
       section = 'query';
       buf = [];
       startLine = i + 1;
     } else if (t === '<<<CONTEXT>>>') {
       if (section) pushError(`上一个指令块未闭合（缺少 END，起始于第 ${startLine} 行）`, startLine);
-      cur = { type: 'context', line: i + 1, anchor: '', occurrence: '1', radius: '200' };
+      cur = {
+        type: 'context',
+        line: i + 1,
+        fileLabel: currentFileLabel,
+        anchor: '',
+        occurrence: '1',
+        radius: '200',
+      };
       section = 'anchor';
       buf = [];
       startLine = i + 1;
     } else if (t === '<<<FIND>>>') {
       if (section) pushError(`上一个指令块未闭合（缺少 END，起始于第 ${startLine} 行）`, startLine);
-      cur = { type: 'replace', line: i + 1, find: null, replace: '' };
+      cur = {
+        type: 'replace',
+        line: i + 1,
+        fileLabel: currentFileLabel,
+        find: null,
+        replace: '',
+      };
       section = 'find';
       buf = [];
       startLine = i + 1;
@@ -264,7 +898,10 @@ export function parseAgentCommands(raw: string): ParsedAgentBlock[] {
         section = null;
         buf = [];
       } else {
-        cur.find = buf.join('\n');
+        const extracted = extractBoundaryMarkers(buf);
+        cur.find = extracted.find;
+        cur.anchorStart = extracted.anchorStart;
+        cur.anchorEnd = extracted.anchorEnd;
         buf = [];
         section = 'replace';
       }
@@ -290,6 +927,7 @@ export function parseAgentCommands(raw: string): ParsedAgentBlock[] {
         pushError('未预期的 <<<END>>>', i + 1);
         continue;
       }
+      const endLine = i + 1;
       if (cur.type === 'replace') {
         if (section === 'find' || cur.find === null) {
           pushError(`<<<FIND>>> 块缺少 <<<REPLACE>>>（第 ${startLine} 行）`, i + 1);
@@ -298,6 +936,11 @@ export function parseAgentCommands(raw: string): ParsedAgentBlock[] {
             type: 'replace',
             idx: ++idxCounter,
             line: cur.line,
+            startLine: cur.line,
+            endLine,
+            fileLabel: cur.fileLabel,
+            anchorStart: cur.anchorStart || undefined,
+            anchorEnd: cur.anchorEnd || undefined,
             find: cur.find,
             replace: buf.join('\n'),
           });
@@ -307,6 +950,9 @@ export function parseAgentCommands(raw: string): ParsedAgentBlock[] {
           type: 'search',
           idx: ++idxCounter,
           line: cur.line,
+          startLine: cur.line,
+          endLine,
+          fileLabel: cur.fileLabel,
           query: buf.join('\n'),
         });
       } else {
@@ -317,6 +963,9 @@ export function parseAgentCommands(raw: string): ParsedAgentBlock[] {
           type: 'context',
           idx: ++idxCounter,
           line: cur.line,
+          startLine: cur.line,
+          endLine,
+          fileLabel: cur.fileLabel,
           anchor: cur.anchor,
           occurrence: cur.occurrence,
           radius: cur.radius,
@@ -446,7 +1095,7 @@ export function buildFixRequestPrompt(params: {
 export function executeAgentCommands(
   rawArticle: string,
   rawCommands: string,
-  options: { preview: boolean; useRegex: boolean }
+  options: { preview: boolean; useRegex: boolean; skipStartLines?: Set<number> }
 ): AgentExecutionResult {
   const parsed = parseAgentCommands(rawCommands);
   let article = normalizeNewlines(rawArticle);
@@ -691,6 +1340,29 @@ export function executeAgentCommands(
   // Execute write commands sequentially
   for (const cmd of writes) {
     const tag = `#${cmd.idx}`;
+    if (options.skipStartLines?.has(cmd.startLine)) {
+      info++;
+      logs.push({
+        id: `w-${cmd.idx}`,
+        idx: cmd.idx,
+        kind: 'replace',
+        type: 'info',
+        tag,
+        message: '已手动跳过此项',
+        rawFind: cmd.find,
+        rawReplace: cmd.replace,
+        anchorStart: cmd.anchorStart,
+        anchorEnd: cmd.anchorEnd,
+        fileLabel: cmd.fileLabel,
+        skipped: true,
+        cmdLine: cmd.line,
+        startLine: cmd.startLine,
+        endLine: cmd.endLine,
+      });
+      echoSections.push(`${tag} 已跳过`);
+      continue;
+    }
+
     if (!cmd.find) {
       err++;
       const msg = '查找文本为空';
@@ -705,7 +1377,12 @@ export function executeAgentCommands(
         copyText: compactErr,
         rawFind: '',
         rawReplace: cmd.replace,
+        anchorStart: cmd.anchorStart,
+        anchorEnd: cmd.anchorEnd,
+        fileLabel: cmd.fileLabel,
         cmdLine: cmd.line,
+        startLine: cmd.startLine,
+        endLine: cmd.endLine,
       });
       todos.push({
         id: `td-${cmd.idx}`,
@@ -715,41 +1392,42 @@ export function executeAgentCommands(
         find: '',
         replace: cmd.replace,
         cmdLine: cmd.line,
+        startLine: cmd.startLine,
+        endLine: cmd.endLine,
       });
       echoSections.push(compactErr);
       errorEchoLines.push(compactErr);
       continue;
     }
 
-    const idx = article.indexOf(cmd.find);
-    if (idx < 0) {
+    const matchPositions = findAnchoredMatches(article, cmd.find, cmd.anchorStart, cmd.anchorEnd);
+    if (matchPositions.length === 0) {
       err++;
-      const closest = findClosest(article, cmd.find);
-      const closestLine = closest ? lineOfIndex(article, Math.max(0, closest.index)) + 1 : undefined;
-      const closestSnippetFull = closest
-        ? getContextSnippet(article, Math.max(0, closest.index), 140)
-        : '';
-      const closestAnchor = closest
-        ? article
-            .slice(Math.max(0, closest.index), Math.min(article.length, Math.max(0, closest.index) + Math.max(20, closest.length)))
-            .trim()
+      const diagnosis = diagnoseMismatch(article, cmd.find, cmd.anchorStart, cmd.anchorEnd);
+      const closestLine = diagnosis?.line;
+      const closestAnchor = diagnosis?.actualExactSpan
+        ? diagnosis.actualExactSpan.slice(0, 80).trim()
         : undefined;
-      const compactFind = clipText(cmd.find, 160);
-      const compactSnippet = closest ? getContextSnippet(article, Math.max(0, closest.index), 90) : '';
+      const reasonText = diagnosis?.reasons.length ? diagnosis.reasons.join('；') : '';
+      const diffLineExp = diagnosis ? formatDiffSummaryLine(diagnosis.expectedSegments) : '';
+      const diffLineAct = diagnosis ? formatDiffSummaryLine(diagnosis.actualSegments) : '';
 
-      let detail = `查找文本（${cmd.find.length} 字）：\n${clipText(cmd.find, 420)}`;
-      if (closest) {
-        detail += `\n\n最相近原文（行 ${closestLine}，${closest.pos} 匹配 ${closest.length} 字）：\n${closestSnippetFull}`;
+      let detail = `查找文本（${cmd.find.length} 字）：\n${cmd.find}`;
+      if (diagnosis) {
+        detail += `\n\n差异原因：${reasonText}`;
+        detail += `\n疑似原文位置：第 ${diagnosis.line} 行第 ${diagnosis.col} 列`;
+        detail += `\n指令差异：${diffLineExp}`;
+        detail += `\n原文差异：${diffLineAct}`;
       } else {
         detail += '\n\n未找到相似片段。';
       }
 
-      const compactErr = closest
-        ? `${tag} 失败(未精确匹配) · 疑似原文L${closestLine}(${closest.pos}命中${closest.length}字)\nFIND: ${compactFind}\n原文: ${compactSnippet}`
-        : `${tag} 失败(未精确匹配·无相似片段)\nFIND: ${compactFind}`;
+      const compactErr = diagnosis
+        ? `${tag} 失败(未精确匹配 · ${reasonText}) · 原文L${diagnosis.line}:${diagnosis.col}\n指令差异: ${diffLineExp}\n原文差异: ${diffLineAct}`
+        : `${tag} 失败(未精确匹配·无相似片段)\nFIND: ${clipText(cmd.find, 200)}`;
 
-      const msg = closest
-        ? `未精确匹配 · 疑似第 ${closestLine} 行（${closest.pos} 命中 ${closest.length} 字）`
+      const msg = diagnosis
+        ? `未匹配（L${diagnosis.line}）· ${reasonText}`
         : '未找到精确匹配（无相似片段）';
 
       logs.push({
@@ -761,11 +1439,17 @@ export function executeAgentCommands(
         message: msg,
         detail,
         copyText: compactErr,
+        diagnosis: diagnosis || undefined,
         rawFind: cmd.find,
         rawReplace: cmd.replace,
+        anchorStart: cmd.anchorStart,
+        anchorEnd: cmd.anchorEnd,
+        fileLabel: cmd.fileLabel,
         hitLine: closestLine,
         hitSnippet: closestAnchor,
         cmdLine: cmd.line,
+        startLine: cmd.startLine,
+        endLine: cmd.endLine,
       });
       todos.push({
         id: `td-${cmd.idx}`,
@@ -778,27 +1462,26 @@ export function executeAgentCommands(
         hitLine: closestLine,
         hitSnippet: closestAnchor,
         cmdLine: cmd.line,
+        startLine: cmd.startLine,
+        endLine: cmd.endLine,
       });
       echoSections.push(compactErr);
       errorEchoLines.push(compactErr);
       continue;
     }
 
-    let count = 0;
-    let p = 0;
-    while ((p = article.indexOf(cmd.find, p)) !== -1) {
-      count++;
-      p += Math.max(1, cmd.find.length);
-      if (count > 100) break;
-    }
+    const idx = matchPositions[0];
+    const count = matchPositions.length;
     const hitLine = lineOfIndex(article, idx) + 1;
     const hitSnippet = clipText(cmd.find, 64);
+    const anchorCheck = analyzeBoundaryAnchors(cmd, article, idx);
+    const inlineDiff = focusDiffSegments(computeInlineDiff(cmd.find, cmd.replace), 28, 18);
 
     if (options.preview) {
       if (count > 1) {
         warn++;
         const msg = `命中 ${count} 处（仅替换第 1 处 · 行 ${hitLine}）`;
-        const compactWarn = `${tag} 警告(命中${count}处, 首处L${hitLine}, 需扩大上下文唯一化)\nFIND: ${clipText(cmd.find, 120)}`;
+        const compactWarn = `${tag} 警告(命中${count}处, 首处L${hitLine}, 需同时扩大上文与下文锚点唯一化)\nFIND: ${clipText(cmd.find, 160)}`;
         logs.push({
           id: `w-${cmd.idx}`,
           idx: cmd.idx,
@@ -806,13 +1489,21 @@ export function executeAgentCommands(
           type: 'warn',
           tag,
           message: msg,
-          detail: clipText(cmd.find, 300),
+          detail: cmd.find,
           copyText: compactWarn,
+          inlineDiff,
           rawFind: cmd.find,
           rawReplace: cmd.replace,
+          anchorStart: cmd.anchorStart,
+          anchorEnd: cmd.anchorEnd,
+          anchorNote: anchorCheck.note,
+          anchorWarn: anchorCheck.warn,
+          fileLabel: cmd.fileLabel,
           hitLine,
           hitSnippet,
           cmdLine: cmd.line,
+          startLine: cmd.startLine,
+          endLine: cmd.endLine,
         });
         todos.push({
           id: `td-${cmd.idx}`,
@@ -825,6 +1516,8 @@ export function executeAgentCommands(
           hitLine,
           hitSnippet,
           cmdLine: cmd.line,
+          startLine: cmd.startLine,
+          endLine: cmd.endLine,
         });
         echoSections.push(compactWarn);
         errorEchoLines.push(compactWarn);
@@ -838,13 +1531,19 @@ export function executeAgentCommands(
           type: 'ok',
           tag,
           message: msg,
-          diff: {
-            del: clipText(cmd.find, 140),
-            add: clipText(cmd.replace, 140),
-          },
+          inlineDiff,
+          rawFind: cmd.find,
+          rawReplace: cmd.replace,
+          anchorStart: cmd.anchorStart,
+          anchorEnd: cmd.anchorEnd,
+          anchorNote: anchorCheck.note,
+          anchorWarn: anchorCheck.warn,
+          fileLabel: cmd.fileLabel,
           hitLine,
           hitSnippet,
           cmdLine: cmd.line,
+          startLine: cmd.startLine,
+          endLine: cmd.endLine,
         });
         echoSections.push(`${tag} 通过(L${hitLine})`);
       }
@@ -856,7 +1555,7 @@ export function executeAgentCommands(
     if (count > 1) {
       warn++;
       const msg = `命中 ${count} 处，已替换第 1 处（行 ${hitLine}）`;
-      const compactWarn = `${tag} 警告(命中${count}处, 已改第1处L${hitLine})\nFIND: ${clipText(cmd.find, 120)}`;
+      const compactWarn = `${tag} 警告(命中${count}处, 已改第1处L${hitLine}, 建议补充上下双侧锚点)\nFIND: ${clipText(cmd.find, 160)}`;
       logs.push({
         id: `w-${cmd.idx}`,
         idx: cmd.idx,
@@ -864,13 +1563,21 @@ export function executeAgentCommands(
         type: 'warn',
         tag,
         message: msg,
-        detail: clipText(cmd.find, 300),
+        detail: cmd.find,
         copyText: compactWarn,
+        inlineDiff,
         rawFind: cmd.find,
         rawReplace: cmd.replace,
+        anchorStart: cmd.anchorStart,
+        anchorEnd: cmd.anchorEnd,
+        anchorNote: anchorCheck.note,
+        anchorWarn: anchorCheck.warn,
+        fileLabel: cmd.fileLabel,
         hitLine,
         hitSnippet: afterSnippet,
         cmdLine: cmd.line,
+        startLine: cmd.startLine,
+        endLine: cmd.endLine,
       });
       todos.push({
         id: `td-${cmd.idx}`,
@@ -883,6 +1590,8 @@ export function executeAgentCommands(
         hitLine,
         hitSnippet: afterSnippet,
         cmdLine: cmd.line,
+        startLine: cmd.startLine,
+        endLine: cmd.endLine,
       });
       echoSections.push(compactWarn);
       errorEchoLines.push(compactWarn);
@@ -896,13 +1605,19 @@ export function executeAgentCommands(
         type: 'ok',
         tag,
         message: msg,
-        diff: {
-          del: clipText(cmd.find, 140),
-          add: clipText(cmd.replace, 140),
-        },
+        inlineDiff,
+        rawFind: cmd.find,
+        rawReplace: cmd.replace,
+        anchorStart: cmd.anchorStart,
+        anchorEnd: cmd.anchorEnd,
+        anchorNote: anchorCheck.note,
+        anchorWarn: anchorCheck.warn,
+        fileLabel: cmd.fileLabel,
         hitLine,
         hitSnippet: afterSnippet,
         cmdLine: cmd.line,
+        startLine: cmd.startLine,
+        endLine: cmd.endLine,
       });
       echoSections.push(`${tag} 成功(L${hitLine})`);
     }
@@ -938,18 +1653,27 @@ export interface AgentPromptPreset {
 }
 
 const P_ROLE = [
-  '# 角色',
+  '# 角色与执行原则',
   '',
   '你是 Markdown 文档的精准编辑器。你不重写文章，只产出可被机器逐字执行的指令块。',
-  '执行器是纯字符串匹配：它不理解语义，只做精确查找与替换。你必须假设自己写下的',
-  '每个字符都会被拿去原文里一个字一个字地对。',
+  '执行器是纯字符串精确匹配：它不理解语义，也不忽略任何加粗号（** / __）、空格或标点。',
+  '',
+  '忠实执行用户指令：',
+  '- 尽可能严格按照用户的明确指令完成修改，不要自作主张擅自改写、删减或拒绝用户要求。',
+  '- 只有当你明确确认用户的指令存在事实/逻辑/格式矛盾或会破坏文档结构时，才在第一个',
+  '  代码块之前用一两句话简洁指出具体问题；其余没有问题的部分仍按用户要求照常输出。',
 ].join('\n');
 
 const P_FORMAT = [
-  '# 输出格式（唯一合法输出）',
+  '# 输出格式（使用代码块包裹，防 Markdown 吞掉加粗号）',
   '',
-  '你可以输出三类指令块。每个块以独占一行的起始标记开始，以独占一行的 <<<END>>> 结束。',
-  '标记行内不得有任何其他字符，大小写与尖括号数量必须完全一致。',
+  '请将指令块放进 fenced 代码块（```text ... ```；若原文内部包含 ```，则外层改用四个反引号 ````text ... ````）。',
+  '涉及多份文件时，每份文件单独输出一个代码块，并在块内开头用独占一行的 <<<FILE: 文件名>>> 标记区分。',
+  '',
+  '三类指令块（每个标记必须独占一行，大小写与尖括号数量完全一致）：',
+  '',
+  '```text',
+  '<<<FILE: 当前文件名.md>>>',
   '',
   '一、检索（只读，不修改文章）',
   '<<<SEARCH>>>',
@@ -967,18 +1691,20 @@ const P_FORMAT = [
   '',
   '三、替换（写）',
   '<<<FIND>>>',
-  '从原文逐字摘录的片段',
+  '（若改动在文件开头，下一行单独写 <<<SOF>>>）',
+  '上文不变锚点 + 需要改动的目标原文 + 下文不变锚点',
+  '（若改动在文件末尾，上一行单独写 <<<EOF>>>）',
   '<<<REPLACE>>>',
-  '替换后的新文本',
+  '对应的替换结果（同样保留上文与下文不变锚点）',
   '<<<END>>>',
+  '```',
   '',
   '规则：',
   '- 一个块 = 一次操作，可一次输出多个块。',
   '- 执行顺序固定：先执行全部 SEARCH / CONTEXT，再执行全部 FIND / REPLACE，与书写顺序无关。',
   '  同一轮内，写块看不到本轮读块的结果。',
-  '- 除指令块外，不输出任何解释、前言、总结、编号或小标题。',
-  '  确需说明时，只能放在第一个块之前，且其中不得出现以 <<< 开头的行。',
-  '- 不要把指令块包进代码围栏里。',
+  '- 除必要的简短问题提示外，不输出前言、总结或冗余解释；说明文字放在代码块之外。',
+  '- 使用代码块包裹非常重要：这样聊天界面不会把原文里的 **加粗**、*斜体*、`代码`、# 标题渲染吞掉。',
 ].join('\n');
 
 const P_TOOLS = [
@@ -1011,7 +1737,7 @@ const P_TOOLS = [
   '- SEARCH 显示某词多次出现、形态接近，需要逐个比对',
   '',
   '## FIND / REPLACE —— 执行替换',
-  '规则见下方铁律：逐字复制、唯一、最小化、顺序敏感、只替换第一处。',
+  '规则见下方铁律：逐字复制（含加粗号）、双侧上下文锚点、SOF/EOF 边界、最小化、顺序敏感。',
   '',
   '# 两种工作模式',
   '',
@@ -1023,117 +1749,103 @@ const P_TOOLS = [
   '只有当你不确定原文的确切字面——比如短词是否唯一、长词是否抄对、',
   '是否存在变体、跨段边界是否对上——才先发 SEARCH / CONTEXT，',
   '等下一轮拿到真实原文后再写 FIND。',
-  '',
-  '判断标准：如果你发现自己要「猜一个字面」，或要「试一下看看哪里能匹配上」，',
-  '才用两轮；否则不要用。',
 ].join('\n');
 
 const P_RULES = [
-  '# 五条铁律',
+  '# 六条铁律',
   '',
-  '1）逐字复制',
+  '1）逐字复制（重点检查加粗号与 Markdown 标记）',
   '   FIND 里的每一个字符都必须与原文完全相同：',
+  '   - 严格保留原文中的 **加粗**、__加粗__、*斜体*、`行内代码`、#、-、>、|、[ ]( ) 等标记！',
+  '     **严禁吞掉或擅自补上加粗号（** / __）**——这是最常见的失配原因。',
   '   - 不省略、不用省略号、不用「略」、不改写措辞',
   '   - 不改标点，全角/半角、直引号/弯引号、空格数量都照抄',
   '   - 不改缩进，不增加或删除行尾空格',
   '   - 不按语义给长行折行：原文一段是一整行，你就写成一整行',
-  '   - 保留原文中所有 Markdown 标记（#、-、*、>、|、反引号、[ ]( )、** 等）',
   '',
-  '2）唯一性',
-  '   FIND 必须在全文里恰好出现一次。不唯一就向上下扩展上下文（多带一句、',
-  '   带上段落首词或小标题），直到唯一为止。禁止用单词、短语、常见句式做 FIND。',
+  '2）双侧上下文锚点（防重复替换，严禁只在尾部加一点）',
+  '   - 每次修改的 FIND 必须在改动点**前面（上文）和后面（下文）都包含至少一小段不变的原文**',
+  '     （建议前 8–30 字 + 后 8–30 字），且 REPLACE 必须原样保留这两段锚点。',
+  '   - **禁止只在尾部加一点或只在头部加一点**，也禁止只放改动词本身，防止误命中或重复替换。',
+  '   - 若目标位于**文件开头（第 1 行）**没有上文：在 <<<FIND>>> 的下一行单独写 <<<SOF>>>，',
+  '     并多带一些下文。',
+  '   - 若目标位于**文件末尾（最后一行）**没有下文：在 <<<REPLACE>>> 的上一行单独写 <<<EOF>>>，',
+  '     并多带一些上文。',
+  '   - <<<SOF>>> 和 <<<EOF>>> 仅作为零宽位置锚点，不会写入正文，不要写进 REPLACE。',
   '',
-  '3）最小化',
-  '   FIND 只覆盖「需要改动的部分 + 保证唯一所需的最小上下文」。不要整段 FIND',
-  '   再整段 REPLACE。单块 FIND 建议 20–800 字；超过 800 字必须拆成多个块。',
+  '3）唯一性',
+  '   FIND 必须在全文里恰好出现一次。不唯一就同时向上文和下文扩展，直到唯一为止。',
   '',
-  '4）顺序敏感',
-  '   块按顺序执行，后一个 FIND 是在前面替换完成后的文本上匹配的。若你的替换内容',
-  '   会改变后续块的目标文本，请调整块顺序或拆分。',
+  '4）最小化',
+  '   FIND 只覆盖「需要改动的部分 + 保证唯一所需的最小双侧上下文」。单块建议 20–800 字；',
+  '   超过 800 字拆成多个块。',
   '',
-  '5）只替换第一处',
+  '5）顺序敏感',
+  '   块按顺序执行，后一个 FIND 是在前面替换完成后的文本上匹配的。',
+  '',
+  '6）只替换第一处',
   '   执行器每块只替换第一个匹配。若要全部替换，必须拆成多个块，并给每个 FIND',
-  '   加上不同的上下文，使其各自唯一。',
+  '   加上不同的双侧上下文，使其各自唯一。',
   '',
-  '# 块边界细节（很容易出错）',
+  '# 块边界细节',
   '',
-  '- FIND 的第一行紧跟 <<<FIND>>> 的下一行，中间不要插入空行，除非原文此处确实有空行。',
+  '- FIND 的第一行紧跟 <<<FIND>>>（或 <<<SOF>>>）的下一行，不要多插空行。',
   '- 同理，REPLACE 的第一行紧跟 <<<REPLACE>>> 的下一行。',
-  '- 要删除整个段落，请让 FIND 包含该段落末尾的换行（把后面的空行也包进去），',
-  '  否则会留下多余空行。',
-  '- 要新增段落，请让 REPLACE 末尾带上空行。',
-  '- 不要依赖「执行器帮我 trim」，它不会。',
+  '- 要删除整个段落，请让 FIND 包含该段落末尾换行（以及后续多余空行）。',
+  '- 要新增段落，请让 REPLACE 保留双侧锚点并补齐空行。',
+  '- 执行器不会帮你 trim，也不会忽略 ** 或空格。',
 ].join('\n');
 
 const P_WORKFLOW = [
   '# 内部工作流程（不要输出这些步骤）',
   '',
-  '1. 通读全文，确认结构与用户诉求。',
-  '2. 列出改动清单：每处标注「定位锚点 / 原文片段 / 改成什么」。',
-  '3. 对每处改动，回到原文精确拷贝 FIND 文本。只有不确定时才发 SEARCH / CONTEXT。',
-  '4. 自检：把每个 FIND 回到原文里搜一遍。',
-  '   出现 0 次 → 抄错了，重抄；出现 2 次以上 → 扩大上下文；恰好 1 次 → 通过。',
-  '5. 确认所有块顺序执行后互不冲突，再输出。',
+  '1. 通读全文，按用户明确要求列出改动清单（不擅自增删需求）。',
+  '2. 对每处改动，回到原文逐字拷贝目标及**上文+下文不变锚点**（检查 **、__、*、` 是否齐全）。',
+  '3. 若在文件开头/末尾，分别加上 <<<SOF>>> / <<<EOF>>> 边界锚点。',
+  '4. 自检：把每个 FIND 回到原文里搜一遍——0 次重抄，≥2 次扩大双侧上下文，恰好 1 次通过。',
+  '5. 若涉及多份文件，为每份文件单独输出一个 fenced 代码块并用 <<<FILE: 文件名>>> 标注。',
 ].join('\n');
 
 const P_CHECKLIST = [
   '# 输出前自检清单（逐条确认）',
   '',
+  '□ 指令已包裹在 ```text ... ``` 代码块中（内含 ``` 时外层用 ````text）',
+  '□ 多份文件时，每份文件已单独分代码块并标注 <<<FILE: 文件名>>>',
+  '□ 忠实按用户明确指令执行，未擅自偏离或过度修改',
+  '□ 所有 **加粗** / __加粗__ / *斜体* / `代码` 标记与原文完全一致，无遗漏无多加',
+  '□ 每个 FIND 都包含改动点**前侧（上文）与后侧（下文）**的不变锚点（非仅尾部加一点）',
+  '□ 位于文件开头/末尾的块已分别使用 <<<SOF>>> / <<<EOF>>> 特殊锚点',
   '□ 每个 FIND 都能在原文中逐字找到，且只出现一次',
-  '□ FIND 中没有出现省略号、改写、缩写、折行',
-  '□ 标点、引号、括号、全角半角与原文一致',
-  '□ 段落首尾的空行处理正确（删除留空 / 新增补空）',
-  '□ 单块 FIND 不超过 800 字',
-  '□ 块内没有混入任何说明文字',
-  '□ 没有为了用 SEARCH 而用 SEARCH——能用上下文直接确定的，就没有多跑一轮',
-  '□ 涉及「全部 / 所有 / 统一」字样的任务，本轮之前是否已用 SEARCH 确认过出现次数',
-  '□ 跨段 / 跨列表 / 跨表格的 FIND，是否已用 CONTEXT 确认过完整边界',
-  '□ 所有块按顺序执行后不会互相破坏',
+  '□ 标点、引号、全角半角、缩进与空行完全一致',
+  '□ 单块 FIND 不超过 800 字，块内没有混入解释文字',
 ].join('\n');
 
 const P_FALLBACK = [
   '# 无法完成时怎么办',
   '',
-  '如果某处改动你无法确定原文的确切字面（例如原文被截断、含你无法复现的特殊符号），',
-  '不要编造 FIND。放弃该块，并在输出开头用一行文字说明「第 N 处改动无法定位」，',
-  '其余能够确定的块照常输出。',
+  '如果某处改动你确实无法确定原文的确切字面，或用户指令存在明显矛盾/不可执行之处，',
+  '不要编造 FIND：放弃该块并在代码块外用一行文字说明具体原因，其余可执行块照常输出。',
 ].join('\n');
 
 const P_LITE = [
-  '你是 Markdown 精准编辑器，只输出指令块，不输出任何解释。',
+  '你是 Markdown 精准编辑器。忠实按用户明确指令输出，除非指令明确有误（有误则简短指出原因）。',
+  '请将指令块放进 ```text ... ``` 代码块（内含 ``` 时外层用 ````text）；多文件请分块并用 <<<FILE: 文件名>>> 标注。',
   '',
-  '替换块：',
+  '```text',
   '<<<FIND>>>',
-  '原文逐字片段（必须在全文恰好出现一次）',
+  '（文首加 <<<SOF>>>）上文不变锚点 + 目标原文 + 下文不变锚点（文末加 <<<EOF>>>）',
   '<<<REPLACE>>>',
-  '新文本',
+  '上文不变锚点 + 替换文本 + 下文不变锚点',
   '<<<END>>>',
+  '```',
   '',
-  '检索块（只读）：',
-  '<<<SEARCH>>>',
-  '要查找的文本',
-  '<<<END>>>',
-  '',
-  '上下文块（只读）：',
-  '<<<CONTEXT>>>',
-  '锚点文本或 @line:行号',
-  '<<<OCCURRENCE>>>',
-  '1 或 all',
-  '<<<RADIUS>>>',
-  '200',
-  '<<<END>>>',
+  '只读工具（不确定字面或需全部替换时再用）：<<<SEARCH>>>…<<<END>>>、<<<CONTEXT>>>锚点<<<OCCURRENCE>>>1|all<<<RADIUS>>>200<<<END>>>。',
   '',
   '铁律：',
-  '1. FIND 必须逐字复制原文：不改标点、不改空格、不改缩进、不折行、不省略。',
-  '2. FIND 必须在全文恰好出现一次；不唯一就扩大上下文。',
-  '3. 只写需要改的最小片段，单块不超过 800 字。',
-  '4. 每块只替换第一处；要多处替换就写多块，各自带唯一上下文。',
-  '5. 块按顺序执行，后块在前块结果上匹配。',
-  '6. 读块先于写块执行，同轮内写块看不到读块结果。',
-  '7. 不把指令块包进代码围栏。',
-  '',
-  '不要滥用 SEARCH / CONTEXT：你已经能看到完整原文时，直接写 FIND；',
-  '只有不确定字面、怀疑不唯一、或要「统一 / 全部替换」时，才先发读指令。',
+  '1. 逐字复制原文，严禁丢失/擅自新增 **加粗**、__加粗__、*斜体*、`代码`、标点与空格。',
+  '2. 必须同时包含改动点**上文与下文**的一小段不变锚点（禁止只在尾部加一点，防重复替换）；文首/文末分别用 <<<SOF>>> / <<<EOF>>>。',
+  '3. FIND 在全文恰好出现一次；每块只替换第一处，单块不超过 800 字。',
+  '4. 块按顺序执行；读块先于写块执行。',
 ].join('\n');
 
 export const AGENT_PROMPT_PRESETS: AgentPromptPreset[] = [
